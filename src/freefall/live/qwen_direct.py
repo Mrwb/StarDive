@@ -70,6 +70,7 @@ from ..stardive.action_barrier import (
     is_proven_post_action_frame as _is_proven_post_action_frame,
 )
 from ..stardive.arbiter import matches_option
+from ..stardive.ax_diff import AXDiffTracker, prune_element_table
 from freefall.stardive.context import (
     CHECKPOINT_VFS_PATH,
     DEFAULT_SYSTEM_PROMPT,
@@ -1009,6 +1010,8 @@ class QwenDirectLiveAgent:
         self._pending_ask_options: list[str] = []
         self._pending_confirm: _PendingConfirm | None = None
         self._roi_reobserved_target: tuple[int, int] | None = None
+        self._ax_diff = AXDiffTracker()
+        self._ax_diff_scope: str | None = None
         self._checkpoint_paused: bool = False
         self._takeover_paused: bool = False
         self._last_takeover_scope: str = ""
@@ -1636,6 +1639,23 @@ class QwenDirectLiveAgent:
         x_pt, y_pt, end_pt = pts
         trail.mark_ai_pointer_action(x_pt, y_pt, end_pt=end_pt)
         self._cursor_pt = None
+
+    def _ax_diff_note(self, raw_frame: Frame, *, audio_only: bool, crop_active: bool) -> str:
+        """Build a privacy-bounded 0..1000 incremental AX diff note for single-app sessions."""
+        if audio_only or crop_active or self.s.frame_hold(raw_frame) is not None:
+            return ""
+        target_app = getattr(self.s, "target_app", None)
+        if not target_app:
+            return ""
+        elements_store = getattr(self.s, "elements", None)
+        table = elements_store.latest if elements_store is not None else None
+        if table is None or not table.fits(raw_frame.width, raw_frame.height) or table.frame_seq > raw_frame.seq:
+            return ""
+        if self._ax_diff_scope != target_app:
+            self._ax_diff.reset()
+            self._ax_diff_scope = target_app
+        pruned = prune_element_table(table.elements, frame_width=table.width, frame_height=table.height)
+        return self._ax_diff.format_prompt_block(pruned)
 
     def _normalized_pointer(self, frame: Frame) -> tuple[int, int] | None:
         """Keep the desktop layout and velocity local, including on inspect turns."""
@@ -3830,11 +3850,14 @@ class QwenDirectLiveAgent:
                         hint += "用户请你指出位置时，只画圈。语音明确指定的目标优先。"
                     crop_hint = _ROI_CROP_HINT if step_crop_box is not None else ""
                 stale_frame_note = "" if audio_only_confirm_step else barrier.stale_frame_warning(raw_frame)
+                ax_note = self._ax_diff_note(
+                    raw_frame, audio_only=audio_only_confirm_step, crop_active=step_crop_box is not None
+                )
                 turn_rec = self.context.start_turn(
                     user_text=pending_text,
                     frame=scaled,
                     cursor_norm=cursor_norm,
-                    sei_note="\n".join(filter(None, (hint, crop_hint, stale_frame_note, review))),
+                    sei_note="\n".join(filter(None, (hint, crop_hint, stale_frame_note, ax_note, review))),
                     receipt=last_receipt,
                     recalled_frame=recalled_frame,
                     frame_tag="" if audio_only_confirm_step else barrier.step_tag(raw_frame),
@@ -3847,13 +3870,16 @@ class QwenDirectLiveAgent:
                 rollover_snapshot = ""
                 if self.context.compactions != last_compactions and self.adapter.arch == "realtime_ws":
                     last_compactions = self.context.compactions
+                    self._ax_diff.reset()
                     if not in_place_ws:
                         await self.adapter.reset_session(self.context.system_prompt)
                         self.stats["ws_rollovers"] += 1
                         rollover_snapshot = self.context._window_header
                 # The realtime audio path sends only explicit text on the first step.
                 step_text = (
-                    turn_rec.user_text if (marker is not None or review or step_crop_box is not None) else pending_text
+                    turn_rec.user_text
+                    if (marker is not None or review or step_crop_box is not None or bool(ax_note))
+                    else pending_text
                 )
                 speech_cursor = None
                 if rollover_snapshot:
