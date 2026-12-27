@@ -405,11 +405,21 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         queue.async { [weak self] in
             guard let self, !self.stopped, self.pendingToken == token,
                   self.stardiveSampling || (allowOutsideStarDive && allowUnchanged) else { return }
-            if allowUnchanged, let after, self.newestProvenCapture > after { return }
+            if allowUnchanged, let after, self.newestProvenCapture > after {
+                if self.stardiveSampling { self.pacer.noteVerification(after: after) }
+                return
+            }
             let flush = self.pacer.noteBoundary(after: after, allowUnchanged: allowUnchanged,
                                                 pendingCaptured: self.trailing?.observedAt)
             if allowUnchanged { self.scheduleActionFallback(token: token) }
             if flush, self.stardiveSampling { self.flushPending(token: token, bypassPace: true) }
+        }
+    }
+
+    func endStarDiveVerification() {
+        guard !stopped, stardiveSampling else { return }
+        queue.async { [weak self] in
+            self?.pacer.endVerification()
         }
     }
 
@@ -1289,7 +1299,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         pacer.minInterval = stardiveMinSendInterval
         let flushNow = bypassPace || (trailing?.bypassPace == true)
         if flushNow, let changed {
-            pacer.noteSent(captured: captured)
+            pacer.noteSent(captured: captured, changedAt: currentTime)
             cancelPending()
             emitCommitted(pb, width: w, height: h, changed: changed, area: area, captured: captured,
                           grid: grid, filtered: transitionGrid)
@@ -1381,7 +1391,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             cancelPending()
             if let grid = sampleGrid(pb, width: w, height: h) {
                 if let changed = gate.diff(grid, width: w, height: h) {
-                    pacer.noteSent(captured: captured)
+                    pacer.noteSent(captured: captured, changedAt: currentTime)
                     if !pacer.hasActionBoundary { cancelActionFallback() }
                     emitCommitted(pb, width: w, height: h, changed: changed, area: area, captured: captured, grid: grid)
                     return

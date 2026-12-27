@@ -3078,9 +3078,24 @@ class SessionBrain(Brain):
             else:
                 s = self.executor.s
                 fresh = await _wait_after_input(
-                    s, self.executor, source.seq, 1.5, extra=lambda f: f.jpeg != source.jpeg
+                    s, self.executor, source.seq, 3.0, extra=lambda f: f.jpeg != source.jpeg
                 )
                 score = await self._early_done() if fresh and not self._stopping() else None
+                if (
+                    (score is None or score < 0.9)
+                    and fresh is not None
+                    and not self._stopping()
+                    and not self._frames_held_now()
+                ):
+                    latest = s.ring.newest()
+                    if (
+                        latest is not None
+                        and _after_input(s, self.executor, latest, fresh.seq)
+                        and latest.jpeg not in (source.jpeg, fresh.jpeg)
+                    ):
+                        rechecked = await self._early_done()
+                        if rechecked is not None:
+                            score = rechecked
                 if score is not None and score >= 0.9 and not self._stopping():
                     result.status, result.verified_p = "done", score
                     result.summary = "已核实操作结果。"

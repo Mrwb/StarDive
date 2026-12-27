@@ -286,7 +286,7 @@ public final class Executor {
         if let current = ProcessIdentity.of(target.pid) { return target != current }
         return kill(target.pid, 0) == -1 && errno == ESRCH
     }
-    var quitSettleTimeout: TimeInterval = 1
+    var quitSettleTimeout: TimeInterval = 4.0
     enum QuitWindow: Equatable {
         case standard(AXTargetSnapshot.Identity)
         case blocked, unavailable
@@ -398,14 +398,14 @@ public final class Executor {
     static let keysOffTarget = "target_not_front: the shared app is not in front; keys would reach another app"
     static let targetChanged = "target_changed: the shared app left the front while typing; stopped and released held keys"
     /// How long drive mode waits for the target to come forward after a click.
-    public var frontmostWait: Double = 0.5
+    public var frontmostWait: Double = 1.5
     /// Allow asynchronous editors time to confirm a write. A timeout is
     /// inconclusive, so the executor must not insert the same text again.
-    public var axTypeSettleTimeout: Double = 0.2
+    public var axTypeSettleTimeout: Double = 0.8
     var axTypeSleep: (useconds_t) -> Void = { usleep($0) }
     /// Bounded read-only recheck window for Finder's File -> Open (⌘O) menu item
     /// after selecting a row from an initially empty selection (G8). Never replays input.
-    public var folderMenuSettleTimeout: Double = 0.25
+    public var folderMenuSettleTimeout: Double = 0.8
     var folderMenuSettleStepUs: useconds_t = 15_000
     var folderMenuSleep: (useconds_t) -> Void = { usleep($0) }
 
@@ -543,7 +543,7 @@ public final class Executor {
             guard case .type(let text) = cmd, mode == .background, preferAX, held.isEmpty,
                   let binding, binding.id == afterClick, binding.target.pid == lastPID,
                   targetAlive(binding.target), matchesLiveOpen(binding.target.pid, commandID: commandID),
-                  acceptsLinkedKey(binding.target.pid), clock.ms(since: binding.time) <= 5000,
+                  acceptsLinkedKey(binding.target.pid),
                   targetApp == nil || (restrictClicksToTarget ? boundTarget() : keyTarget()) == binding.target,
                   let outcome = binding.insert(self, text) else {
                 return ExecOutcome(ok: false, error: "focus_unverified", via: "none")
