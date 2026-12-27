@@ -442,13 +442,14 @@ final class AppState: ObservableObject {
             defaults.set(privateApp, forKey: "privateApp")
             let changed = oldValue != privateApp && captureMode == .app
             let resumable = changed ? awaitingTargetRequest : nil
+            let draftEdited = editedWhileChoosingTarget
             if changed {
                 clearAwaitingTarget()
                 lastFailedRequest = nil
             }
             captureChanged(changed)
             if changed, !needsTarget, let request = resumable {
-                resumeAwaitingTarget(request)
+                resumeAwaitingTarget(request, draftEdited: draftEdited)
             }
         }
     }
@@ -826,10 +827,12 @@ final class AppState: ObservableObject {
         }
     }
     private var editedWhilePending = false
+    private var editedWhileChoosingTarget = false
     @Published var draft = "" {
         didSet {
             if !draft.isEmpty { cancelLiveStart() }
             if !pendingText.isEmpty && draft != oldValue { editedWhilePending = true }
+            if awaitingTargetRequest != nil && draft != oldValue { editedWhileChoosingTarget = true }
         }
     }
     @Published var listening = false
@@ -1340,7 +1343,7 @@ final class AppState: ObservableObject {
     /// A request paused while the user picks a target app in Private mode;
     /// automatically resumed once `privateApp` is chosen (expires after 60 s).
     @Published var awaitingTargetRequest: PendingText?
-    private var awaitingTargetTicket = UUID()
+    private(set) var awaitingTargetTicket = UUID()
     /// Most recent failed or unsent user request in the current scope, for one-click retry.
     @Published var lastFailedRequest: String?
     private var userInitiatedStop = false
@@ -1356,22 +1359,27 @@ final class AppState: ObservableObject {
         ask(req)
     }
 
-    func clearAwaitingTarget(restoreDraft: Bool = false) {
-        guard let pending = awaitingTargetRequest else { return }
+    @discardableResult
+    func clearAwaitingTarget(restoreDraft: Bool = false) -> Bool {
+        guard let pending = awaitingTargetRequest else { return false }
         awaitingTargetTicket = UUID()
         awaitingTargetRequest = nil
-        if restoreDraft, canRestoreDraft, !pending.replay {
-            draft = pending.originalDraft ?? pending.text
-        }
+        defer { editedWhileChoosingTarget = false }
+        guard restoreDraft, !editedWhileChoosingTarget, canRestoreDraft, !pending.replay else { return false }
+        draft = pending.originalDraft ?? pending.text
+        return true
     }
 
     func expireAwaitingTarget(_ ticket: UUID) {
         guard awaitingTargetTicket == ticket, awaitingTargetRequest != nil else { return }
-        clearAwaitingTarget(restoreDraft: true)
-        showProblem(tr("等待选择应用超时，原指令已放回输入框。", "Timed out waiting for an app choice. Your draft was restored."), pane: .privacy)
+        let restored = clearAwaitingTarget(restoreDraft: true)
+        showProblem(restored
+            ? tr("等待选择应用超时，原指令已放回输入框。", "Timed out waiting for an app choice. Your draft was restored.")
+            : tr("等待选择应用超时，指令未发送。", "Timed out waiting for an app choice. The request was not sent."),
+            pane: .privacy)
     }
 
-    private func resumeAwaitingTarget(_ request: PendingText) {
+    private func resumeAwaitingTarget(_ request: PendingText, draftEdited: Bool) {
         if answerIsProblem && problemPane == .privacy {
             answer = nil
             answerIsProblem = false
@@ -1388,6 +1396,8 @@ final class AppState: ObservableObject {
             DispatchQueue.main.asyncAfter(deadline: .now() + 15) { [weak self] in self?.expirePending(ticket) }
         }
         pendingText.append(request)
+        // A later connection failure must still respect edits made in the picker.
+        if draftEdited { editedWhilePending = true }
         if status != .connecting && (status != .connected || !disclosureAccepted) { connect() }
     }
 

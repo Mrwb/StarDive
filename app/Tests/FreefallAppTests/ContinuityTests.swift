@@ -33,6 +33,76 @@ struct ContinuityTests {
         #expect(!state.answerIsProblem)
     }
 
+    @Test(arguments: ["untouched", "edited", "cleared", "replay"])
+    func targetTimeoutReportsOnlyAnActualRestoration(_ scenario: String) throws {
+        let state = onboardingState()
+        state.quietSessions = true
+        state.captureMode = .app
+        state.privateApp = ""
+        state.showSettings = { _ in }
+        let original = "  列出可见标签  "
+        if scenario != "replay" { state.draft = original }
+        state.ask(original, replay: scenario == "replay")
+        try #require(state.awaitingTargetRequest != nil)
+        let ticket = state.awaitingTargetTicket
+        if scenario == "edited" || scenario == "cleared" { state.draft = "新草稿" }
+        if scenario == "cleared" { state.draft = "" }
+        state.expireAwaitingTarget(ticket)
+        #expect(state.awaitingTargetRequest == nil && state.pendingText.isEmpty)
+        let expected = scenario == "untouched" ? original : (scenario == "edited" ? "新草稿" : "")
+        #expect(state.draft == expected)
+        let message = scenario == "untouched"
+            ? tr("等待选择应用超时，原指令已放回输入框。", "Timed out waiting for an app choice. Your draft was restored.")
+            : tr("等待选择应用超时，指令未发送。", "Timed out waiting for an app choice. The request was not sent.")
+        #expect(state.answerIsProblem && state.answer == message && state.problemPane == .privacy)
+    }
+
+    @Test func targetTimeoutIgnoresStoppedAndSupersededRequests() throws {
+        let state = onboardingState()
+        state.quietSessions = true
+        state.captureMode = .app
+        state.privateApp = ""
+        state.showSettings = { _ in }
+        state.ask("查看标签")
+        try #require(state.awaitingTargetRequest != nil)
+        let old = state.awaitingTargetTicket
+        state.draft = "另一条"
+        state.ask(state.draft)
+        let current = state.awaitingTargetTicket
+        state.expireAwaitingTarget(old)
+        #expect(state.awaitingTargetRequest?.text == "另一条" && state.draft.isEmpty)
+        state.stop()
+        let revision = state.answerRevision
+        state.expireAwaitingTarget(current)
+        #expect(state.answerRevision == revision && state.draft.isEmpty)
+        #expect(state.awaitingTargetRequest == nil && state.pendingText.isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func clearedDraftStaysEmptyWhenAppChoiceEnds(_ resume: Bool) throws {
+        let state = onboardingState()
+        state.quietSessions = true
+        state.captureMode = .app
+        state.privateApp = ""
+        state.showSettings = { _ in }
+        state.ensureBrain = { _, _ in }
+        state.draft = "列出标签"
+        state.ask(state.draft)
+        try #require(state.awaitingTargetRequest != nil)
+        state.draft = "换一个想法"
+        state.draft = ""
+
+        if resume {
+            state.privateApp = "Notes"
+            try #require(state.pendingText.map(\.text) == ["列出标签"])
+            state.failPending("offline")
+        } else {
+            state.captureMode = .screen
+        }
+        #expect(state.awaitingTargetRequest == nil && state.pendingText.isEmpty)
+        #expect(state.draft.isEmpty)
+    }
+
     @Test func switchingToFullScreenRestoresDraftInsteadOfAutoRunning() {
         let state = onboardingState()
         state.quietSessions = true
