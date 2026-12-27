@@ -405,7 +405,7 @@ def test_new_audio_request_supersedes_pending_confirmation_and_can_retry_previou
         try:
             _push_frame(s, 1, 640, 400, _jpeg(640, 400, (40, 20, 20)))
             await agent._run_utterance(None, "请帮我检查", text_input=True, skip_fast_lane=True)
-            assert ws.answers[-1]["options"] == ["允许本次", "取消"]
+            assert not ws.answers[-1].get("options")
             await agent._run_utterance(bytes(640))
             assert "confirm_allow" in adapter.seen_texts[2]
             assert [cmd["line"] for cmd in ws.commands] == ['open "FakeApp"', "click 320 200", 'open "FakeApp"']
@@ -441,7 +441,7 @@ def test_readonly_confirmation_and_held_frame_never_authorize_a_retry():
             )
             assert not ws.commands
             await agent._run_utterance(None, "发送", text_input=True)
-            assert len(ws.commands) == 1 and ws.answers[-1]["options"] == ["允许本次", "取消"]
+            assert len(ws.commands) == 1 and not ws.answers[-1].get("options")
             await agent._run_utterance(None, "允许本次", text_input=True)
             assert ws.commands[-1]["confirm_token"] == "once"
             assert agent.stats["last_error"] == "confirm_target_changed"

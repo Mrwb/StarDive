@@ -134,6 +134,7 @@ from ..audio.mic_calibration import AudioEvalLog
 from ..skydive.audio_gate import AudioGate
 from .qwen_duplex import QwenDuplex
 from .speaker_lock import SpeakerExecutionLock
+from . import spoken_decision
 from .agent import offers_open, windows_desktop_open
 from .base import resample_pcm16
 from .seed_context import shared_frame_bounds
@@ -204,7 +205,7 @@ def _no_visual_change_hint(cmd: ActionCommand) -> str:
 _POST_ACTION_LATE_PAINT_S = 0.18
 
 _CONFIRM_APPROVE_RE = re.compile(
-    r"^(?:请)?(?:允许本次|允许|同意|确认(?:发送|执行|继续|提交|删除|支付)?|可以|好的?|行|发吧|发送吧?|发出|继续|执行|"
+    r"^(?:请)?(?:允许本次|允许|同意|确认(?:发送|执行|继续|提交)?|可以|好的?|行|发吧|发送吧?|发出|继续|执行|"
     r"allow(?:\s+once)?|approve|confirm|yes|ok|okay|send(?:\s+it)?|go\s+ahead|proceed)[。！!.,，\s]*$",
     re.I,
 )
@@ -273,14 +274,18 @@ def _line_to_action_command(line: str, cmd: Command, frame: Frame) -> ActionComm
     return ActionCommand(cmd.verb, dict(cmd.args), raw=line)
 
 
-def _is_confirm_approve_phrase(text: str) -> bool:
+def _is_confirm_approve_phrase(text: str, pending: _PendingConfirm) -> bool:
     cleaned = (text or "").strip()
+    if spoken_decision.affirmative(cleaned):
+        return spoken_decision.agrees_with(cleaned, pending.summary)
     return bool(cleaned and len(cleaned) <= 32 and _CONFIRM_APPROVE_RE.fullmatch(cleaned))
 
 
 def _is_confirm_cancel_phrase(text: str) -> bool:
     cleaned = (text or "").strip()
-    return bool(cleaned and len(cleaned) <= 32 and _CONFIRM_CANCEL_RE.fullmatch(cleaned))
+    return spoken_decision.declined(cleaned) or bool(
+        cleaned and len(cleaned) <= 32 and _CONFIRM_CANCEL_RE.fullmatch(cleaned)
+    )
 
 
 def _failure_reply_message(rcpt: str) -> str:
@@ -2410,17 +2415,12 @@ class QwenDirectLiveAgent:
                 created_at=time.monotonic(),
             )
             self._checkpoint_paused = True
-            self._pending_ask_options = ["允许本次", "取消"]
+            self._pending_ask_options.clear()
             self._unconfirmed = ""
             self._discard_queued_turns("superseded")
             if self.duplex:
                 self.duplex.mailbox.clear_all()
-            await self._emit_reply(
-                f"{summary}\n可直接说「允许」或点击下方按钮确认。",
-                text_input=text_input,
-                kind="question",
-                options=["允许本次", "取消"],
-            )
+            await self._ask_confirmation(summary, text_input=text_input)
         elif step.sent and not getattr(step, "not_executed", False) and not acknowledged:
             # Dispatched with unknown or rejected outcome: preserve exact anti-replay state.
             for line, cmd in zip(planned.lines, planned.commands):
@@ -2604,7 +2604,7 @@ class QwenDirectLiveAgent:
         self._opened_windows_fg = None
         has_pending_confirm = self._pending_confirm is not None
         confirm_reply = has_pending_confirm and (
-            _is_confirm_approve_phrase(cleaned) or _is_confirm_cancel_phrase(cleaned)
+            _is_confirm_approve_phrase(cleaned, self._pending_confirm) or _is_confirm_cancel_phrase(cleaned)
         )
         if not confirm_reply:
             self._reset_replay_state()
@@ -2652,6 +2652,18 @@ class QwenDirectLiveAgent:
                 await self.adapter.disconnect_idle()
             else:
                 await self.adapter.close()
+
+    async def _ask_confirmation(self, summary: str, *, text_input: bool) -> None:
+        # Neither the spoken question nor a previous list of choices is authority.
+        # Keep non-Mac clients on their existing presentation contract.
+        question = summary.strip()
+        if resolve_platform(getattr(self.s, "platform", None)) == "macos":
+            if not question.endswith(("?", "？")):
+                question = question.rstrip("。.") + "。确定要继续吗？"
+        else:
+            self._pending_ask_options = ["允许本次", "取消"]
+            question += "\n可直接说「允许」或点击下方按钮确认。"
+        await self._emit_reply(question, text_input=text_input, kind="question", options=self._pending_ask_options)
 
     async def _emit_reply(
         self,
@@ -3132,7 +3144,7 @@ class QwenDirectLiveAgent:
             reply_candidate = (user_note if text_input else local_transcript).strip()
             is_confirm_cont = bool(
                 pending_confirm_for_turn is not None
-                and (not reply_candidate or _is_confirm_approve_phrase(reply_candidate))
+                and (not reply_candidate or _is_confirm_approve_phrase(reply_candidate, pending_confirm_for_turn))
             )
             if not is_confirm_cont:
                 self._reset_replay_state()
@@ -3410,7 +3422,7 @@ class QwenDirectLiveAgent:
                     await self._emit_reply("已取消该操作。", text_input=text_input)
                     outcome = "done"
                     early_confirm_done = True
-                elif confirm_reply and _is_confirm_approve_phrase(confirm_reply):
+                elif confirm_reply and _is_confirm_approve_phrase(confirm_reply, pending_confirm_for_turn):
                     if self.duplex and self.duplex.active and (self.duplex.active.sent or self.duplex.active.preview):
                         await self.duplex.clear_active_audio()
                     elif prestreamed_audio and isinstance(self.adapter, QwenRealtimeAdapter):
@@ -5173,18 +5185,13 @@ class QwenDirectLiveAgent:
                             created_at=time.monotonic(),
                         )
                         self._checkpoint_paused = True
-                        self._pending_ask_options = ["允许本次", "取消"]
+                        self._pending_ask_options.clear()
                         self._unconfirmed = ""
                         self._discard_queued_turns("superseded")
                         if self.duplex:
                             self.duplex.mailbox.clear_all()
                         self.context._queue_checkpoint(generation=generation)
-                        await self._emit_reply(
-                            f"{summary}\n可直接说「允许」或点击下方按钮确认。",
-                            text_input=text_input,
-                            kind="question",
-                            options=["允许本次", "取消"],
-                        )
+                        await self._ask_confirmation(summary, text_input=text_input)
                         return "local_ax_guard_confirm", "confirm_handoff"
                     if confirm_token is not None:
                         return ("confirm_target_changed" if step.error == "stale_target" else step.error), "failed"

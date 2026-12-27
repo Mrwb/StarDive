@@ -737,8 +737,12 @@ final class AppState: ObservableObject {
     /// Set on the launch where a saved ⌃Space was changed to ⌃⇧Space.
     @Published var talkMovedNote: String?
     /// The latest answer StarDive gave in words (Copy / Insert).
+    private(set) var answerRevision: UInt64 = 0
+    private(set) var screenFailureNotice = false
     @Published var answer: String? {
         didSet {
+            answerRevision &+= 1
+            screenFailureNotice = false
             if answer == nil && !questionOptions.isEmpty { questionOptions = [] }
         }
     }
@@ -1272,6 +1276,11 @@ final class AppState: ObservableObject {
     var dismissIsland: () -> Void = {}
     var onEscapePause: () -> Void = {}
     var arkPermissionNote: String? { disclosureAccepted ? nil : tr("请先确认画面和语音的数据去向。", "Confirm who receives your screen and voice first.") }
+    var offersReconnect: Bool {
+        if case .unreachable = status { return true }
+        return status == .off || arkCaptureIssue != nil || screenFailureNotice
+    }
+
     func retryArkAccess() {
         if needsScreenPermissionHelp {
             showSettings(.privacy)
@@ -1289,15 +1298,6 @@ final class AppState: ObservableObject {
         overlay.model.answerConfirm(false)
     }
 
-    /// Resolve only the request the person actually saw, using the original
-    /// executor guard for synthetic input and the half-second settling period.
-    func approve(_ displayed: BuddyModel.Confirm, source: BuddyModel.ConfirmSource) {
-        guard source != .program, source != .voice, let current = overlay.model.confirm,
-              current.id == displayed.id, current.start == displayed.start,
-              current.remaining(at: BuddyModel.now) > 0 else { return }
-        overlay.model.answerConfirm(true, source: source)
-    }
-
     var canStop: Bool {
         current != nil || pendingDecision != nil || menuBarActivity.isActive || awaitingLiveStart || live || listening || wantsLive || !pendingText.isEmpty
     }
@@ -1309,7 +1309,7 @@ final class AppState: ObservableObject {
 
     // A task label alone never authorizes an action.
     var decisionHint: String {
-        tr("请在 Agent Island 中核对操作", "Review the request in Agent Island")
+        tr("等你回答", "Waiting for your answer")
     }
 
     func useReplyAsDraft() {
@@ -2253,7 +2253,7 @@ final class AppState: ObservableObject {
         cancelLiveStart()
         arkFrameReady = false
         liveReady = false
-        if answerIsProblem && (answer == Self.screenPermissionMessage || answer == Self.screenStoppedMessage ||
+        if answerIsProblem && (screenFailureNotice || answer == Self.screenPermissionMessage || answer == Self.screenStoppedMessage ||
                                (inputProblem?.id == "screen-recording" && inputProblem?.full == answer)) {
             answer = nil
             answerIsProblem = false
@@ -2540,9 +2540,8 @@ final class AppState: ObservableObject {
         arkFrameReady = false
         arkCaptureIssue = reason == .permission ? ScreenCapturer.needsScreenRecording : ScreenCapturer.sharingStopped
         barDetail = message
+        // Keep recovery available without opening a settings window over the task.
         showProblem(message, pane: .privacy)
-        // Discovery can be refused asynchronously after the launch check.
-        if interruptedSession && reason == .permission { showSettings(.privacy) }
     }
 
     /// What the app does with a session's events. Separate from opening it,
@@ -2829,7 +2828,7 @@ final class AppState: ObservableObject {
             guard let self, let s, self.session === s else { return }
             self.surfaceStore.close(close)
         }
-        // Live text is cumulative. Keep it visible on the island even when
+        // Live text is cumulative. Keep it visible in the answer card even when
         // playback is disabled or the mic was paused while a task finishes,
         // without starting a second system voice.
         var partialReply: String?
@@ -2923,6 +2922,11 @@ final class AppState: ObservableObject {
             guard let self, let s, self.session === s else { return }
             self.taskUpdated(t)
         }
+        s.events.confirmationUnavailable = { [weak self, weak s] in
+            guard let self, let s, self.session === s else { return }
+            self.showAnswer(tr("当前无法通过语音确认，这一步没有执行。请在原应用中手动完成。",
+                               "Voice confirmation is unavailable. This step was skipped. Please complete it in the app."))
+        }
         var pending: HistoryDecision?
         s.events.confirmationShown = { [weak self, weak s] request in
             guard let self, let s, self.session === s else { return }
@@ -2965,7 +2969,8 @@ final class AppState: ObservableObject {
                 // A service notice cannot replace a pending approval or local permission card.
                 guard self.overlay.model.confirm == nil, !self.waitingForDecision, !self.answerIsProblem else { return }
                 if self.usesSeedModel { self.barDetail = notice.short }
-                self.showProblem(notice.full)
+                self.showProblem(notice.full, pane: .privacy)
+                self.screenFailureNotice = true
                 return
             }
             if self.usesSeedModel {
@@ -4026,9 +4031,15 @@ final class AppState: ObservableObject {
     }
 
     func showAnswer(_ text: String, question: Bool = false, options: [String] = []) {
-        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Older local brains sent authorization as a pair of clickable choices.
+        let legacyConfirmation = question && options == ["允许本次", "取消"]
+        var t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let legacyHint = "可直接说「允许」或点击下方按钮确认。"
+        if legacyConfirmation && t.hasSuffix(legacyHint) {
+            t = t.dropLast(legacyHint.count).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         guard !t.isEmpty, demo != .running, !firstLook else { return }
-        let cleanedOptions: [String] = question
+        let cleanedOptions: [String] = question && !legacyConfirmation
             ? Array(options.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.prefix(4))
             : []
         let wasAnswerQuestion = answerOwnedQuestion || !questionOptions.isEmpty
@@ -4047,7 +4058,7 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// Clickable disambiguation option selected on the island (voice-first fallback).
+    /// Clickable disambiguation option selected in the answer card (voice-first fallback).
     /// Clears immediately so duplicate clicks cannot send the choice twice.
     func chooseQuestionOption(_ option: String) {
         let chosen = option.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -4062,6 +4073,15 @@ final class AppState: ObservableObject {
         } else {
             ask(chosen)
         }
+    }
+
+    // Dismissing a notification must not clear permission, sharing or approval state.
+    func dismissProblemNotice() {
+        guard answerIsProblem else { return }
+        if barDetail == answer { barDetail = "" }
+        answerIsProblem = false
+        answer = nil
+        problemPane = nil
     }
 
     /// What went wrong, in full, in the answer card ("What happened").
