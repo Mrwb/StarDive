@@ -1803,6 +1803,7 @@ fn execute_task(
     let mut action_armed_at: Option<Instant> = None;
 
     let mut answers: Vec<String> = Vec::new();
+    let mut plain_reply = TypedReply::default();
     let mut needs_input = false;
     let mut question_options: Vec<String> = Vec::new();
     let mut our_task_id: Option<Value> = None;
@@ -1932,6 +1933,7 @@ fn execute_task(
             if confirmation::invalidates_card(event) {
                 fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
             }
+            let mut posted = false;
             match event {
                 BrainEvent::UiSurface(surface) => {
                     emit_ui_surface(app, surface);
@@ -1949,10 +1951,18 @@ fn execute_task(
                         question_options.clear();
                     }
                     answers.push(s.text.clone());
-                    let _ = app.emit(
+                    let sent = app.emit(
                         "progress",
                         json!({"journalId": req["journalId"], "event": "answer", "text": s.text, "question": is_q, "options": question_options}),
                     );
+                    posted = sent.is_ok()
+                        && live_text
+                        && busy_seen
+                        && task_state.is_none()
+                        && !journal_id.is_empty()
+                        && !needs_input
+                        && pending_confirm.is_none()
+                        && last_error.is_none();
                 }
                 BrainEvent::LiveTranscript(tr) if tr.role == Speaker::Agent && tr.is_final == Some(true) => {
                     let is_q = tr.kind.as_deref() == Some("question");
@@ -1998,10 +2008,13 @@ fn execute_task(
                     }
                 }
                 BrainEvent::Label(l) => {
-                    let _ = app.emit(
-                        "progress",
-                        json!({"journalId": req["journalId"], "event": "status", "text": label_cn(&l.label)}),
-                    );
+                    let status = json!({"journalId": req["journalId"], "event": "status", "text": label_cn(&l.label)});
+                    if plain_reply.keep_for(&l.label, task_state.as_deref()) {
+                        // Keep the island's reply while the task is being saved. Settings still tracks readiness.
+                        let _ = app.emit_to("main", "progress", status);
+                    } else {
+                        let _ = app.emit("progress", status);
+                    }
                     if l.label == "Paused" {
                         let was_busy = std::mem::take(&mut busy_seen);
                         if live_text && task_state.is_none() {
@@ -2060,6 +2073,7 @@ fn execute_task(
                 }
                 _ => {}
             }
+            plain_reply.after(event, posted, our_task_id.as_ref());
         }
 
         // Frame pacing refresh while task executes.
@@ -3823,6 +3837,31 @@ fn clean_options(raw: Option<&[String]>) -> Vec<String> {
     out
 }
 
+// A typed realtime answer may be followed by its own active/done bookkeeping
+// before Listening. Any other event invalidates the previous progress caption.
+#[derive(Default)]
+struct TypedReply(bool);
+
+impl TypedReply {
+    fn after(&mut self, event: &BrainEvent, posted: bool, task: Option<&Value>) {
+        self.0 = match event {
+            BrainEvent::Say(s) => posted && !s.text.trim().is_empty() && s.kind.is_none() && s.options.is_none(),
+            BrainEvent::TaskUpdated(t) => {
+                self.0
+                    && task == Some(&t.task_id)
+                    && t.task_id.as_str().is_some_and(|id| !id.is_empty())
+                    && t.origin.as_deref() == Some("user")
+                    && matches!(t.state.as_str(), "active" | "done")
+            }
+            _ => false,
+        };
+    }
+
+    fn keep_for(&self, label: &str, state: Option<&str>) -> bool {
+        self.0 && label == "Listening" && matches!(state, None | Some("done"))
+    }
+}
+
 fn label_cn(label: &str) -> String {
     match label {
         "Listening" => "已就绪".into(),
@@ -4399,6 +4438,67 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
         assert!(record().is_err());
         assert_eq!(fs::read(&history).unwrap(), b"{}");
         fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn a_posted_typed_reply_survives_only_its_own_completion() {
+        let id = json!("fb_1");
+        let task = |id: &str, state: &str, origin: &str| {
+            BrainEvent::TaskUpdated(
+                serde_json::from_value(json!({"task_id":id,"state":state,"title":"test","origin":origin})).unwrap(),
+            )
+        };
+        let reply = || {
+            let mut reply = TypedReply::default();
+            reply.after(
+                &BrainEvent::Say(serde_json::from_value(json!({"text":"答复"})).unwrap()),
+                true,
+                None,
+            );
+            reply
+        };
+        let mut direct = reply();
+        assert!(direct.keep_for("Listening", None));
+        assert!(!direct.keep_for("Paused", None));
+        assert!(!direct.keep_for("Working", None));
+        direct.after(&task("fb_1", "active", "user"), false, Some(&id));
+        assert!(!direct.keep_for("Listening", Some("active")));
+        direct.after(&task("fb_1", "done", "user"), false, Some(&id));
+        assert!(direct.keep_for("Listening", Some("done")));
+        let mut unbound = reply();
+        unbound.after(&task("fb_1", "done", "user"), false, None);
+        assert!(!unbound.keep_for("Listening", Some("done")));
+        for interruption in [
+            task("fb_2", "done", "user"),
+            task("fb_1", "done", "model"),
+            task("fb_1", "stopped", "user"),
+            BrainEvent::Error(serde_json::from_value(json!({"code":"task","message":"error"})).unwrap()),
+            BrainEvent::Label(serde_json::from_value(json!({"label":"Working"})).unwrap()),
+            BrainEvent::Commands(serde_json::from_value(json!({"cmds":[]})).unwrap()),
+            BrainEvent::ConfirmRequest(
+                serde_json::from_value(json!({"confirm_id":"test","summary":"","countdown_s":10})).unwrap(),
+            ),
+        ] {
+            let mut interrupted = reply();
+            interrupted.after(&interruption, false, Some(&id));
+            interrupted.after(&task("fb_1", "done", "user"), false, Some(&id));
+            assert!(!interrupted.keep_for("Listening", Some("done")), "{interruption:?}");
+        }
+    }
+
+    #[test]
+    fn missing_unposted_or_question_answers_do_not_hide_status() {
+        let mut reply = TypedReply::default();
+        assert!(!reply.keep_for("Listening", None));
+        for (say, posted) in [
+            (json!({"text":"答复"}), false),
+            (json!({"text":" "}), true),
+            (json!({"text":"继续吗","kind":"question"}), true),
+            (json!({"text":"请选择","options":["继续"]}), true),
+        ] {
+            reply.after(&BrainEvent::Say(serde_json::from_value(say).unwrap()), posted, None);
+            assert!(!reply.keep_for("Listening", None));
+        }
     }
 
     #[test]
