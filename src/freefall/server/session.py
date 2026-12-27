@@ -2319,12 +2319,20 @@ class Session:
                 finally:
                     if self._fastbrain_purge_gen == gen:
                         self._fastbrain_purge_active = False
-                if self._fastbrain_purge_gen == gen:
-                    self._pending_fastbrain_purge = False
-                    # Only the last clear can reattach the current agents. A new
-                    # goal collected during the purge is migrated from RAM.
-                    if not self._closed and self.memory_on:
-                        self._refresh_memory_agents()
+            # Do not make another clear wait for a user turn to finish.
+            if self._fastbrain_purge_gen == gen:
+                self._pending_fastbrain_purge = False
+                # Only the last clear can reattach the current agents. A new
+                # goal collected during the purge is migrated from RAM.
+                if not self._closed and self.memory_on:
+                    deferred = []
+                    for agent in (self.live, self._qwen_text_agent):
+                        if hasattr(agent, "resume_after_clear"):
+                            deferred.append(agent.resume_after_clear(gen))
+                        elif hasattr(agent, "refresh_user_context"):
+                            agent.refresh_user_context()
+                    if deferred:
+                        await asyncio.gather(*deferred)
 
         task = loop.create_task(_bg_purge(), name="fastbrain-db-purge")
         self._live_writes.add(task)
