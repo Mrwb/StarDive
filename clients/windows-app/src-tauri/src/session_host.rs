@@ -3537,6 +3537,58 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
     }
 
     #[test]
+    fn a_locked_retry_cannot_resurface_after_the_oldest_row_is_evicted() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let home = std::env::temp_dir().join(format!("history-{:?}", windows::core::GUID::new().unwrap()));
+        fs::create_dir(&home).unwrap();
+        let dir = home.join(".stardive");
+        let history = dir.join("task-history.json");
+        let old: Vec<_> = (1..=HISTORY_LIMIT)
+            .map(|i| json!({"id":i.to_string(),"title":"old"}))
+            .collect();
+        storage::replace(&history, &serde_json::to_vec(&old).unwrap(), None).unwrap();
+        let pending = dir.join(".task-pending-old.json");
+        storage::replace(&pending, &serde_json::to_vec(old.last().unwrap()).unwrap(), None).unwrap();
+        let reader = fs::File::options().read(true).share_mode(1).open(&pending).unwrap();
+        let req = json!({"text":"latest"});
+        // The current task is staged while cleanup is blocked.
+        assert!(record_task_history(&home, &req, "done", "ok", SystemTime::now()).is_err());
+        assert_eq!(pending_history(&dir).unwrap().len(), 2);
+        drop(reader);
+        append_history(&dir, &json!({"id":"next","title":"next","startedAt":0})).unwrap();
+        let rows: Vec<Value> = serde_json::from_slice(&fs::read(&history).unwrap()).unwrap();
+        assert_eq!(rows.len(), HISTORY_LIMIT);
+        assert_eq!(rows[0]["title"], "next");
+        assert_eq!(rows[1]["title"], "latest");
+        assert_eq!(rows[2..], old[..HISTORY_LIMIT - 2]);
+        assert!(pending_history(&dir).unwrap().is_empty());
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn locked_journal_does_not_hold_other_committed_retries() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let home = std::env::temp_dir().join(format!("history-{:?}", windows::core::GUID::new().unwrap()));
+        fs::create_dir(&home).unwrap();
+        let dir = home.join(".stardive");
+        let older = dir.join(".task-pending-1.json");
+        let newer = dir.join(".task-pending-2.json");
+        storage::replace(&older, br#"{"id":"1","title":"older"}"#, None).unwrap();
+        storage::replace(&newer, br#"{"id":"2","title":"newer"}"#, None).unwrap();
+        let reader = fs::File::options().read(true).share_mode(1).open(&newer).unwrap();
+        append_history(&dir, &json!({"id":"3","title":"latest"})).unwrap();
+        assert!(newer.exists());
+        assert!(!older.exists());
+        drop(reader);
+        append_history(&dir, &json!({"id":"4","title":"next"})).unwrap();
+        let rows: Vec<Value> = serde_json::from_slice(&fs::read(dir.join("task-history.json")).unwrap()).unwrap();
+        let titles: Vec<_> = rows.iter().map(|row| row["title"].as_str().unwrap()).collect();
+        assert_eq!(titles, ["next", "latest", "newer", "older"]);
+        assert!(pending_history(&dir).unwrap().is_empty());
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
     fn history_keeps_rewound_and_colliding_entries_and_rejects_stale_writes() {
         let home =
             std::env::temp_dir().join(format!("history-{:?}", windows::core::GUID::new().unwrap()));
