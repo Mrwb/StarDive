@@ -411,6 +411,170 @@ def test_locked_managed_store_is_not_deleted_on_clear_or_reopen(tmp_path, monkey
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("queued", [False, True], ids=["during-open", "ready-at-handoff"])
+def test_clear_while_enabled_keeps_loop_responsive_when_reattaching_ram_agent(tmp_path, monkeypatch, queued):
+    import threading
+
+    from freefall.skydive import memory_policy
+    from freefall.skydive.context import ColdMemoryStore, KeychainUnavailableError
+
+    async def run():
+        ws = _RecordingWS()
+        s = ws.session = Session(Config(data_dir=str(tmp_path), stt="none"), ws)
+        s.owner, s.memory, s.platform = True, "enabled", "windows"
+        previous = ColdMemoryStore(tmp_path / memory_policy.MANAGED_DB_FILENAME)
+        previous.upsert_task("old", "before clear")
+        previous.close()
+        loop = asyncio.get_running_loop()
+        loop_thread = threading.get_ident()
+        responsive = []
+
+        def unavailable(*args, **kwargs):
+            raise KeychainUnavailableError("offline RAM fallback")
+
+        serviced = threading.Event()
+
+        def edit_preferences():
+            serviced.set()
+            s.set_memory("new preference", enabled=True)
+
+        def reopen(path, **kwargs):
+            # A settings change during the open must not reopen the store on the loop.
+            if not queued and not serviced.is_set():
+                loop.call_soon_threadsafe(edit_preferences)
+            responsive.append(threading.get_ident() != loop_thread and serviced.wait(timeout=3))
+            return ColdMemoryStore(path, encrypt=False)
+
+        monkeypatch.setattr(memory_policy, "ColdMemoryStore", unavailable)
+        agent = s.live = _new_hosted_agent(s)
+        if queued:
+            resume = agent.resume_after_clear
+
+            def queue_edit(generation):
+                loop.call_soon(edit_preferences)
+                return resume(generation)
+
+            monkeypatch.setattr(agent, "resume_after_clear", queue_edit)
+        monkeypatch.setattr(memory_policy, "ColdMemoryStore", reopen)
+        await agent.start()
+        try:
+            assert s.memory_on and agent.context.store.path == ":memory:"
+            s.set_memory("", enabled=True, clear=True)
+            assert s._pending_fastbrain_purge
+            agent.context.queue_goal("after clear", "active")
+            await asyncio.gather(*list(s._live_writes))
+            await agent.context.writes.join()
+            assert not s._pending_fastbrain_purge
+            assert agent._managed_disk_db
+            assert agent.context.active_primary_goal_text == "after clear"
+            assert [row["title"] for row in agent.context.store.list_tasks()] == ["after clear"]
+            assert responsive == [True]
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("outcome", ["done", "cancel", "replace"])
+def test_restore_while_waiting_for_a_reply_archives_only_completed_turns(tmp_path, monkeypatch, outcome):
+    import threading
+
+    from freefall.skydive import memory_policy
+    from freefall.skydive.context import ColdMemoryStore
+
+    async def run():
+        s = Session(Config(data_dir=str(tmp_path), stt="none"), _RecordingWS())
+        s.owner = True
+        ColdMemoryStore(tmp_path / memory_policy.MANAGED_DB_FILENAME).close()
+        loop = asyncio.get_running_loop()
+        opening, reply = asyncio.Event(), asyncio.Event()
+        started = threading.Event()
+
+        def reopen(path, **kwargs):
+            loop.call_soon_threadsafe(opening.set)
+            assert started.wait(timeout=3)
+            return ColdMemoryStore(path, encrypt=False)
+
+        class DelayedReply(_StubAdapter):
+            async def stream_turn(self, **kwargs):
+                started.set()
+                await reply.wait()
+                async for delta in super().stream_turn(**kwargs):
+                    yield delta
+
+        monkeypatch.setattr(memory_policy, "ColdMemoryStore", reopen)
+        agent = s._qwen_text_agent = QwenDirectLiveAgent(s, adapter=DelayedReply())
+        prepare = agent._prepare_resume
+
+        async def after_read(*args):
+            result = await prepare(*args)
+            if not reply.is_set():
+                if outcome != "done":
+                    agent.cancel_tools()
+                reply.set()
+            return result
+
+        monkeypatch.setattr(agent, "_prepare_resume", after_read)
+        try:
+            async with asyncio.timeout(6):
+                s.set_memory("")
+                s.set_memory("enabled")
+                await opening.wait()
+                s.ring.push(_frame(t=time.monotonic(), w=640, h=400))
+                first = asyncio.create_task(agent.run_text_once("read the field"))
+                if outcome == "done":
+                    await first
+                else:
+                    with pytest.raises(asyncio.CancelledError):
+                        await first
+                    if outcome == "replace":
+                        await asyncio.create_task(agent.run_text_once("read the second field"))
+                await asyncio.gather(*list(s._live_writes))
+                await agent.context.writes.join()
+            assert agent._managed_disk_db
+            history = agent.context.store.list_history()
+            if outcome == "cancel":
+                assert not history
+            else:
+                assert len(history) == 1
+                expected = "read the second field" if outcome == "replace" else "read the field"
+                assert expected in history[0]["summary"] and history[0]["receipt"]
+        finally:
+            started.set()
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_after_clear_migrates_finished_steps_even_with_no_reply_or_receipt(tmp_path, monkeypatch):
+    from freefall.skydive import memory_policy
+    from freefall.skydive.context import ColdMemoryStore
+
+    async def run():
+        s = Session(Config(data_dir=str(tmp_path), stt="none"), _RecordingWS())
+        s.owner = True
+        ColdMemoryStore(tmp_path / memory_policy.MANAGED_DB_FILENAME).close()
+        monkeypatch.setattr(memory_policy, "ColdMemoryStore", lambda path, **kw: ColdMemoryStore(path))
+        agent = s.live = QwenDirectLiveAgent(s, adapter=_StubAdapter())
+        await agent.start()
+        try:
+            s.set_memory("")
+            s.set_memory("enabled")
+            ctx = agent.context
+            interrupted = ctx.start_turn(user_text="interrupted", frame=None)
+            finished = ctx.start_turn(user_text="finished", frame=None, receipt="earlier receipt")
+            ctx.queue_turn(finished, "", "")
+            assert interrupted.receipt and not finished.receipt
+            await asyncio.gather(*list(s._live_writes))
+            await ctx.writes.join()
+            assert agent._managed_disk_db
+            assert [row["logical_step"] for row in ctx.store.list_history()] == [finished.step_id]
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("immediate", [False, True], ids=["after-purge", "during-purge"])
 def test_hosted_revocation_purges_all_four_tables_even_when_session_started_with_memory_off_and_reenable_works(
     tmp_path, monkeypatch, immediate
