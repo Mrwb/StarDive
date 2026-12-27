@@ -4,6 +4,8 @@ import asyncio
 import hashlib
 import hmac
 import json
+import os
+import sys
 import threading
 import urllib.request
 
@@ -14,6 +16,84 @@ from freefall.server.session import Session
 from freefall.stardive.context import CHECKPOINT_VFS_PATH
 from test_lane_c_readonly_and_memory import _new_hosted_agent, _RecordingWS
 from test_live_write_latency import _agent
+
+
+@pytest.mark.skipif(
+    sys.platform != "darwin" or not hasattr(urllib.request, "getproxies_macosx_sysconf"),
+    reason="macOS system proxy discovery",
+)
+def test_writer_refreshes_system_password_without_an_environment_walk(monkeypatch):
+    import freefall.redact as redaction
+
+    for name in list(os.environ):
+        if name.lower().endswith("_proxy"):
+            monkeypatch.delenv(name)
+    for i in range(1000):
+        monkeypatch.setenv(f"EXTRA_SETTING_{i}", str(i))
+    scans = []
+    calls = []
+    native_iter = type(os.environ).__iter__
+
+    def track(view):
+        if view is os.environ:
+            scans.append(1)
+        return native_iter(view)
+
+    def settings():
+        calls.append(1)
+        return {"https": "http://example:" + password + "@localhost"}
+
+    monkeypatch.setattr(urllib.request, "getproxies_macosx_sysconf", settings)
+    monkeypatch.setattr(type(os.environ), "__iter__", track)
+    for password in ("fixture-system-one", "fixture-system-two"):
+        scrub = redaction.batch_redactor()
+        assert scrub(password) == redaction.MARK
+    assert len(calls) == 2
+    assert scans == []
+
+    # A new env setting, an empty override and CGI handling must still
+    # follow the standard library's actual precedence on this interpreter.
+    for name, value in [("HTTP_PROXY", "one"), ("http_proxy", "two"), ("http_proxy", "")]:
+        monkeypatch.setenv(name, "http://demo:fixture-env-" + value + "@localhost" if value else "")
+        assert set(redaction.proxy_passwords()) == redaction._proxy_passwords_from(urllib.request.getproxies().values())
+    monkeypatch.delenv("http_proxy")
+    monkeypatch.setenv("REQUEST_METHOD", "GET")
+    assert set(redaction.proxy_passwords()) == redaction._proxy_passwords_from(urllib.request.getproxies().values())
+
+
+def test_installed_proxy_resolvers_are_still_consulted(monkeypatch):
+    import freefall.redact as redaction
+
+    for name in list(os.environ):
+        if name.lower().endswith("_proxy"):
+            monkeypatch.delenv(name)
+    with monkeypatch.context() as m:
+        m.setattr(urllib.request, "getproxies", lambda: {"https": "http://local:fixture-custom@localhost"})
+        assert redaction.batch_redactor()("fixture-custom") == redaction.MARK
+    if sys.platform == "darwin":
+        monkeypatch.setattr(
+            urllib.request, "getproxies_environment", lambda: {"https": "http://local:fixture-env-reader@localhost"}
+        )
+        assert redaction.batch_redactor()("fixture-env-reader") == redaction.MARK
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS system proxy discovery")
+def test_wrapped_proxy_reader_installed_before_startup_is_not_bypassed(monkeypatch):
+    from functools import wraps
+
+    import freefall.redact as redaction
+
+    for name in list(os.environ):
+        if name.lower().endswith("_proxy"):
+            monkeypatch.delenv(name)
+
+    @wraps(urllib.request.getproxies)
+    def wrapped():
+        return {"https": "http://example:fixture-wrapped@localhost"}
+
+    monkeypatch.setattr(urllib.request, "getproxies", wrapped)
+    monkeypatch.setattr(redaction, "_mac_readers", redaction._mac_proxy_readers())
+    assert redaction.batch_redactor()("fixture-wrapped") == redaction.MARK
 
 
 @pytest.mark.parametrize("size", [0, 1, 31, 32, 33, 95, 96, 127, 128, 129, 255, 256, 257, 4095, 65536, 183872])

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 import weakref
 from collections.abc import Callable, Iterable
 from functools import lru_cache
@@ -178,6 +179,23 @@ def _native_environment_views() -> (
 _native_views = _native_environment_views()
 
 
+def _mac_proxy_readers():
+    if sys.platform == "darwin" and sys.implementation.name == "cpython":
+        from urllib import request
+
+        # Only specialize the original CPython resolvers. Applications can
+        # supply a proxy source independent of the process environment.
+        readers = request.getproxies, getattr(request, "getproxies_environment", None)
+        # A wrapper can copy __module__ and __name__. Only use the shortcut
+        # when both functions actually execute in urllib.request's namespace.
+        if all(getattr(f, "__globals__", None) is vars(request) for f in readers):
+            return readers
+    return None
+
+
+_mac_readers = _mac_proxy_readers()
+
+
 @lru_cache(maxsize=1)
 def _credential_names(
     names: tuple[str | bytes, ...], registered: frozenset[str]
@@ -196,7 +214,7 @@ def _credential_names(
     return tuple(keys), tuple(proxies)
 
 
-def _environment_values(proxy_urls: list[str] | None = None) -> set[str]:
+def _environment_names() -> tuple[tuple[str, ...], tuple[str, ...]]:
     from .config import DEFAULT_KEY_ENVS
 
     registered = {n for envs in DEFAULT_KEY_ENVS.values() for n in envs} | _extra_envs
@@ -212,7 +230,11 @@ def _environment_values(proxy_urls: list[str] | None = None) -> set[str]:
         names = tuple(data) if data is getattr(os.environ, "_data", None) and type(data) is dict else tuple(binary)
     else:
         names = tuple(os.environ)
-    keys, proxies = _credential_names(names, frozenset(registered))
+    return _credential_names(names, frozenset(registered))
+
+
+def _environment_values(proxy_urls: list[str] | None = None) -> set[str]:
+    keys, proxies = _environment_names()
     # A key or URL can rotate without any change to its name. The cache
     # must never retain its value, even between writes in the same frame.
     values = {os.environ.get(name, "") for name in keys}
@@ -236,7 +258,23 @@ def proxy_passwords() -> list[str]:
     import urllib.request
 
     try:
-        proxies = urllib.request.getproxies()
+        reader = urllib.request.getproxies
+        system = getattr(urllib.request, "getproxies_macosx_sysconf", None)
+        if (
+            _mac_readers is not None
+            and reader is _mac_readers[0]
+            and getattr(urllib.request, "getproxies_environment", None) is _mac_readers[1]
+            and callable(system)
+            and _native_views is not None
+            and _native_views[0]() is os.environ
+            and not _environment_names()[1]
+        ):
+            # With no *_proxy names, the environment branch is necessarily
+            # empty. Skip its Python walk, not the live system lookup. Any
+            # named setting (even empty, mixed case or CGI) takes the normal
+            # path. No credential value is cached.
+            reader = system
+        proxies = reader()
     except Exception:
         return []
     return sorted(_proxy_passwords_from(proxies.values()))
