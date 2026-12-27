@@ -96,6 +96,7 @@ fn focus_window(target: TargetBinding) -> Result<HWND, String> {
 }
 
 fn post(target: TargetBinding, h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<Instant, String> {
+    super::desktop_guard::require()?;
     super::interrupt::post(target, h, msg, wparam, lparam, || post_raw(h, msg, wparam, lparam))
 }
 
@@ -507,6 +508,9 @@ fn input(r: &Record, swapped: bool) -> Option<INPUT> {
 
 /// One SendInput call; returns how many records Windows accepted.
 fn send(records: &[Record], swapped: bool) -> usize {
+    if super::desktop_guard::require().is_err() {
+        return 0;
+    }
     super::interrupt::send(records, swapped, send_raw)
 }
 

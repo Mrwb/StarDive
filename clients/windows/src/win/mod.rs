@@ -9,6 +9,7 @@ pub mod capture;
 pub mod catalog;
 mod clipboard;
 pub mod d3d_tile_diff;
+pub mod desktop_guard;
 mod explorer;
 pub mod input;
 pub mod interrupt;
