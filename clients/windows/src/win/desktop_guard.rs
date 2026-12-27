@@ -146,6 +146,7 @@ impl State {
 pub struct DesktopGuard {
     state: Mutex<State>,
     sample: fn() -> Sample,
+    pub(super) emergency: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl DesktopGuard {
@@ -158,6 +159,7 @@ impl DesktopGuard {
                 retired: false,
             }),
             sample: probe,
+            emergency: None,
         }
     }
 
@@ -171,11 +173,12 @@ impl DesktopGuard {
 
     pub(super) fn tick(&self) {
         let sample = (self.sample)();
-        if let Ok(mut state) = self.state.lock() {
+        let _ = self.update(|state| {
             let now = Instant::now();
-            let _ = state.observe(now, sample, false);
+            let result = state.observe(now, sample, false);
             state.heartbeat = now;
-        }
+            result
+        });
     }
 
     // Normal teardown must fence stale callbacks without reporting a hook
@@ -197,11 +200,26 @@ impl DesktopGuard {
     }
 
     pub(super) fn stop(&self, reason: Reason) {
-        if let Ok(mut state) = self.state.lock()
-            && !state.retired
-        {
-            state.stopped.get_or_insert(reason);
+        let _ = self.update(|state| {
+            if !state.retired {
+                state.stopped.get_or_insert(reason);
+            }
+            Err(reason)
+        });
+    }
+
+    // The first observer may be a writer, native dispatcher or desktop
+    // callback. Wake PR02 immediately, even when the hook pump is stalled.
+    fn update(&self, apply: impl FnOnce(&mut State) -> Sample) -> Sample {
+        let mut state = self.state.lock().map_err(|_| Reason::Monitor)?;
+        let running = state.stopped.is_none() && !state.retired;
+        let result = apply(&mut state);
+        let notify = running && state.stopped.is_some();
+        drop(state);
+        if notify && let Some(stop) = &self.emergency {
+            stop();
         }
+        result
     }
 
     pub fn reason(&self) -> Option<Reason> {
@@ -222,15 +240,20 @@ impl DesktopGuard {
             return Err(reason);
         }
         let sample = (self.sample)();
-        self.state
-            .lock()
-            .map_err(|_| Reason::Monitor)?
-            .observe(Instant::now(), sample, dispatch)
+        self.update(|state| state.observe(Instant::now(), sample, dispatch))
     }
 }
 
 // The native backend already supports one active pair of hooks per process.
 pub(super) static CURRENT: Mutex<Option<Arc<DesktopGuard>>> = Mutex::new(None);
+
+pub fn check_active() -> Result<(), String> {
+    let guard = CURRENT.lock().map_err(|_| Reason::Monitor.message())?.clone();
+    if let Some(guard) = guard {
+        guard.check().map_err(|r| r.message())?;
+    }
+    Ok(())
+}
 
 pub fn require() -> Result<(), String> {
     let guard = CURRENT.lock().map_err(|_| Reason::Monitor.message())?.clone();
@@ -295,6 +318,32 @@ mod tests {
         assert!(guard.finished());
         assert!(guard.check().is_err());
         assert_eq!(guard.reason(), None);
+    }
+
+    #[test]
+    fn first_failure_signals_pr02_once_without_waiting_for_the_pump() {
+        for source in ["writer", "switch", "timer", "stall", "retire"] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let guard = DesktopGuard {
+                emergency: Some(Arc::new(move || tx.send(()).unwrap())),
+                sample: || Err(Reason::Elevated),
+                ..DesktopGuard::new()
+            };
+            match source {
+                "writer" => assert_eq!(guard.check(), Err(Reason::Elevated)),
+                "switch" => guard.stop(Reason::Desktop),
+                "timer" => guard.tick(),
+                "stall" => {
+                    guard.state.lock().unwrap().heartbeat = Instant::now() - PUMP_LIMIT;
+                    assert_eq!(guard.check(), Err(Reason::Monitor));
+                }
+                _ => guard.retire(),
+            }
+            assert_eq!(rx.try_recv().is_ok(), source != "retire", "{source}");
+            guard.lost();
+            assert!(guard.check().is_err());
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     #[test]

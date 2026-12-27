@@ -10,7 +10,11 @@
 <div id="voiceWarning" role="status" hidden><span>当前声纹不可用，请重新录制。</span><button id="repairVoice">重新录制</button></div>
 <article>
 <section>
-<div id="accountBanner" class="bannerCard" hidden><span id="accountBannerText"></span><button id="accountBannerAction" type="button"></button></div>
+<div id="accountBanner" class="bannerCard" hidden>
+<div role="status"><span id="accountBannerText"></span><small id="balanceError" hidden></small></div>
+<button id="balanceRefresh" type="button" hidden>刷新余额</button>
+<button id="accountBannerAction" type="button"></button>
+</div>
 <div class="generalGroup">
 <button class="row" data-jump="2">当前模型<span id="modelSummary"></span></button>
 <button class="row" data-jump="3">语音输入<span id="speechSummary"></span></button>
