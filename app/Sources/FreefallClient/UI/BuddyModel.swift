@@ -68,7 +68,6 @@ public final class BuddyModel: ObservableObject {
         }
 
         public var voice: Bool = false
-        var manualOnly = false
         public var total: Double
         public var start: Double
         /// The request keeps its own deadline even while the pointer pauses the local timer.
@@ -287,11 +286,11 @@ public final class BuddyModel: ObservableObject {
     }
 
     public func requestConfirm(id: String, summary: String, countdown: Double, voice: Bool = false,
-                               requestWindow: Double? = nil, manualOnly: Bool = false) {
+                               requestWindow: Double? = nil) {
         onNeedsDisplay?()
         let window = requestWindow.map { $0.isFinite && $0 > 0 ? $0 : max(1, countdown) }
         let total = min(max(1, countdown), window ?? .infinity)
-        confirm = Confirm(id: id, summary: summary, voice: voice, manualOnly: manualOnly, total: total, start: clock(), requestWindow: window)
+        confirm = Confirm(id: id, summary: summary, voice: voice, total: total, start: clock(), requestWindow: window)
         set(state: .waiting, text: "Waiting for you")
         let prompt = islandMode ? confirm?.question ?? summary : Confirm.spokenPrompt(summary, remaining: total)
         Announcer.shared.announce(prompt, high: true)
@@ -306,7 +305,6 @@ public final class BuddyModel: ObservableObject {
         let allow = approved && c.remaining(at: now) > 0
         // Island questions have no click, key, accessibility or automation approval path.
         if allow && islandMode && (!c.voice || source != .voice) { return }
-        if allow && c.manualOnly && (source == .program || source == .voice) { return }
         if allow {
             if let why = Self.approvalRefusal(sinceShown: now - c.start, injected: injectedReason()) {
                 onLog?("confirmation \(c.id): approval by \(source.rawValue) ignored: \(why)")
@@ -321,7 +319,7 @@ public final class BuddyModel: ObservableObject {
     }
 
     public func hoverConfirm(_ inside: Bool) {
-        guard var c = confirm, !c.manualOnly else { return }
+        guard var c = confirm else { return }
         let t = clock()
         if inside, c.hoverStart == nil { c.hoverStart = t }
         if !inside, let h = c.hoverStart { c.pausedFor += t - h; c.hoverStart = nil }

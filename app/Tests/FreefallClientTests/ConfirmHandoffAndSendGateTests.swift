@@ -41,6 +41,43 @@ struct ConfirmHandoffAndSendGateTests {
         return try #require(result)
     }
 
+    @Test(arguments: [true, false])
+    func noLocalApprovalFallback(island: Bool) async throws {
+        let poster = RecordingPoster()
+        let s = makeSession(poster)
+        s.overlay?.islandMode = island
+        s.readClickOutcome = { _ in .resolved(AXTargetSnapshot(role: "AXButton", title: "永久删除")) }
+        var shown = 0
+        s.events.confirmationShown = { _ in
+            shown += 1
+            s.overlay?.model.answerConfirm(false)
+        }
+        let out = try await send([
+            "cmd_id": "no_handoff", "line": "click 640 400", "mode": "drive", "frame_seq": 1,
+        ], to: s)
+        #expect(shown == 0 && s.overlay?.model.confirm == nil)
+        #expect(out.error == "local_ax_guard_cancelled")
+        #expect(out.observed["posted"] == "0" && out.observed["confirm_token"] == nil)
+        #expect(poster.log.isEmpty)
+    }
+
+    @Test func newQuestionRetiresPreviousApproval() async throws {
+        let poster = RecordingPoster()
+        let s = makeSession(poster)
+        s.overlay?.islandMode = true
+        s.readClickOutcome = { _ in .resolved(AXTargetSnapshot(role: "AXButton", title: "永久删除")) }
+        let first = try await send([
+            "cmd_id": "one", "line": "click 640 400", "mode": "drive", "frame_seq": 1, "confirm_handoff": true,
+        ], to: s)
+        let token = try #require(first.observed["confirm_token"])
+        s.confirm(ConfirmRequest(confirmID: "other", cmdID: "other", summary: "清空废纸篓吗？", countdown: 10))
+        let late = try await send([
+            "cmd_id": "late", "line": "click 640 400", "mode": "drive", "frame_seq": 1, "confirm_token": .string(token),
+        ], to: s)
+        #expect(late.error == "stale_target")
+        #expect(poster.log.isEmpty)
+    }
+
     @Test("Send shortcuts match Cmd/Ctrl+Return while Option+Return and plain Return do not")
     func sendKeyChordDetection() {
         #expect(LocalAXGuard.matchSendKeyChord(keys: ["cmd", "return"]) == "⌘Return")

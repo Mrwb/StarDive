@@ -4,12 +4,13 @@
 
 ## 操作边界
 
-- 已有实时语音请求沿用原请求编号、有效期和提问后麦克风序号。只有当前用户的完整终稿可以作为回答，客户端复核后才会回复。点击、键盘、辅助功能和程序调用都不能在灵动岛上批准操作。
-- 千问快脑通过现有对话提问，保留一次性确认凭据、原有文字回复、原生音频回答和执行前目标复核。去掉授权选项，不对历史回答授予执行能力。
-- 旧请求若只允许手动点击，或当前通道无法验证语音，客户端拒绝该次请求并提示用户在原应用完成。禁止代用户确认。
+- macOS 桌面应用只在当前对话中确认操作。新问题取代旧问题，上一项授权随即失效。未获有效回答、用户接管、请求过期或目标变化时不执行。关麦时不增加文字授权入口。
+- 实时语音请求核对请求编号、有效期和提问后的麦克风序号。只有当前用户完整、明确且匹配操作的终稿可以批准。点击、快捷键、辅助功能和程序调用都不能在灵动岛上批准操作。
+- 千问快脑仅在首次发出支持对话确认的命令、且客户端明确回报没有投递任何输入时提问。确认后客户端只接受一次对应操作，重新检查进程、画面和控件。即使上次读取辅助功能超时，也要再读一次。重试失败不会再次请求授权。
+- 移除客户端本地点击后恢复执行的回调和专用鼠标豁免。无法在当前对话中确认时拒绝本次操作，沿用右上角提示。保留现有跨端协议，独立命令行工具与 Windows 不在本轮变更范围内。
 
 ## 验证
 
-- Swift 的 CornerOutputTests、IslandSessionTests、HeadlessLiveTests、ListeningAudioWatchTests 和 HighRiskKeyboardAndTimeoutTests 覆盖只读展示、停止、旧请求、音频证据及无法核验时的拒绝。
+- Swift 的 CornerOutputTests、IslandSessionTests、HeadlessLiveTests、ListeningAudioWatchTests、HighRiskKeyboardAndTimeoutTests 和 ConfirmHandoffAndSendGateTests 覆盖只读展示、停止、音频证据、旧凭据失效、执行前复核和拒绝回退。
 - Python 的 test_control_authorization、test_ark_live 和 test_skydive_gate_convergence 覆盖自然口头回答、改口、过期语音、目标变化和单次派发。test_user_action_policy 保留普通发送无需额外授权的用例。
 - 本机尚未用真实麦克风验证多轮确认。模拟测试不构成真实付款、删除或发送。

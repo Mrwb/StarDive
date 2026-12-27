@@ -349,7 +349,8 @@ def test_macos_open_already_frontmost_and_barge_in_clears_stale_unknown_lines():
 
 
 @pytest.mark.parametrize(
-    "approval_mode", ["text_reply", "natural_delete", "voice_transcript", "pure_audio_confirm_allow", "cancel", "toctou_changed"]
+    "approval_mode",
+    ["text_reply", "natural_delete", "voice_transcript", "pure_audio_confirm_allow", "cancel", "toctou_changed"],
 )
 def test_high_risk_confirm_handoff_dialogue_and_toctou(approval_mode):
     """Single lightweight high-risk gate: client returns local_ax_guard_confirm -> screen question
@@ -961,3 +962,59 @@ def test_unknown_lines_replay_lock_across_inspect_resume_confirm_and_early_trace
         )
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "handoff,previous,readonly,via,posted,valid",
+    [
+        (True, None, False, "none", "0", True),
+        (None, None, False, "none", "0", False),
+        (True, "already-consumed", False, "none", "0", False),
+        (True, None, True, "none", "0", False),
+        (True, None, False, "none", "1", False),
+        (True, None, False, "none", None, False),
+        (True, None, False, "hid-events", "0", False),
+    ],
+)
+def test_only_a_fresh_zero_delivery_handoff_can_open_a_dialogue(handoff, previous, readonly, via, posted, valid):
+    s = _make_mac_session(_FakeMacWS([None]))
+    frame = _push_frame(s, 1, 640, 400, _jpeg(640, 400, (40, 20, 20)))
+    step = LiveStep(frame, s.mode, confirm_handoff=handoff, confirm_token=previous, readonly_mode=readonly)
+    obs = {"confirm_token": "cfm_test", "confirm_summary": "确定删除选中的文件吗？", "via": via}
+    if posted is not None:
+        obs["posted"] = posted
+    item = {"confirm_handoff": handoff, "confirm_token": previous, "readonly_mode": readonly}
+    step.record_confirmation(item, {"ok": False, "error": "local_ax_guard_confirm", "observed": obs})
+    assert (step.confirm_pending is not None) is valid
+
+
+@pytest.mark.parametrize("posted", [None, "1", "0"])
+def test_confirmation_retry_cannot_reopen_the_same_operation(posted):
+    async def run():
+        def respond(ws, s, cmd):
+            obs = {"via": "none", "confirm_token": "unexpected", "confirm_summary": "再次确认？"}
+            if posted is not None:
+                obs["posted"] = posted
+            s.resolve(cmd["cmd_id"], {"ok": False, "error": "local_ax_guard_confirm", "observed": obs})
+
+        holder = []
+        ws = _FakeMacWS(holder, on_command=respond)
+        s = _make_mac_session(ws)
+        holder.append(s)
+        frame = _push_frame(s, 1, 640, 400, _jpeg(640, 400, (40, 20, 20)))
+        step = LiveStep(frame, s.mode, confirm_token="already-approved")
+        await s.live_act(["click 320 200"], step=step)
+        assert len(ws.commands) == 1 and ws.commands[0]["confirm_token"] == "already-approved"
+        assert step.confirm_pending is None and not ws.confirm_requests
+        assert step.not_executed is (posted == "0")
+
+    asyncio.run(run())
+
+
+def test_confirmation_requires_handoff_on_the_actual_command():
+    s = _make_mac_session(_FakeMacWS([None]))
+    frame = _push_frame(s, 1, 640, 400, _jpeg(640, 400, (40, 20, 20)))
+    step = LiveStep(frame, s.mode, confirm_handoff=True)
+    obs = {"via": "none", "posted": "0", "confirm_token": "cfm_test", "confirm_summary": "确定删除吗？"}
+    step.record_confirmation({"line": "click 1 1"}, {"ok": False, "error": "local_ax_guard_confirm", "observed": obs})
+    assert step.confirm_pending is None
