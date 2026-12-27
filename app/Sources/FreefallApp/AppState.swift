@@ -1251,7 +1251,13 @@ final class AppState: ObservableObject {
     }
     var needsTarget: Bool { captureMode == .app ? sharedApp == nil : reviewDisplays }
     @Published var arkFrameReady = false
-    @Published var arkCaptureIssue: String? { didSet { if arkCaptureIssue != nil { cancelLiveStart() } } }
+    private var captureProblemRevision: UInt64?
+    @Published var arkCaptureIssue: String? {
+        didSet {
+            captureProblemRevision = nil
+            if arkCaptureIssue != nil { cancelLiveStart() }
+        }
+    }
     @Published var liveReady = false {
         didSet { refreshIdleSilenceTimer(forceReset: liveReady) }
     }
@@ -2455,6 +2461,7 @@ final class AppState: ObservableObject {
     }
 
     func failPending(_ why: String) {
+        clearFrameWait()
         let unsent = pendingText.filter { !$0.replay }
         let restore = canRestoreDraft
         pendingText.removeAll()
@@ -2642,12 +2649,10 @@ final class AppState: ObservableObject {
             }
             guard self.usesSeedModel, !self.arkFrameReady else { return }
             self.arkFrameReady = true
-            if self.barDetail == "画面就绪后，请再次开启麦克风。" || self.barDetail == "画面尚未就绪，请稍后再按住说话。" {
-                if self.answerIsProblem && self.answer == self.barDetail { self.answer = nil }
-                self.barDetail = ""
-            }
-            if self.answerIsProblem, let issue = self.arkCaptureIssue, self.answer?.hasPrefix(issue) == true {
-                self.answer = nil
+            self.clearFrameWait()
+            if self.captureProblemRevision == self.answerRevision {
+                if self.barDetail == self.arkCaptureIssue { self.barDetail = "" }
+                self.dismissProblemNotice()
             }
             self.arkCaptureIssue = nil
             guard self.disclosureAccepted else { return }
@@ -2981,7 +2986,12 @@ final class AppState: ObservableObject {
                 if e.code == "capture_start" { self.arkCaptureIssue = e.message }
                 self.barDetail = self.voiceErrorNotice(for: e)?.short ?? e.message
             }
+            let previous = self.answerRevision
             self.onSessionError(e)
+            // A translated notice need not start with the service's message.
+            if self.usesSeedModel, e.code == "capture_start", self.answerIsProblem, self.answerRevision != previous {
+                self.captureProblemRevision = self.answerRevision
+            }
         }
         s.events.clock = { [weak self, weak s] c in
             guard let s, self?.session === s else { return }
@@ -3733,10 +3743,7 @@ final class AppState: ObservableObject {
             return .failed
         }
         if usesSeedModel && !usesStarDive && onboarded && !quietSessions && (status != .connected || !arkFrameReady) {
-            if needsTarget { showSettings(.privacy) }
-            else if status != .connecting && status != .connected { connect() }
-            barDetail = "画面就绪后，请再次开启麦克风。"
-            showProblem(barDetail)
+            showFrameWait(Self.waitingForLiveFrame, showCard: true)
             return .failed
         }
         if listening { stopListening() }
@@ -3951,9 +3958,7 @@ final class AppState: ObservableObject {
             return
         }
         if usesSeedModel && !quietSessions && (status != .connected || session == nil || !arkFrameReady) {
-            if needsTarget { showSettings(.privacy) }
-            else if status != .connecting && status != .connected { connect() }
-            barDetail = "画面尚未就绪，请稍后再按住说话。"
+            showFrameWait(Self.waitingForTalkFrame, showCard: false)
             return
         }
         if session == nil || status != .connected { connect() }
@@ -4076,6 +4081,29 @@ final class AppState: ObservableObject {
             _ = session.sendText(chosen, replay: false, liveProvider: nil)
         } else {
             ask(chosen)
+        }
+    }
+
+    private static let waitingForLiveFrame = "画面就绪后，请再次开启麦克风。"
+    private static let waitingForTalkFrame = "画面尚未就绪，请稍后再按住说话。"
+
+    private func showFrameWait(_ message: String, showCard: Bool) {
+        if needsTarget { showSettings(.privacy) }
+        else if status != .connecting && status != .connected {
+            connect()
+            // A synchronous failure already has a more useful recovery message.
+            guard status == .connecting || status == .connected else { return }
+        }
+        barDetail = message
+        if showCard { showProblem(message) }
+    }
+
+    private func clearFrameWait() {
+        guard barDetail == Self.waitingForLiveFrame || barDetail == Self.waitingForTalkFrame else { return }
+        if answerIsProblem && answer == barDetail && problemPane == nil {
+            dismissProblemNotice()
+        } else {
+            barDetail = ""
         }
     }
 
