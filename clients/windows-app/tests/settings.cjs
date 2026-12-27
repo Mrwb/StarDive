@@ -598,6 +598,22 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
     localStorage.prefs=JSON.stringify({...JSON.parse(localStorage.prefs),voiceShortcut:"Ctrl+Win+D"});
   });
   await page.reload();
+  const historyRoundTrip=async title=>{
+    await page.press("#showHistory","Enter");
+    assert.equal(await page.textContent("h1"),"任务记录");
+    assert.equal(await page.evaluate(()=>document.activeElement.id),"historyBack");
+    await page.keyboard.press("Tab");
+    assert.equal(await page.evaluate(()=>document.activeElement.id),"historySearch");
+    await page.keyboard.press("Shift+Tab");
+    await page.keyboard.press("Enter");
+    assert.equal(await page.textContent("h1"),title);
+    assert.equal(await page.evaluate(()=>document.activeElement.id),"showHistory");
+    assert.equal(await page.evaluate(()=>{
+      const button=document.querySelector("#showHistory").getBoundingClientRect();
+      const area=document.querySelector("article").getBoundingClientRect();
+      return button.top>=area.top&&button.bottom<=area.bottom;
+    }),true);
+  };
   await page.click("#voiceShortcutSummary");
   assert.deepEqual(await page.evaluate(()=>window.shortcutCalls),["LeftShift+Z"]);
   assert.equal(await page.innerText("#voiceShortcutCap"),"左 Shift + Z");
@@ -607,6 +623,7 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   assert.equal(await page.evaluate(()=>document.activeElement.id),"feedbackHeading");
   assert.equal(await page.isVisible("#officialFeedbackCard"),true);
   assert.equal(await page.isVisible("#open"),false);
+  await historyRoundTrip("关于");
   for(const i of [0,1,2,3]){
     await page.click('[data-page="'+i+'"]');
     assert.equal(await page.isVisible("#stop"),i===0||i===2);
@@ -867,6 +884,7 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.click("#sideFeedback");
   assert.equal(await page.isVisible("#ossFeedbackCard"),true);
   assert.deepEqual(await page.locator("nav button").allTextContents(),["通用与快捷键","模型与语音","隐私与安全","高级与关于"]);
+  await historyRoundTrip("高级与关于");
   await page.evaluate(()=>localStorage["prefs-oss"]=JSON.stringify({provider:"raixis"}));
   await page.reload();
   await page.click('[data-jump="3"]');

@@ -981,7 +981,12 @@ function settings(){
     if(i===7){loadHistory();}
   }
   nav.forEach((b,j)=>{b.insertAdjacentHTML("afterbegin",svg(icons[j]));b.onclick=()=>page(groupStarts[j]);});
-  document.querySelectorAll("[data-jump]").forEach(b=>b.onclick=()=>page(+b.dataset.jump));
+  document.querySelectorAll("[data-jump]").forEach(b=>b.onclick=()=>{
+    page(+b.dataset.jump);
+    // The history links hide their own section. Return focus to the matching control.
+    if(b.id==="showHistory")$("historyBack").focus();
+    else if(b.id==="historyBack")$("showHistory").focus();
+  });
   const models=[
     {id:"sensevoice:small",name:"SenseVoice Small",hint:"已内置，可离线转写。"},
     {id:"qwen3-asr:0.6b",name:"千问 Qwen3-ASR 0.6B",hint:"约 987 MB，优先复用本机 Blurt 模型。"},
