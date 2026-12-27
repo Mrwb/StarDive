@@ -192,6 +192,17 @@ for(const legacy of ["dry-run","guide"]){
 }
 console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider and target, other modes, retained draft and IME");
 (async()=>{
+  for(const mode of ["drive","background"]){
+    const note="已停止：权限较高，切回普通窗口后重新提交";
+    const {ids,tasks}=island({...p,mode},()=>Promise.reject(note),true);
+    ids.keyboard.onclick();
+    ids.prompt.value="synthetic";
+    ids.prompt.onkeydown(enter);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(ids.caption.firstElementChild.textContent,"已停止");
+    assert.equal(ids.caption.lastElementChild.textContent,note.slice(4));
+    assert.equal(tasks.length,1);
+  }
   // Resolve microphone acquisition explicitly. A cancelled request may still
   // return a live track after the next recording has started.
   const pending=[], started=[];

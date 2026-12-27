@@ -75,7 +75,13 @@ impl InputRun {
 }
 
 pub(super) fn check() -> Result<(), String> {
-    CURRENT.with_borrow(|run| run.as_ref().map_or(Ok(()), |r| r.token.check()))
+    // PR02 releases use raw calls on an unbound cleanup thread.
+    CURRENT.with_borrow(|run| {
+        if let Some(run) = run {
+            run.token.check()?;
+        }
+        super::desktop_guard::check_active()
+    })
 }
 
 pub(super) fn pause(duration: Duration) {
@@ -128,6 +134,7 @@ pub(super) fn post(
     CURRENT.with_borrow(|run| {
         let Some(run) = run else { return post() };
         let mut held = run.held.lock().unwrap_or_else(|e| e.into_inner());
+        // input::post probed before taking the release lock.
         run.token.check()?;
         let at = post()?;
         let window = h.0 as isize;
