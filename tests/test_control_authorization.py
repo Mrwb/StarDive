@@ -29,7 +29,15 @@ def test_card_needs_live_mic_and_client_decision(monkeypatch, text, match):
             s.user_tasks.add(3)
             a = s.live
             card = asyncio.create_task(
-                s.request("id", "confirm.request", 2, confirm_id="id", cmd_id="step", summary="删除选中的文件吗？", countdown_s=10)
+                s.request(
+                    "id",
+                    "confirm.request",
+                    2,
+                    confirm_id="id",
+                    cmd_id="step",
+                    summary="删除选中的文件吗？",
+                    countdown_s=10,
+                )
             )
             await until(lambda: any(k == "confirm.request" for k, _ in messages))
             assert next(d for k, d in messages if k == "confirm.request").get("voice")
