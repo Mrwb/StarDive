@@ -188,3 +188,69 @@ def test_ordinary_runner_fallback_and_exception_cleanup(monkeypatch):
     with pytest.raises(RuntimeError, match="synthetic serve error"):
         event_loop.run_server(fail())
     assert len(seen) == 2 and all(loop.is_closed() for loop in seen)
+
+
+def test_nested_server_start_cannot_replace_an_embedding_loop(monkeypatch):
+    from freefall.server.event_loop import run_server
+
+    async def embedding():
+        current = asyncio.get_running_loop()
+        changed = []
+        original = asyncio.set_event_loop
+
+        def track(loop):
+            changed.append(loop)
+            original(loop)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(asyncio, "set_event_loop", track)
+            nested = asyncio.sleep(0)
+            try:
+                with pytest.raises(RuntimeError, match="running event loop"):
+                    run_server(nested)
+            finally:
+                nested.close()
+        assert changed == []
+        assert asyncio.get_running_loop() is current
+        await asyncio.sleep(0)
+
+    asyncio.run(embedding())
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS kqueue scheduling")
+def test_bursts_and_registration_changes_match_the_standard_selector():
+    from contextlib import ExitStack
+
+    from freefall.server.event_loop import _ServerKqueue
+
+    read, write = selectors.EVENT_READ, selectors.EVENT_WRITE
+    with ExitStack() as stack, selectors.KqueueSelector() as reference, _ServerKqueue() as poll:
+        pairs = [socket.socketpair() for _ in range(24)]
+        for index, (source, peer) in enumerate(pairs):
+            stack.enter_context(source)
+            stack.enter_context(peer)
+            for selector in (reference, poll):
+                selector.register(source, read, index)
+
+        def snapshot(selector):
+            return sorted((key.fd, key.data, mask) for key, mask in selector.select(0))
+
+        for turn in range(32):
+            for index, (source, peer) in enumerate(pairs):
+                if (index + turn) % 3:
+                    peer.sendall(bytes([turn]))
+                for selector in (reference, poll):
+                    selector.modify(source, read | write if (index + turn) % 2 else read, (turn, index))
+            assert snapshot(poll) == snapshot(reference)
+            for index, (source, _) in enumerate(pairs):
+                if (index + turn) % 3:
+                    assert source.recv(1) == bytes([turn])
+                for selector in (reference, poll):
+                    selector.unregister(source)
+                    selector.register(source, read, index)
+            assert snapshot(poll) == snapshot(reference) == []
+        for _, peer in pairs:
+            peer.shutdown(socket.SHUT_WR)
+        ready = snapshot(poll)
+        assert len(ready) == len(pairs)
+        assert ready == snapshot(reference)
