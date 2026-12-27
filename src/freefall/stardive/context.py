@@ -77,17 +77,24 @@ def _db_maint_lock(path: str) -> threading.RLock:
 
 
 # Context-aware sensitive patterns beyond API keys/tokens already handled by redact().
+_KEY_VALUE_LABELS = (
+    r"password|passwd|passcode|pwd|pin|otp|verification\s+code|auth\s+code|passphrase|"
+    r"private[_ -]?key|secret[_ -]?key|cvv|cvc"
+)
+_SPACED_LABELS = r"password|passwd|passcode|otp|pin|cvv|cvc"
+# A necessary condition for either rule on lowercased ASCII. Derive it
+# from the rules themselves, without their boundaries or value requirements.
+_ASCII_FIELD_LABEL = re.compile(rf"(?:{_KEY_VALUE_LABELS}|{_SPACED_LABELS})")
 _SENSITIVE_KV_RE = re.compile(
     r"((?:密码|口令|验证码|动态码|校验码|登录码|取件码|私钥|助记词|银行卡号|信用卡号|身份证号|安全码|"
-    r"\b(?:password|passwd|passcode|pwd|pin|otp|verification\s+code|auth\s+code|passphrase|"
-    r"private[_ -]?key|secret[_ -]?key|cvv|cvc)\b)"
+    rf"\b(?:{_KEY_VALUE_LABELS})\b)"
     r"\s*(?:[:=：]|(?:是|为|填|输入)\s*)\s*)"
     r"([^\s，。；！？、,;!?'\"<>]{3,128})",
     re.I,
 )
 _SENSITIVE_SPACED_RE = re.compile(
     r"((?:密码|口令|验证码|动态码|校验码|登录码|取件码|"
-    r"\b(?:password|passwd|passcode|otp|pin|cvv|cvc)\b)\s+)"
+    rf"\b(?:{_SPACED_LABELS})\b)\s+)"
     r"([A-Za-z0-9._@#$%^&*!+\-/]{4,128})",
     re.I,
 )
@@ -107,8 +114,11 @@ def sanitize_memory_text(
     if not text:
         return text
     cleaned = scrub(text)
-    cleaned = _SENSITIVE_KV_RE.sub(mask_after_prefix, cleaned)
-    cleaned = _SENSITIVE_SPACED_RE.sub(mask_after_prefix, cleaned)
+    # Most compacted action summaries contain no credential field. Keep
+    # Unicode case folding, configured secrets and typed lines independent.
+    if type(cleaned) is not str or not cleaned.isascii() or _ASCII_FIELD_LABEL.search(cleaned.lower()):
+        cleaned = _SENSITIVE_KV_RE.sub(mask_after_prefix, cleaned)
+        cleaned = _SENSITIVE_SPACED_RE.sub(mask_after_prefix, cleaned)
     if redact_type_lines:
         cleaned = _TYPE_LINE_RE.sub(mask_after_prefix, cleaned)
     return cleaned

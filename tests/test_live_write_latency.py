@@ -289,6 +289,77 @@ def test_live_scrubber_decodes_non_ascii_names_and_respects_custom_environments(
         assert scrub(first + " " + next_value) == "[redacted] " + next_value
 
 
+def test_plain_compaction_does_not_rescan_both_sensitive_field_formats(monkeypatch):
+    from freefall.stardive import context
+
+    def unexpected(*_args):
+        pytest.fail("unlabelled ASCII summary scanned by a field-specific expression")
+
+    monkeypatch.setattr(context, "_SENSITIVE_KV_RE", SimpleNamespace(sub=unexpected))
+    monkeypatch.setattr(context, "_SENSITIVE_SPACED_RE", SimpleNamespace(sub=unexpected))
+    summary = "\n".join(f"- step {i}: act=click {400 + i} 500 | receipt=click->ok" for i in range(8))
+    scrub = redaction.batch_redactor(["fixture-rotated-value"], proxy_snapshot=())
+    assert context.sanitize_memory_text(summary, scrub=scrub) == summary
+    assert context.sanitize_memory_text("fixture-rotated-value", scrub=scrub) == "[redacted]"
+    assert context.sanitize_memory_text("type 1234", scrub=scrub, redact_type_lines=True) == "type [redacted]"
+
+
+def test_field_detection_matches_full_rules_including_control_separators_and_unicode():
+    from freefall.stardive import context
+
+    labels = (
+        "password",
+        "passwd",
+        "passcode",
+        "pwd",
+        "pin",
+        "otp",
+        "verification code",
+        "auth code",
+        "passphrase",
+        "privatekey",
+        "private_key",
+        "private key",
+        "private-key",
+        "secretkey",
+        "secret_key",
+        "secret key",
+        "secret-key",
+        "cvv",
+        "cvc",
+        "验证码",
+        "密码",
+        "取件码",
+        "私钥",
+        "银行卡号",
+        "PIN码",
+        "pAſsword",
+        "pİn",
+        "verification\x1ccode",
+        "auth\t\vcode",
+        "verification\ncode",
+        "auth\u00a0code",
+    )
+    scrub = redaction.batch_redactor(proxy_snapshot=())
+    for raw in labels:
+        for label in (raw, raw.upper(), raw.title()):
+            for separator in ("=", ": ", " ", "：", "为"):
+                value = f"step 19: {label}{separator}987654 | type 1"
+                expected = context._SENSITIVE_KV_RE.sub(redaction.mask_after_prefix, scrub(value))
+                expected = context._SENSITIVE_SPACED_RE.sub(redaction.mask_after_prefix, expected)
+                assert context.sanitize_memory_text(value, scrub=scrub) == expected
+
+
+def test_custom_scrubber_result_cannot_hide_field_labels():
+    from freefall.stardive.context import sanitize_memory_text
+
+    class CustomString(str):
+        def lower(self):
+            return ""
+
+    assert sanitize_memory_text("pwd:123456", scrub=CustomString) == "pwd:[redacted]"
+
+
 def test_masking_preserves_prefixes_spacing_and_repeated_matches():
     from freefall.stardive.context import sanitize_memory_text
 
