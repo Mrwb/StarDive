@@ -551,20 +551,23 @@ extension SettingsView {
                 let prompt = tr("选择正在运行的应用", "Choose a running app")
                 SeedSelect(
                     tr("应用", "App"),
-                    selection: $noteApp,
-                    options: Self.appSelectOptions(apps: appNotes.choices, emptyTitle: prompt, selection: noteApp),
+                    selection: $newNote.app,
+                    options: Self.appSelectOptions(apps: appNotes.choices, emptyTitle: prompt, selection: newNote.app),
                     placeholder: prompt,
-                    fallbackTitle: noteApp.isEmpty ? nil : noteApp,
+                    fallbackTitle: newNote.app.isEmpty ? nil : newNote.app,
                     emptyText: tr("未检测到正在运行的应用", "No running apps found"),
                     onOpen: { if !preview { appNotes.refreshChoices() } }
                 )
                 .frame(width: 240)
             }
             HStack {
-                TextField(tr("例如：在邮件中使用指定签名（最多 200 字）", "e.g. Use a specific signature in Mail (max 200 chars)"), text: $noteText).modifier(SeedField())
+                TextField(tr("例如：在邮件中使用指定签名（最多 200 字）", "e.g. Use a specific signature in Mail (max 200 chars)"), text: $newNote.text).modifier(SeedField())
                 Button(tr("添加", "Add note")) {
-                    appNotes.add(app: noteApp, note: noteText) { ok in if ok { noteText = "" } }
-                }.disabled(appNotes.working || noteApp.isEmpty || noteText.trimmingCharacters(in: .whitespaces).isEmpty)
+                    let revision = newNote.revision
+                    appNotes.add(app: newNote.app, note: newNote.text) { ok in
+                        newNote.didAdd(revision: revision, success: ok)
+                    }
+                }.disabled(appNotes.working || newNote.app.isEmpty || newNote.text.trimmingCharacters(in: .whitespaces).isEmpty)
             }
             if let why = appNotes.error { PreferenceHint(why, color: P.danger) }
         }
