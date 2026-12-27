@@ -3,6 +3,18 @@ const {chromium}=require("playwright");
 const fs=require("node:fs"),path=require("node:path"),assert=require("node:assert/strict");
 const evidence=path.resolve(process.argv[2]);
 const assets=path.resolve(__dirname,"../ui");
+async function checkInlineComposition(page,selector){
+  const field=page.locator(selector);
+  await field.fill("未选定的拼音 zhong");
+  const state=await field.evaluate(input=>{
+    const before=window.calls.length;
+    const keys=[{key:"Enter",isComposing:true},{key:"Enter",keyCode:229},{key:"Escape",isComposing:true}];
+    const allowed=keys.map(key=>input.dispatchEvent(new KeyboardEvent("keydown",{...key,bubbles:true,cancelable:true})));
+    return {allowed,standalone:!input.form,kept:input.isConnected,calls:window.calls.slice(before)};
+  });
+  assert.deepEqual(state,{allowed:[true,true,true],standalone:true,kept:true,calls:[]});
+  assert.equal(await field.inputValue(),"未选定的拼音 zhong");
+}
 (async()=>{
  const browser=await chromium.launch({channel:process.platform==="win32"?"msedge":"chrome",headless:true});
  try {
@@ -539,6 +551,7 @@ const assets=path.resolve(__dirname,"../ui");
   await page.locator("#memoryOn").scrollIntoViewIfNeeded();
   await snap("memory");
   await page.click('#memoryList button[aria-label="编辑这条偏好"]');
+  await checkInlineComposition(page,"#memoryList .inlineEdit");
   await page.fill("#memoryList .inlineEdit","默认用简明中文回复");
   await page.press("#memoryList .inlineEdit","Enter");
   assert.match(await page.innerText("#memoryList"),/默认用简明中文回复/);
@@ -552,6 +565,7 @@ const assets=path.resolve(__dirname,"../ui");
   assert.match(await page.innerText("#memoryList"),/还没有/);
   assert.match(await page.innerText("#noteList"),/只在这个应用/);
   await page.click('#noteList button[aria-label="编辑这条备注"]');
+  await checkInlineComposition(page,"#noteList .inlineEdit");
   await page.fill("#noteList .inlineEdit","只在这个应用里改过一次");
   await page.press("#noteList .inlineEdit","Enter");
   assert.match(await page.innerText("#noteList"),/只在这个应用里改过一次/);

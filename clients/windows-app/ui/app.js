@@ -1110,6 +1110,13 @@ function settings(){
   const refreshDraft=bindScope($("obScopes"),$("obTarget"),$("obWhich"),$("obScopeNote"),$("obRefresh"),
     ()=>draftScope,syncSetup);
   let noteVersion=0;
+  function inlineEditKeys(commit,cancel){
+    return ev=>{
+      if(ev.isComposing||ev.keyCode===229)return;
+      if(ev.key==="Enter"){ev.preventDefault();commit();}
+      else if(ev.key==="Escape")cancel();
+    };
+  }
   function noteButton(){
     $("noteAdd").disabled=!$("noteApp").value||!$("noteText").value.trim()||$("noteApp").disabled;
   }
@@ -1172,7 +1179,7 @@ function settings(){
             const commit=()=>{const next=input.value.trim();if(next&&!save.disabled)notesAction("update",name,next,idx,version);};
             save.onclick=commit;
             cancel.onclick=()=>notesAction("read");
-            input.onkeydown=ev=>{if(ev.key==="Enter"){ev.preventDefault();commit();}else if(ev.key==="Escape")notesAction("read");};
+            input.onkeydown=inlineEditKeys(commit,cancel.onclick);
             row.replaceChildren(label,input,save,cancel);
             input.focus();
           };
@@ -1251,7 +1258,7 @@ function settings(){
             const commit=()=>{const next=input.value.trim();if(next)memoryAction("edit",{old_text:text,text:next});};
             save.onclick=commit;
             cancel.onclick=()=>{if(stored)showMemory(stored);};
-            input.onkeydown=ev=>{if(ev.key==="Enter"){ev.preventDefault();commit();}else if(ev.key==="Escape"&&stored)showMemory(stored);};
+            input.onkeydown=inlineEditKeys(commit,cancel.onclick);
             row.replaceChildren(tag,input,save,cancel);
             input.focus();
           };
