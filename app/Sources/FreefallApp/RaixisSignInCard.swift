@@ -33,7 +33,7 @@ struct RaixisCreditWarning: View {
                 .buttonStyle(SeedActionLink())
                 .disabled(state.refreshingRaixisAccount || state.raixisSigningOut)
                 Button(tr("立即充值", "Top up now")) {
-                    NSWorkspace.shared.open(rechargeURL)
+                    if NSWorkspace.shared.open(rechargeURL) { state.creditPageDidOpen() }
                 }
                 .buttonStyle(SeedPrimaryButton())
                 .disabled(state.raixisSigningOut)
@@ -42,7 +42,7 @@ struct RaixisCreditWarning: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            if !isStatic { state.refreshLowCreditBalance() }
+            if !isStatic { state.refreshLowCreditBalance(onActivation: true) }
         }
     }
 }

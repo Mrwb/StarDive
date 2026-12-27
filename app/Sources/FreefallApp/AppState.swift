@@ -1447,11 +1447,21 @@ final class AppState: ObservableObject {
                 endLiveForProviderChange()
             }
         }
+        didSet {
+            guard case .signedIn(let old) = oldValue, let current = lowCreditProfile,
+                  old.email == current.email, !old.email.isEmpty || old.label == current.label else {
+                creditPageOpened = false
+                creditRefreshAfter = nil
+                return
+            }
+        }
     }
     @Published var raixisSigningOut = false
     private var raixisSignInCancel: (() -> Void)?
     @Published private var raixisRefreshCancel: (() -> Void)?
     @Published private(set) var creditRefreshFailed = false
+    private var creditPageOpened = false
+    private var creditRefreshAfter: UUID?
     var refreshingRaixisAccount: Bool { raixisRefreshCancel != nil }
     var lowCreditProfile: RaixisAccount.Profile? {
         guard case .signedIn(let profile) = raixisStatus,
@@ -4251,8 +4261,17 @@ final class AppState: ObservableObject {
         if wasHosted { applyBrainSettings() }
     }
 
-    func refreshLowCreditBalance() {
-        guard lowCreditProfile != nil else { return }
+    func creditPageDidOpen() {
+        if lowCreditProfile != nil && !raixisSigningOut { creditPageOpened = true }
+    }
+
+    func refreshLowCreditBalance(onActivation: Bool = false) {
+        guard lowCreditProfile != nil, !raixisSigningOut else { return }
+        if onActivation && creditPageOpened {
+            creditPageOpened = false
+            // An in-flight lookup may have sampled the balance before the browser visit.
+            if refreshingRaixisAccount { creditRefreshAfter = raixisOpToken }
+        }
         refreshRaixisAccount()
     }
 
@@ -4260,6 +4279,7 @@ final class AppState: ObservableObject {
     func refreshRaixisAccount(showError: Bool = false) {
         guard raixisStatus != .signingIn, !raixisSigningOut, raixisSignOutCancel == nil else { return }
         if !showError && raixisRefreshCancel != nil { return }
+        creditRefreshAfter = nil
         creditRefreshFailed = false
         raixisRefreshCancel?()
         raixisRefreshCancel = nil
@@ -4270,6 +4290,13 @@ final class AppState: ObservableObject {
             finished = true
             guard let self, self.raixisOpToken == token else { return }
             self.raixisRefreshCancel = nil
+            defer {
+                // A cleared warning or a different account discards the pending return.
+                if self.creditRefreshAfter == token && self.raixisOpToken == token {
+                    self.creditRefreshAfter = nil
+                    self.refreshLowCreditBalance()
+                }
+            }
             if let profile = RaixisAccount.Profile.parse(stdout) {
                 let previous = (self.hostedSkydive, self.usesHostedJev)
                 self.raixisStatus = .signedIn(profile)
@@ -4362,7 +4389,10 @@ final class AppState: ObservableObject {
 
     /// Cancels an in-flight background `stardive whoami --json` check on app termination.
     func cancelRaixisRefresh() {
+        creditPageOpened = false
+        creditRefreshAfter = nil
         guard raixisRefreshCancel != nil else { return }
+        raixisOpToken = UUID()
         raixisRefreshCancel?()
         raixisRefreshCancel = nil
     }

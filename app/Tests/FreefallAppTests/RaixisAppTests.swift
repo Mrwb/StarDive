@@ -154,6 +154,52 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
 }
 
 @MainActor
+@Test(arguments: ["low", "timeout", "offline", "recovered", "different", "expired", "cancel"])
+func returningFromCreditPageRechecksOnlyAnUnsettledLookup(outcome: String) {
+    let suite = "com.starixs.StarDive.credit-return-" + outcome
+    let (state, store) = raixisTestState(suite: suite)
+    defer { store.removePersistentDomain(forName: suite) }
+    state.raixisStatus = .signedIn(.init(email: "", displayName: "A", credits: 0))
+    var requests: [(Int32?, Data, Data, Bool) -> Void] = []
+    state.runRaixisCLI = { args, _, done in
+        #expect(args == ["whoami", "--json"])
+        requests.append(done)
+        return {}
+    }
+    let low = Data(#"{"ok":true,"authenticated":true,"display_name":"A","credits":5,"credit_debt":2}"#.utf8)
+    let healthy = Data(#"{"ok":true,"authenticated":true,"display_name":"A","credits":8}"#.utf8)
+    state.refreshLowCreditBalance()
+    state.creditPageDidOpen()
+    state.refreshLowCreditBalance(onActivation: true)
+    state.refreshLowCreditBalance(onActivation: true)
+    #expect(requests.count == 1)
+    guard let first = requests.first else { return }
+    switch outcome {
+    case "timeout": first(nil, Data(), Data(), true)
+    case "offline": first(3, Data(#"{"error":"offline"}"#.utf8), Data(), false)
+    case "recovered": first(0, healthy, Data(), false)
+    case "different": first(0, Data(#"{"ok":true,"authenticated":true,"display_name":"B","credits":0}"#.utf8), Data(), false)
+    case "expired": first(3, Data(#"{"error":"Raixis session expired"}"#.utf8), Data(), false)
+    case "cancel":
+        state.cancelRaixisRefresh()
+        first(0, healthy, Data(), false)
+        #expect(state.lowCreditProfile?.label == "A")
+    default: first(0, low, Data(), false)
+    }
+    let repeatOnce = ["low", "timeout", "offline"].contains(outcome)
+    #expect(requests.count == (repeatOnce ? 2 : 1))
+    #expect(state.refreshingRaixisAccount == repeatOnce)
+    if repeatOnce, requests.count == 2 {
+        requests[1](nil, Data(), Data(), true)
+        #expect(requests.count == 2 && state.creditRefreshFailed && !state.refreshingRaixisAccount)
+        state.refreshLowCreditBalance()
+        #expect(requests.count == 3)
+        requests.last?(0, healthy, Data(), false)
+        #expect(state.lowCreditProfile == nil && !state.creditRefreshFailed)
+    }
+}
+
+@MainActor
 @Test func raixisRefreshAndSignOutBehavior() {
     let (state, store) = raixisTestState(suite: "com.starixs.StarDive.raixis-signout")
     defer { store.removePersistentDomain(forName: "com.starixs.StarDive.raixis-signout") }
