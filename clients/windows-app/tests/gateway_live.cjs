@@ -11,10 +11,11 @@ const path=require("node:path"),assert=require("node:assert/strict");
    page.on("pageerror",e=>errors.push(e.message));
    await page.route("**/*",route=>{
     const u=new URL(route.request().url());
-    if(u.hostname!=="island.invalid"||!["/island.html","/app.js","/style.css","/mark.png"].includes(u.pathname))return route.abort();
+    if(u.hostname!=="island.invalid"||!["/island.html","/surface.js","/app.js","/style.css","/mark.png"].includes(u.pathname))return route.abort();
     return route.fulfill({path:path.resolve(__dirname,"../ui",u.pathname.slice(1))});
    });
    await page.addInitScript(({provider,speech})=>{
+    localStorage.state="处理中";
     localStorage.prefs=JSON.stringify({provider,speech,asrModel:"qwen3-asr:1.7b",mode:"drive",micDevice:"mock-mic",speechLanguage:"zh"});
     window.captures=0;window.liveRequests=0;window.handlers={};window.panels=[];
     window.lines=[];window.stops=0;
@@ -34,6 +35,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
      return stream;
     };
     window.__TAURI__={event:{listen(name,fn){handlers[name]=fn;return ()=>{};}},core:{invoke:async(name,args)=>{
+     if(name==="island_activity")return window.islandActive=args.active;
      if(name==="official_build"||name==="confirmation_default")return true;
      if(name==="set_overlay_visible"){(window.overlayCalls??=[]).push(Boolean(args.visible));return Boolean(args.visible);}
      if(name==="set_voice_shortcut"){(window.shortcutCalls??=[]).push(String(args.spec??""));return String(args.spec??"");}
@@ -54,6 +56,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
        Math.abs(v*(i%2?innerHeight:innerWidth)-expected[i])<0.05),expected);
    };
    await checkShape([186,5,354,41]);
+   assert.deepEqual(await page.evaluate(()=>[islandActive,localStorage.state]),[false,"待命"]);
    assert.equal(await page.evaluate(()=>Math.round(radius*innerHeight)),11);
    const surface=()=>page.locator("#islandSurface").evaluate(canvas=>{
      const ctx=canvas.getContext("2d"),y=Math.round(canvas.height*23/82);
@@ -96,6 +99,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
    await page.click("#mic",{timeout:4000});
     await page.waitForFunction(()=>window.req,null,{timeout:4000});
     assert.equal(await page.evaluate(()=>window.audioSource),"mock-mic");
+    assert.equal(await page.evaluate(()=>islandActive),true);
     assert.equal(await page.evaluate(()=>"micDevice" in req),false);
     assert.equal(await page.evaluate(()=>req.speechLanguage),"zh");
     assert.deepEqual(await page.evaluate(()=>[req.provider,req.speech,captures]),["raixis",speech==="local-live"?speech:"raixis-live",1]);
@@ -222,12 +226,14 @@ const path=require("node:path"),assert=require("node:assert/strict");
    // nor a progress callback may replace the stopped state.
    await page.evaluate(()=>{
      window.oldJournal=req.journalId;
-     handlers.confirm_request({payload:{journalId:oldJournal,confirmId:"42:old",summary:"模拟确认",countdownS:10}});
+     window.oldCard={journalId:oldJournal,confirmId:"42",summary:"模拟确认",scope:"测试窗口",
+       remainingMs:30000,expiresAtMs:Date.now()+30000};
+     handlers.confirm_request({payload:oldCard});
    });
    assert.equal(await page.locator("#confirmBar").evaluate(el=>el.hidden),false);
    await page.evaluate(()=>{
      handlers.cancel();
-     handlers.confirm_request({payload:{confirmId:"42:old",summary:"过期确认"}});
+     handlers.confirm_request({payload:oldCard});
      handlers.progress({payload:{event:"answer",text:"过期回调"}});
      handlers.live({payload:{stream:req.stream,kind:"state",on:true}});
    });
@@ -239,6 +245,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
    await page.evaluate(()=>finishLive());
    await page.waitForFunction(()=>!document.querySelector("#mic").disabled);
    assert.equal(await page.evaluate(()=>localStorage.state),"待命");
+   assert.equal(await page.evaluate(()=>islandActive),false);
    // The native bridge can wake a click-through window without a DOM mousemove.
    await page.evaluate(()=>handlers["island-hover"]({payload:true}));
    await checkShape([5,5,535,75]);
@@ -253,7 +260,10 @@ const path=require("node:path"),assert=require("node:assert/strict");
      handlers["voice-toggle"]();
    });
    await page.waitForFunction(()=>window.req,null,{timeout:4000});
-   await page.evaluate(()=>handlers.confirm_request({payload:{journalId:oldJournal,confirmId:"42:old",summary:"旧任务"}}));
+   await page.evaluate(()=>{
+     if(!oldJournal||req.journalId===oldJournal||Date.now()>=oldCard.expiresAtMs)throw Error("invalid stale-card fixture");
+     handlers.confirm_request({payload:oldCard});
+   });
    assert.equal(await page.locator("#confirmBar").evaluate(el=>el.hidden),true);
    await page.evaluate(()=>{
      const oldValue=localStorage.prefs;

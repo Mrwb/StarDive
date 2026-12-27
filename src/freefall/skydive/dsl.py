@@ -10,6 +10,7 @@ Design goals:
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -46,6 +47,7 @@ VERBS = frozenset(
         "callout",
         "draw_ink",
         "clear",
+        "ui",
         "done",
         "confirm_allow",
         "confirm_deny",
@@ -441,12 +443,17 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
 
     if verb == "type":
         if rest[:1].translate(_SMART) in "\"'":
-            parsed_q = _parse_single_quoted(rest)
-            if parsed_q is not None:
-                text = parsed_q
-            elif verb_word[:1].isupper():
-                text = ""
-            else:
+            text = _parse_single_quoted(rest)
+            if text is None:
+                # Lowercase type also accepts literal mixed text such as '"hello" world'.
+                # An open quote must reach the stream parser's continuation guard.
+                if verb_word[:1].isupper() or _scan_quote_state(rest) is not None:
+                    return None
+                # A quoted value followed by a destination describes an action,
+                # not text to insert. Keep apostrophes in literal text intact.
+                parts = _draw_tokens(rest.translate(_SMART))
+                if not isinstance(parts, Bad) and len(parts) > 2 and parts[1].casefold() in {"in", "into", "on", "to"}:
+                    return None
                 text = rest
         else:
             text = "" if verb_word[:1].isupper() else rest
@@ -514,6 +521,18 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
         if rest[:1].translate(_SMART) in "\"'" and _scan_quote_state(rest) is not None:
             return None
         return ActionCommand(verb, {"text": _strip_quotes(rest)}, raw=raw)
+
+    if verb == "ui":
+        payload_text = rest.strip()
+        if not payload_text.startswith("{"):
+            return None
+        try:
+            parsed = json.loads(payload_text)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(parsed, dict):
+            return None
+        return ActionCommand("ui", parsed, raw=raw)
 
     return None
 
