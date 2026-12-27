@@ -240,5 +240,8 @@ client says another StarDive is running and to close it first, and exits 3.
 
 Dependencies are pinned exactly in `Cargo.toml` and fixed with checksums in
 `Cargo.lock`; build with `--locked`. Add one only pinned, with a reason.
-Linux: `x11rb` 0.13.2, `zbus` 5.13.2 (pure Rust), `jpeg-encoder` 0.6.1 (pure
-Rust, all OSes), `pipewire` 0.9.2 (optional, needs libpipewire-0.3 and clang).
+The Linux client needs Rust 1.89 or newer for `zbus` 6.9.0. It uses
+`futures-lite` 2.6.1 to read portal responses and shortcut signals,
+`x11rb` 0.13.2 for X11, and optionally `pipewire` 0.9.2 for Wayland capture
+(requires libpipewire-0.3 and clang). The Rust clients use the pure Rust
+`jpeg-encoder` 0.6.1.
