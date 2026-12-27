@@ -3991,7 +3991,9 @@ class Session:
                         root = Path(self.cfg.data_dir).expanduser()
 
                         def _load_windows_gate(store_root=root):
-                            settings_, mic_ = MicProfileStore(store_root).resolve_gate_profile()
+                            settings_, mic_ = MicProfileStore(store_root).resolve_gate_profile(
+                                os.environ.get("STARDIVE_WINDOWS_MIC")
+                            )
                             return settings_, mic_, self._make_windows_audio_gate(settings_)
 
                         settings, mic, gate = await asyncio.to_thread(_load_windows_gate)

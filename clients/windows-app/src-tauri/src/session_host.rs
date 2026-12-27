@@ -1537,6 +1537,13 @@ fn ensure_connected_session<'a>(
     let mut fp = BrainFingerprint::new(service.spec.clone(), official);
     fp.base_url = service.base_url.clone();
     fp.extra_args = vec!["--stt".into(), "off".into()];
+    if req["op"] == "live" {
+        let uid = req["micProfile"].as_str().unwrap_or("default");
+        if uid != "default" && (uid.len() != 64 || !uid.bytes().all(|b| b.is_ascii_hexdigit())) {
+            return Err("麦克风标识无效，请重新选择设备。".into());
+        }
+        fp.extra_env.insert("STARDIVE_WINDOWS_MIC".into(), uid.to_owned());
+    }
     if let Some(lang) = req["speechLanguage"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
         fp.extra_env.insert("STARDIVE_SPEECH_LANGUAGE".into(), lang.to_string());
     }

@@ -2266,6 +2266,8 @@ def run(req, extra=b""):
             raise
         except (OSError, ValueError, RuntimeError):
             raise Failure("声纹操作失败。录入时请单独连续说话至少 4 秒，并检查本机模型。") from None
+    if op == "mic_profile":
+        return _mic_profile(req)
     if op == "voice_profile":
         try:
             action = req.get("action")
@@ -3003,6 +3005,68 @@ def fetch_feedback_qr(req, *, cache_path=None, fetcher=None):
         b64 = base64.b64encode(cached_data).decode("ascii")
         return dict(ok=True, source="cache", dataUrl=f"data:{cached_mime};base64,{b64}")
     return dict(ok=True, source="bundled", dataUrl="")
+
+
+def _mic_uid(req):
+    uid = req.get("micProfile", "default")
+    if not isinstance(uid, str) or not re.fullmatch(r"default|[0-9a-f]{64}", uid):
+        raise Failure("麦克风标识无效，请重新选择设备。")
+    return uid
+
+
+def _mic_profile(req):
+    """Local capture only. Never forward samples to a provider or the runtime journal."""
+    from freefall.audio.mic_calibration import MicProfileStore, analyze_calibration
+
+    uid = _mic_uid(req)
+    store = MicProfileStore()
+    action = req.get("action")
+    if action == "set-mode":
+        mode = req.get("mode")
+        if mode not in ("auto", "quiet", "nearfield"):
+            raise Failure("请选择有效的收音灵敏度。")
+        store.set_mode(uid, mode)
+    elif action == "delete":
+        store.delete_profile(uid)
+    elif action == "calibrate":
+        from freefall.audio.silero import SileroDetector
+        from freefall.live.base import resample_pcm16
+
+        raw = req.get("pcm")
+        if not isinstance(raw, str) or len(raw) != 13 * 48000 * 4 // 3:
+            raise Failure("录音不完整，请重新校准。")
+        try:
+            pcm = base64.b64decode(raw, validate=True)
+            if len(pcm) != 13 * 48000:
+                raise ValueError
+        except ValueError:
+            raise Failure("校准录音无效，请重试。") from None
+        speech = pcm[3 * 48000:]
+        try:
+            vad = SileroDetector(require_firered=True)
+            if not vad.available or vad.backend != "firered":
+                raise Failure("语音检测模型未就绪，请先准备模型。")
+            analysis = analyze_calibration(
+                resample_pcm16(pcm[:3 * 48000], 24000, 16000),
+                resample_pcm16(speech, 24000, 16000),
+                vad=vad,
+            )
+        except ValueError:
+            raise Failure("有效人声不足，请靠近麦克风自然朗读。") from None
+        except RuntimeError:
+            raise Failure("语音检测失败，请检查本机语音模型。") from None
+        store.save_calibration(uid, "", analysis)
+        if req.get("updateSpeaker") is True:
+            # Only use already installed models. Updating a template never opts the user in.
+            if not _windows_voice_models_ready():
+                raise Failure("麦克风已校准。请先下载声纹模型，再更新个人声纹。")
+            try:
+                _enroll_voice_profile(speech, enabled=_voice_profile_status()["enabled"])
+            except Failure as exc:
+                raise Failure(f"麦克风已校准，声纹未更新。{exc}") from None
+    elif action != "status":
+        raise Failure("未知麦克风设置操作。")
+    return store.status_payload(uid)
 
 
 def _voice_profile_store():

@@ -146,8 +146,7 @@ impl Drop for ChildJob {
 
 struct ChildJobState(Option<Arc<ChildJob>>);
 
-/// Tracks the active `local-live` stream ID when `bridge.py` owns the on-device
-/// continuous transcription session (keeping raw audio strictly local).
+/// Legacy bridge stream slot. Desktop requests reject local Live before dispatch.
 #[derive(Clone, Default)]
 struct BridgeLiveStream(Arc<Mutex<Option<String>>>);
 
@@ -364,7 +363,7 @@ fn run_bridge_audio_worker<F>(
 
 /// Non-blocking bounded stdin writer for `bridge.py`: carries both prioritized
 /// control JSON lines (never blocking `execute()`'s stdout loop) and droppable
-/// PCM frames for on-device `local-live` runs.
+/// PCM frames for the legacy bridge protocol.
 struct BridgeAudioForwarder {
     queue: Arc<(Mutex<BridgeAudioQueue>, Condvar)>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
@@ -490,13 +489,12 @@ impl Drop for BridgeAudioForwarder {
     }
 }
 
-/// Returns true when a `live` request must stay on the on-device `bridge.py`
-/// offline transcription path instead of streaming raw audio over `SessionHost`.
-fn live_uses_bridge(req: &Value) -> bool {
+/// Identify legacy local Live requests so they can be rejected before capture.
+fn legacy_local_live(req: &Value) -> bool {
     req["speech"].as_str().map(str::trim) == Some("local-live")
 }
 
-/// RAII guard ensuring `Running.0`, `ActiveChild`, and any `local-live` bridge
+/// RAII guard ensuring `Running.0`, `ActiveChild`, and the legacy bridge
 /// stream slot are always cleared even if `execute()` returns early or unwinds.
 struct RunningSlotGuard<'a> {
     runtime: &'a Running,
@@ -1082,7 +1080,7 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
             app.state::<session_host::SessionHost>()
                 .update_raixis_profile(Some(session_host::RaixisProfile::from_bridge_value(&val)));
         }
-        // Re-check after `whoami` to close the TOCTOU window with a concurrent `local-live` start.
+        // Re-check after `whoami` in case a bridge operation started concurrently.
         if app.state::<Running>().0.lock().is_ok_and(|l| l.is_some()) {
             return Err("请先停止当前任务".into());
         }
@@ -1094,7 +1092,7 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
         }
         return res;
     }
-    if op == "live" && !live_uses_bridge(&req) {
+    if op == "live" {
         if app.state::<Running>().0.lock().is_ok_and(|l| l.is_some()) {
             return Err("请先停止当前任务".into());
         }
@@ -1108,7 +1106,7 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
             app.state::<session_host::SessionHost>()
                 .update_raixis_profile(Some(session_host::RaixisProfile::from_bridge_value(&val)));
         }
-        // Re-check after `whoami` to close the TOCTOU window with a concurrent `local-live` start.
+        // Re-check after `whoami` in case a bridge operation started concurrently.
         if app.state::<Running>().0.lock().is_ok_and(|l| l.is_some()) {
             return Err("请先停止当前任务".into());
         }
@@ -1146,6 +1144,7 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
             | "live"
             | "voice"
             | "voice_profile"
+            | "mic_profile"
             | "asr_model"
             | "version_info"
             | "update_check"
@@ -1164,7 +1163,7 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
     let read_memory = (memory_op || op == "speaker") && req["action"] == "read";
     let job = !(read_memory
         || (key_op && op.ends_with("_status"))
-        || (op == "voice_profile" && req["action"] == "status")
+        || (matches!(op, "voice_profile" | "mic_profile") && req["action"] == "status")
         || matches!(
             op,
             "screens"
@@ -1528,15 +1527,28 @@ async fn live_text(app: AppHandle, window: WebviewWindow, stream: String, text: 
 }
 
 #[tauri::command]
-async fn native_mic_devices(app: AppHandle, window: WebviewWindow) -> Result<Vec<Value>, String> {
+async fn native_mic_devices(
+    app: AppHandle,
+    window: WebviewWindow,
+    device_id: Option<String>,
+    device_label: Option<String>,
+) -> Result<Vec<Value>, String> {
     if !matches!(window.label(), "main" | "island") {
         return Err("拒绝请求".into());
     }
     tauri::async_runtime::spawn_blocking(move || {
         let devices = app.state::<native_audio::NativeAudioService>().list_devices()?;
+        let selected = if device_id.as_deref().is_some_and(|id| !id.is_empty()) {
+            freefall_windows::audio::match_device(&devices, device_id.as_deref(), device_label.as_deref())
+        } else {
+            devices.iter().find(|d| d.is_default)
+        };
         Ok(devices
-            .into_iter()
-            .map(|d| json!({"id": d.id, "name": d.name, "isDefault": d.is_default}))
+            .iter()
+            .map(|d| {
+                json!({"id": d.id, "name": d.name, "isDefault": d.is_default,
+                "selected": selected.is_some_and(|s| s.id == d.id)})
+            })
             .collect())
     })
     .await
@@ -1878,6 +1890,10 @@ async fn install_update(app: AppHandle, window: WebviewWindow, version: String) 
 
 #[tauri::command]
 async fn request(app: AppHandle, window: WebviewWindow, req: Value) -> Result<Value, String> {
+    // Older WebViews can still send local-live. Never reinterpret it as cloud audio.
+    if req["op"] == "live" && legacy_local_live(&req) {
+        return Err("当前使用本机转写，连续语音已关闭。".into());
+    }
     if !matches!(window.label(), "main" | "island")
         || (req["op"].as_str().is_some_and(key_operation) && window.label() != "main")
         || (req["op"] == "live" && (window.label() != "island" || !window.is_visible().unwrap_or(false)))
@@ -1895,6 +1911,7 @@ async fn request(app: AppHandle, window: WebviewWindow, req: Value) -> Result<Va
                     | "recharge"
                     | "logout"
                     | "voice_profile"
+                    | "mic_profile"
                     | "notes"
                     | "speaker"
                     | "asr_model"
@@ -1916,7 +1933,7 @@ async fn request(app: AppHandle, window: WebviewWindow, req: Value) -> Result<Va
         funnel::report(&app, profile.as_ref(), "raixis", funnel::Stage::Share, mode);
         return Ok(Value::Null);
     }
-    let reservation = if req["op"] == "task" || (req["op"] == "live" && !live_uses_bridge(&req)) {
+    let reservation = if req["op"] == "task" || req["op"] == "live" {
         Some(app.state::<session_host::SessionHost>().reserve(app.clone())?)
     } else {
         None
@@ -2188,12 +2205,15 @@ mod shell_tests {
     }
 
     #[test]
-    fn local_live_routes_to_bridge_and_repacketizes_20ms_frames_to_2732_b64() {
-        assert!(live_uses_bridge(&json!({"op": "live", "speech": "local-live"})));
-        assert!(live_uses_bridge(&json!({"op": "live", "speech": " local-live "})));
-        assert!(!live_uses_bridge(&json!({"op": "live", "speech": "raixis-live"})));
-        assert!(!live_uses_bridge(&json!({"op": "live"})));
+    fn recognizes_legacy_local_live_before_dispatch() {
+        assert!(legacy_local_live(&json!({"op": "live", "speech": "local-live"})));
+        assert!(legacy_local_live(&json!({"op": "live", "speech": " local-live "})));
+        assert!(!legacy_local_live(&json!({"op": "live", "speech": "raixis-live"})));
+        assert!(!legacy_local_live(&json!({"op": "live"})));
+    }
 
+    #[test]
+    fn bridge_repacketizes_20ms_frames_to_2732_b64() {
         let mut q = BridgeAudioQueue::default();
         let frame20ms = vec![0x42u8; freefall_windows::audio::LIVE_PACKET_BYTES];
         // 2 * 960 = 1920 < 2048 -> 0 emitted; 3rd 960 = 2880 -> 1 emitted (2048 B -> 2732 b64 chars), 832 B left.
