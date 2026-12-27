@@ -590,6 +590,7 @@ class Session:
         self._stardive_start = None
         self._fastbrain_purge_lock = asyncio.Lock()
         self._fastbrain_purge_thread_lock = threading.Lock()
+        self._legacy_memory_clear_lock = threading.Lock()
         self._fastbrain_purge_gen = 0
         self._fastbrain_purge_active = False
         # Set from session.create: the app the client aims input at, if any.
@@ -2250,7 +2251,7 @@ class Session:
             b.provider.use_session_hint(self._openrouter_reasoning)
         return b
 
-    def _purge_managed_fastbrain_db(self) -> None:
+    def _purge_managed_fastbrain_db(self, *, legacy_only: bool = False, retry_sidecars: bool = False) -> None:
         """Purge the managed fast-brain SQLite store for an authenticated local owner.
 
         Serializes open + `purge_scope` + `VACUUM` off the event loop whenever a
@@ -2266,6 +2267,7 @@ class Session:
         from freefall.stardive.memory_policy import (
             MANAGED_DB_FILENAME,
             _PRE_STARDIVE_DB_FILENAME,
+            _clear_pre_stardive_store,
             _unlink_corrupt_sqlite_files,
             is_corrupt_sqlite_error,
         )
@@ -2273,21 +2275,36 @@ class Session:
         base_dir = Path(data_dir).expanduser()
         db_path = base_dir / MANAGED_DB_FILENAME
         stale_db_path = base_dir / _PRE_STARDIVE_DB_FILENAME
-        has_db = db_path.exists() and not db_path.is_symlink()
-        has_stale = stale_db_path.exists() and not stale_db_path.is_symlink()
+        has_db = not legacy_only and db_path.exists() and not db_path.is_symlink()
+        try:
+            has_stale = not stale_db_path.is_symlink() and stale_db_path.is_file()
+            sidecars_only = retry_sidecars and not has_stale
+            if sidecars_only:
+                has_stale = any(Path(str(stale_db_path) + tail).is_file() for tail in ("-wal", "-shm"))
+        except OSError as exc:
+            # An inaccessible old name must not prevent clearing the current store.
+            has_stale = sidecars_only = False
+            log(f"memory.clear old store check failed, retry on next clear: {type(exc).__name__}")
         if not has_db and not has_stale:
-            self._pending_fastbrain_purge = False
+            if not legacy_only:
+                self._pending_fastbrain_purge = False
             return
         import sqlite3
         from freefall.stardive.context import ColdMemoryStore
 
-        self._fastbrain_purge_gen += 1
+        def _clear_previous() -> None:
+            try:
+                with self._legacy_memory_clear_lock:
+                    _clear_pre_stardive_store(stale_db_path, sidecars_only=sidecars_only)
+            except OSError as exc:
+                log(f"memory.clear old store failed, retry on next clear: {type(exc).__name__}")
+
+        if has_db:
+            self._fastbrain_purge_gen += 1
         gen = self._fastbrain_purge_gen
 
         def _purge_and_vacuum_sync() -> None:
             with self._fastbrain_purge_thread_lock:
-                if stale_db_path.exists() and not stale_db_path.is_symlink():
-                    _unlink_corrupt_sqlite_files(stale_db_path)
                 if not db_path.exists() or db_path.is_symlink():
                     return
                 try:
@@ -2308,15 +2325,19 @@ class Session:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             try:
-                _purge_and_vacuum_sync()
-                self._pending_fastbrain_purge = False
+                if has_db:
+                    _purge_and_vacuum_sync()
+                    self._pending_fastbrain_purge = False
             except Exception as exc:
                 self._pending_fastbrain_purge = True
                 log(f"memory.clear managed fastbrain store failed: {type(exc).__name__}: {exc}")
+            if has_stale:
+                _clear_previous()
             return
 
-        self._pending_fastbrain_purge = True
-        self._fastbrain_purge_active = True
+        if has_db:
+            self._pending_fastbrain_purge = True
+            self._fastbrain_purge_active = True
 
         async def _bg_purge() -> None:
             async with self._fastbrain_purge_lock:
@@ -2337,7 +2358,17 @@ class Session:
                     if not self._closed and self.memory_on:
                         self._refresh_memory_agents()
 
-        task = loop.create_task(_bg_purge(), name="fastbrain-db-purge")
+        # Retiring old files must not delay the current purge or affect a
+        # reopened store. An active writer handles its own current purge.
+        async def _clear_stores() -> None:
+            try:
+                if has_db:
+                    await _bg_purge()
+            finally:
+                if has_stale:
+                    await asyncio.to_thread(_clear_previous)
+
+        task = loop.create_task(_clear_stores(), name="fastbrain-db-purge")
         self._live_writes.add(task)
         task.add_done_callback(self._live_writes.discard)
 
@@ -2383,7 +2414,9 @@ class Session:
                     ):
                         revoked_disk = True
                     retiring.revoke_memory()
-            if not revoked_disk:
+            if clear:
+                self._purge_managed_fastbrain_db(legacy_only=revoked_disk, retry_sidecars=True)
+            elif not revoked_disk:
                 self._purge_managed_fastbrain_db()
         elif self.memory and changed:
             self.voice_session_id = "s_" + uuid.uuid4().hex
