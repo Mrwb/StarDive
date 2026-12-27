@@ -1038,7 +1038,13 @@ def scale_frame(
                 )
                 if ready is not None:
                     return ready
-            rgb = im.convert("RGB")
+            if im.format == "JPEG" and im.mode == "RGB":
+                # Converting RGB to RGB copies the full frame. Load our own
+                # decoder's pixels before leaving the in-memory stream.
+                im.load()
+                rgb: Image.Image = im
+            else:
+                rgb = im.convert("RGB")
     else:
         rgb = image.convert("RGB")
         src_w, src_h = rgb.size
