@@ -143,21 +143,13 @@ with (
         env = spawn.call_args_list[-2].kwargs["env"]
         assert env["STARDIVE_GATEWAY_MIC"] == "1"
         assert "STARDIVE_WINDOWS_ASR" not in env
-    for spec in ("sensevoice:small", "qwen3-asr:0.6b", "qwen3-asr:1.7b"):
-        os.environ["STARDIVE_ISLAND_INPUT"] = "1"
-        spawn.side_effect = [service, client]
-        client.stdin.write.reset_mock()
-        local = bridge.Task()
-        local.record = Mock()
-        local_req = {**req, "speech": "local-live", "asrModel": spec}
-        if official:
-            expect_official_notice("官方发行版仅支持星图锐识实时语音", local.run, local_req)
-            client.stdin.write.assert_not_called()
-            continue
-        with patch("freefall.audio.windows_asr.installed", return_value=True):
-            local.run(local_req)
-        client.stdin.write.assert_called_once_with(b"drive\tRaixis-Live\n")
-        assert spawn.call_args_list[-2].kwargs["env"]["STARDIVE_WINDOWS_ASR"] == spec
+    os.environ["STARDIVE_ISLAND_INPUT"] = "1"
+    try:
+        bridge.Task().run({**req, "speech": "local-live"})
+    except bridge.Failure:
+        pass
+    else:
+        raise AssertionError("retired route started a bridge")
     with patch("freefall.audio.windows_asr.installed", return_value=False):
         try:
             bridge.local_model({"asrModel": "qwen3-asr:1.7b"})
@@ -165,7 +157,7 @@ with (
             assert "下载" in str(exc)
         else:
             raise AssertionError("missing local model silently accepted")
-    assert spawn.call_count == (6 if official else 12)
+    assert spawn.call_count == 6
 print("PASS account-only service, Windows live marker, answer, completion, mismatched routes blocked")
 
 with (
