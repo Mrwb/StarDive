@@ -57,8 +57,7 @@ class Client:
                 result["error"] = "stale_target"
             await self.session.receive(json.dumps({"type": "computer.command.results", "data": {"results": [result]}}))
             if self.outcome in {"success", "refused"}:
-                # The test may already have published another frame before the first command.
-                asyncio.get_running_loop().call_soon(lambda: self.frame(self.session.ring.seq + 1))
+                asyncio.get_running_loop().call_soon(self.frame, len(self.commands) + 1)
 
 
 @pytest.mark.parametrize("outcome", ["success", "refused", "missing", "takeover", "frozen"])
@@ -1740,6 +1739,8 @@ def test_audio_samples_shared_cursor_at_speech_end(case, monkeypatch):
         if case == "switched":
             client.frame(2)
             s.ring.newest().meta["display"] = 8
+            # Only this scenario adds a frame before the first command receipt.
+            monkeypatch.setattr(client, "frame", lambda seq: Client.frame(client, seq + 1))
         await agent.start()
         try:
             async with asyncio.timeout(3):
@@ -1747,6 +1748,8 @@ def test_audio_samples_shared_cursor_at_speech_end(case, monkeypatch):
                     await asyncio.sleep(0)
                 await agent.turn
             assert not marked[0]
+            if case == "switched":
+                assert s.ring.seq == 2 + len(client.commands)
             if case == "moved":
                 assert not marked[1]
                 assert "cursor=(250,500)" in sent[0]
