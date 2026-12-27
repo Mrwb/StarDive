@@ -2971,7 +2971,7 @@ fn transcribe_recording(
     {
         return Err("当前会话的转写设置已变化，请重新录音。".into());
     }
-    if !(9600..=1_440_000).contains(&pcm.len()) || !pcm.len().is_multiple_of(2) {
+    if !(9600..=1_440_000).contains(&pcm.len()) || pcm.len() & 1 != 0 {
         return Err("录音长度无效，请重试。".into());
     }
     run.check()?;

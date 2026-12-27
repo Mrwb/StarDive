@@ -3035,13 +3035,13 @@ def _mic_profile(req):
                 raise ValueError
         except ValueError:
             raise Failure("校准录音无效，请重试。") from None
-        speech = pcm[3 * 48000:]
+        speech = pcm[3 * 48000 :]
         try:
             vad = SileroDetector(require_firered=True)
             if not vad.available or vad.backend != "firered":
                 raise Failure("语音检测模型未就绪，请先准备模型。")
             analysis = analyze_calibration(
-                resample_pcm16(pcm[:3 * 48000], 24000, 16000),
+                resample_pcm16(pcm[: 3 * 48000], 24000, 16000),
                 resample_pcm16(speech, 24000, 16000),
                 vad=vad,
             )
@@ -3281,12 +3281,9 @@ if __name__ == "__main__":
             private_row(
                 dict(
                     event="route",
-                    speech=route
-                    if route in ("local", "whisper-local", "raixis", "raixis-live")
-                    else None,
+                    speech=route if route in ("local", "whisper-local", "raixis", "raixis-live") else None,
                     model=model
-                    if route == "local"
-                    and model in ("sensevoice:small", "qwen3-asr:0.6b", "qwen3-asr:1.7b")
+                    if route == "local" and model in ("sensevoice:small", "qwen3-asr:0.6b", "qwen3-asr:1.7b")
                     else None,
                 )
             )

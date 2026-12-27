@@ -310,7 +310,7 @@ impl PrioritizedSender {
     /// Completed push-to-talk clips cannot use the lossy realtime queue. Queue bounded
     /// chunks in the same FIFO as input.audio.end so the end cannot pass the audio.
     pub fn send_recording(&self, ts: f64, pcm: &[u8]) -> Result<u32, String> {
-        if !(9600..=1_440_000).contains(&pcm.len()) || !pcm.len().is_multiple_of(2) {
+        if !(9600..=1_440_000).contains(&pcm.len()) || pcm.len() & 1 != 0 {
             return Err("invalid recording length".into());
         }
         static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
