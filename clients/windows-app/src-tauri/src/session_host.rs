@@ -1405,8 +1405,8 @@ fn execute_task(
                     let _ = s.client.send_memory_set(&mem.format_context(), Some(mem.enabled), None);
                 }
             }
-            Err(_) => {
-                let _ = app.emit_to("main", "storage-warning", "本机记忆未保存，请检查存储权限。");
+            Err(message) => {
+                let _ = app.emit_to("main", "storage-warning", message);
             }
             Ok(None) => {}
         }
@@ -2574,58 +2574,116 @@ fn memory_path(home: &Path, provider: &str) -> PathBuf {
     home.join(".stardive").join(format!("memory-{provider}.bin"))
 }
 
-fn load_dpapi_memory(home: &Path, provider: &str) -> Result<LocalMemory, String> {
-    let path = memory_path(home, provider);
-    let _guard = storage::lock(&path).map_err(|_| "无法锁定本机记忆")?;
-    read_memory_locked(&path, provider)
-}
-
-fn read_memory_locked(path: &Path, provider: &str) -> Result<LocalMemory, String> {
-    let Some(bytes) = storage::read(path).map_err(|_| "无法读取本机记忆")? else {
-        return Ok(LocalMemory::default());
-    };
-    let mut raw = dpapi_unprotect(&bytes)?;
-    let tag = format!("stardive-memory-{provider}-v1\0");
+fn decode_memory(bytes: &[u8], tag: &str) -> Result<Value, String> {
+    let mut raw = dpapi_unprotect(bytes)?;
     let parsed = raw
         .strip_prefix(tag.as_bytes())
         .ok_or_else(|| "记忆校验标记不符".to_string())
-        .and_then(|body| serde_json::from_slice::<Value>(body).map_err(|_| "记忆格式异常".to_string()));
+        .and_then(|body| {
+            serde_json::from_slice::<Value>(body).map_err(|_| "记忆格式异常".to_string())
+        });
     zeroize_bytes(&mut raw);
-    let val = parsed?;
-    let entries = |arr: &Value| -> Result<Vec<String>, String> {
-        let items = arr.as_array().filter(|a| a.len() <= MEMORY_ENTRY_LIMIT).ok_or("记忆列表异常")?;
-        items.iter().map(|v| v.as_str()
-            .filter(|t| !t.is_empty() && t.chars().count() <= 200)
-            .map(str::to_owned).ok_or_else(|| "记忆内容异常".to_owned())).collect()
-    };
-    Ok(LocalMemory {
-        enabled: val["enabled"].as_bool().ok_or("记忆开关异常")?,
-        tasks: entries(&val["tasks"])?,
-        preferences: entries(&val["preferences"])?,
-    })
+    parsed
+}
+
+fn encode_memory(data: &Value, tag: &str) -> Result<Vec<u8>, String> {
+    let mut payload = tag.as_bytes().to_vec();
+    let result = serde_json::to_writer(&mut payload, data)
+        .map_err(|_| "无法序列化记忆".to_string())
+        .and_then(|_| dpapi_protect(&payload));
+    zeroize_bytes(&mut payload);
+    result
+}
+
+fn memory_entries(value: &Value) -> Result<Vec<String>, String> {
+    value
+        .as_array()
+        .filter(|a| a.len() <= MEMORY_ENTRY_LIMIT)
+        .ok_or("记忆列表异常")?
+        .iter()
+        .map(|v| {
+            v.as_str()
+                .filter(|t| !t.is_empty() && t.chars().count() <= 200)
+                .map(str::to_owned)
+                .ok_or_else(|| "记忆内容异常".to_owned())
+        })
+        .collect()
+}
+
+fn load_dpapi_memory(home: &Path, provider: &str) -> Result<LocalMemory, String> {
+    memory_transaction(home, provider, None).map(|(mem, _)| mem)
 }
 
 fn record_memory(home: &Path, provider: &str, text: &str) -> Result<Option<LocalMemory>, String> {
+    memory_transaction(home, provider, Some(text)).map(|(mem, changed)| changed.then_some(mem))
+}
+
+// Use the same provider-scoped encrypted delta, privacy epoch and committed
+// retry id as windows_memory.py. Never replay an old snapshot over settings.
+fn memory_transaction(
+    home: &Path,
+    provider: &str,
+    text: Option<&str>,
+) -> Result<(LocalMemory, bool), String> {
     let path = memory_path(home, provider);
-    let _guard = storage::lock(&path).map_err(|_| "无法锁定本机记忆")?;
-    let mut mem = read_memory_locked(&path, provider)?;
-    if !mem.record_task(text) {
-        return Ok(None);
+    let (_guard, raw) = storage::lock(&path).map_err(|_| "无法锁定本机记忆")?;
+    let tag = format!("stardive-memory-{provider}-v1\0");
+    let mut data = match &raw {
+        None => json!({"enabled":true,"tasks":[],"preferences":[]}),
+        Some(bytes) => decode_memory(bytes, &tag)?,
+    };
+    let mut mem = LocalMemory {
+        enabled: data["enabled"].as_bool().ok_or("记忆开关异常")?,
+        tasks: memory_entries(&data["tasks"])?,
+        preferences: memory_entries(&data["preferences"])?,
+    };
+    if !mem.enabled {
+        return Ok((mem, false));
     }
-    let mut payload = format!("stardive-memory-{provider}-v1\0").into_bytes();
-    let mut json_bytes = serde_json::to_vec(&json!({
-        "enabled": mem.enabled,
-        "tasks": mem.tasks,
-        "preferences": mem.preferences,
-    }))
-    .map_err(|_| "无法序列化记忆".to_string())?;
-    payload.extend_from_slice(&json_bytes);
-    zeroize_bytes(&mut json_bytes);
-    let encrypted = dpapi_protect(&payload);
-    zeroize_bytes(&mut payload);
-    let encrypted = encrypted?;
-    storage::replace(&path, &encrypted).map_err(|_| "无法保存本机记忆")?;
-    Ok(Some(mem))
+    let pending = path.with_extension("pending.bin");
+    let retry_tag = format!("stardive-memory-{provider}-pending-v1\0");
+    let previous = storage::read(&pending).map_err(|_| "无法读取暂存记忆")?;
+    let mut retry_tasks = Vec::new();
+    let mut retry_prefs = Vec::new();
+    let mut replay = false;
+    if let Some(bytes) = &previous {
+        let delta = decode_memory(bytes, &retry_tag)?;
+        let id = delta["id"].as_str().ok_or("暂存记忆标记异常")?;
+        if delta["epoch"] == data["_storageEpoch"] && data["_appliedRetry"] != id {
+            retry_tasks = memory_entries(&delta["tasks"])?;
+            retry_prefs = memory_entries(&delta["preferences"])?;
+            for task in retry_tasks.iter().rev() {
+                push_recent(&mut mem.tasks, task.clone());
+            }
+            for pref in retry_prefs.iter().rev() {
+                push_recent(&mut mem.preferences, pref.clone());
+            }
+            data["_appliedRetry"] = json!(id);
+            replay = true;
+        }
+    }
+    let added = text.is_some_and(|title| mem.record_task(title));
+    if added || replay {
+        data["tasks"] = json!(mem.tasks);
+        data["preferences"] = json!(mem.preferences);
+        let encrypted = encode_memory(&data, &tag)?;
+        if storage::replace(&path, &encrypted, raw.as_deref()).is_err() {
+            if added {
+                push_recent(&mut retry_tasks, mem.tasks[0].clone());
+                let id = windows::core::GUID::new().map_err(|_| "无法生成暂存编号")?;
+                let delta = json!({"id":format!("{id:?}"),"tasks":retry_tasks,
+                    "preferences":retry_prefs,"epoch":data["_storageEpoch"]});
+                let bytes = encode_memory(&delta, &retry_tag)?;
+                storage::replace(&pending, &bytes, previous.as_deref())
+                    .map_err(|_| "本机记忆未保存，请检查存储权限。")?;
+            }
+            return Err("本机记忆已加密暂存，恢复访问后将重试。".into());
+        }
+    }
+    if previous.is_some() && storage::read(&pending).is_ok_and(|current| current == previous) {
+        let _ = fs::remove_file(pending);
+    }
+    Ok((mem, added || replay))
 }
 
 // ---------------------------------------------------------------------------
@@ -2802,14 +2860,26 @@ fn fail_closed_confirm(app: &AppHandle, client: &mut Client<PrioritizedWsTranspo
     }
 }
 
-fn record_task_history(service_home: &Path, req: &Value, status: &str, result: &str, started: SystemTime) -> Result<(), String> {
+fn record_task_history(
+    service_home: &Path,
+    req: &Value,
+    status: &str,
+    result: &str,
+    started: SystemTime,
+) -> Result<(), String> {
     let title = req["text"].as_str().unwrap_or("").trim();
     if title.is_empty() {
         return Ok(());
     }
-    let started_ms = started.duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+    let started_ms = started
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
     let duration_ms = started.elapsed().unwrap_or_default().as_millis() as u64;
-    let id = format!("{:?}", windows::core::GUID::new().map_err(|_| "无法生成任务记录编号")?);
+    let id = format!(
+        "{:?}",
+        windows::core::GUID::new().map_err(|_| "无法生成任务记录编号")?
+    );
     let entry = json!({
         "id": id,
         "title": title.chars().take(200).collect::<String>(),
@@ -2823,52 +2893,96 @@ fn record_task_history(service_home: &Path, req: &Value, status: &str, result: &
     });
     let dir = service_home.join(".stardive");
     if append_history(&dir, &entry).is_err() {
-        let pending = dir.join(format!(".task-pending-{id}.json"));
-        storage::replace(&pending, &serde_json::to_vec(&entry).map_err(|_| "无法编码任务记录")?)
-            .map_err(|_| "任务记录未保存，请检查存储权限。")?;
+        let files = pending_history(&dir).map_err(|_| "无法读取暂存目录")?;
+        let seq = files
+            .last()
+            .and_then(|name| name.strip_prefix(".task-pending-v2-"))
+            .and_then(|rest| rest.split('-').next()?.parse::<u64>().ok())
+            .unwrap_or(0)
+            .saturating_add(1);
+        let pending = dir.join(format!(".task-pending-v2-{seq:020}-{id}.json"));
+        storage::replace(
+            &pending,
+            &serde_json::to_vec(&entry).map_err(|_| "无法编码任务记录")?,
+            None,
+        )
+        .map_err(|_| "任务记录未保存，请检查存储权限。")?;
         return Err("任务记录已暂存，恢复访问后刷新任务记录即可合并。".into());
     }
     Ok(())
 }
 
+fn pending_history(dir: &Path) -> std::io::Result<Vec<String>> {
+    let mut files = Vec::new();
+    for file in fs::read_dir(dir)? {
+        let name = file?.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.starts_with(".task-pending-") && name.ends_with(".json") {
+            files.push(name.to_owned());
+        }
+    }
+    files.sort_by(|a, b| {
+        a.starts_with(".task-pending-v2-")
+            .cmp(&b.starts_with(".task-pending-v2-"))
+            .then(a.cmp(b))
+    });
+    Ok(files)
+}
+
 fn append_history(dir: &Path, entry: &Value) -> std::io::Result<()> {
     use std::io::ErrorKind::InvalidData;
     let path = dir.join("task-history.json");
-    let _guard = storage::lock(&path)?;
-    let mut items: Vec<Value> = match storage::read(&path)? {
+    let (_guard, snapshot) = storage::lock(&path)?;
+    let mut items: Vec<Value> = match &snapshot {
         None => Vec::new(),
-        Some(bytes) => serde_json::from_slice(&bytes)?,
+        Some(bytes) => serde_json::from_slice(bytes)?,
     };
-    let valid = |item: &Value| item["id"].is_string() && item["title"].is_string()
-        && (item.get("startedAt").is_none() || item["startedAt"].is_u64());
+    let valid = |item: &Value| {
+        item["id"].is_string()
+            && item["title"].is_string()
+            && (item.get("startedAt").is_none() || item["startedAt"].is_u64())
+    };
     if !items.iter().all(valid) {
         return Err(InvalidData.into());
     }
     let mut pending = Vec::new();
-    for file in fs::read_dir(dir)? {
-        let file = file?;
-        let name = file.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with(".task-pending-") && name.ends_with(".json") {
-            let file = file.path();
-            let item: Value = serde_json::from_slice(&storage::read(&file)?.ok_or(InvalidData)?)?;
-            if !valid(&item) {
-                return Err(InvalidData.into());
-            }
-            if !items.iter().any(|old| old["id"] == item["id"]) {
-                items.push(item);
-            }
-            pending.push(file);
+    for name in pending_history(dir)? {
+        let file = dir.join(&name);
+        let raw = storage::read(&file)?.ok_or(InvalidData)?;
+        let mut item: Value = serde_json::from_slice(&raw)?;
+        if !valid(&item) {
+            return Err(InvalidData.into());
         }
+        let alternate = format!(
+            "{}~{}",
+            item["id"].as_str().ok_or(InvalidData)?,
+            name.trim_end_matches(".json")
+        );
+        if items
+            .iter()
+            .any(|old| old["id"] == alternate || (old["id"] == item["id"] && old != &item))
+        {
+            item["id"] = json!(alternate);
+        }
+        match items.iter().find(|old| old["id"] == item["id"]) {
+            None => items.insert(0, item),
+            Some(old) if old == &item => {}
+            Some(_) => return Err(InvalidData.into()),
+        }
+        pending.push((file, raw));
     }
-    // Only terminal tasks are persisted. Current active/queued tasks live in the host.
+    // Newest first in commit order. System time can move backwards.
     items.insert(0, entry.clone());
-    items.sort_by_key(|item| std::cmp::Reverse(item["startedAt"].as_u64().unwrap_or(0)));
     items.truncate(HISTORY_LIMIT);
-    storage::replace(&path, &serde_json::to_vec_pretty(&items)?)?;
-    for file in pending {
-        // If cleanup fails, id-based merging will ignore duplicates next time.
-        let _ = fs::remove_file(file);
+    storage::replace(
+        &path,
+        &serde_json::to_vec_pretty(&items)?,
+        snapshot.as_deref(),
+    )?;
+    for (file, raw) in pending {
+        if storage::read(&file).is_ok_and(|current| current.as_ref() == Some(&raw)) {
+            let _ = fs::remove_file(file);
+        }
     }
     Ok(())
 }
@@ -3256,7 +3370,8 @@ mod tests {
     #[test]
     #[ignore = "run with STARDIVE_TEST_PYTHON and PYTHONPATH=src for Windows bridge interop"]
     fn windows_storage_python_interop() {
-        let home = std::env::temp_dir().join(format!("interop-{:?}", windows::core::GUID::new().unwrap()));
+        let home =
+            std::env::temp_dir().join(format!("interop-{:?}", windows::core::GUID::new().unwrap()));
         fs::create_dir(&home).unwrap();
         let python = std::env::var_os("STARDIVE_TEST_PYTHON").expect("project Python");
         let run = |script: &str| {
@@ -3265,7 +3380,8 @@ mod tests {
                 .env("USERPROFILE", &home)
                 .env("HOME", &home)
                 .arg(&home)
-                .status().unwrap();
+                .status()
+                .unwrap();
             assert!(status.success());
         };
         record_memory(&home, "ark", "native").unwrap();
@@ -3297,33 +3413,131 @@ store.update(dict(action="add", text="python"))
         let saved = load_dpapi_memory(&home, "ark").unwrap();
         assert_eq!(saved.tasks, ["next", "native"]);
         assert_eq!(saved.preferences, ["python"]);
+        let old = fs::read(&path).unwrap();
+        let tag = "stardive-memory-ark-v1\0";
+        let mut data = decode_memory(&old, tag).unwrap();
+        data["future"] = json!({"keep": [1, "ok"]});
+        storage::replace(&path, &encode_memory(&data, tag).unwrap(), Some(&old)).unwrap();
+        let held =
+            std::os::windows::fs::OpenOptionsExt::share_mode(fs::File::options().read(true), 1)
+                .open(&path)
+                .unwrap();
+        assert!(record_memory(&home, "ark", "rust retry").is_err());
+        drop(held);
+        run(r#"
+import sys
+from pathlib import Path
+from unittest.mock import patch
+from freefall.server.windows_memory import Memory, storage
+assert Path.home() == Path(sys.argv[1])
+store = Memory("ark")
+assert store.tasks == ["rust retry", "next", "native"]
+with patch.object(storage, "_publish", side_effect=PermissionError):
+    try:
+        store.record("python retry")
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError("expected write failure")
+"#);
+        let saved = load_dpapi_memory(&home, "ark").unwrap();
+        assert_eq!(
+            saved.tasks,
+            ["python retry", "rust retry", "next", "native"]
+        );
+        let data = decode_memory(&fs::read(&path).unwrap(), tag).unwrap();
+        assert_eq!(data["future"], json!({"keep": [1, "ok"]}));
+        assert!(!path.with_extension("pending.bin").exists());
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn history_keeps_rewound_and_colliding_entries_and_rejects_stale_writes() {
+        let home =
+            std::env::temp_dir().join(format!("history-{:?}", windows::core::GUID::new().unwrap()));
+        fs::create_dir(&home).unwrap();
+        let dir = home.join(".stardive");
+        let history = dir.join("task-history.json");
+        let old: Vec<_> = (1..=200)
+            .map(|i| json!({"id":i.to_string(),"title":"old","startedAt":i}))
+            .collect();
+        let bytes = serde_json::to_vec(&old).unwrap();
+        storage::replace(&history, &bytes, None).unwrap();
+        assert!(storage::replace(&history, b"[]", None).is_err());
+        assert!(storage::replace(&history, b"[]", Some(b"stale")).is_err());
+        assert_eq!(fs::read(&history).unwrap(), bytes);
+        let pending = dir.join(".task-pending-1.json");
+        let delta = br#"{"id":"1","title":"different","startedAt":0}"#;
+        storage::replace(&pending, delta, None).unwrap();
+        let new = json!({"id":"new","title":"today","startedAt":0});
+        append_history(&dir, &new).unwrap();
+        let items: Vec<Value> = serde_json::from_slice(&fs::read(&history).unwrap()).unwrap();
+        assert_eq!(items.len(), 200);
+        assert_eq!(items[0], new);
+        assert_eq!(items[1]["title"], "different");
+        assert_ne!(items[1]["id"], "1");
+        assert_eq!(items[2..], old[..198]);
+        // Simulate interruption after replace, before removing the pending entry.
+        storage::replace(&pending, delta, None).unwrap();
+        append_history(&dir, &json!({"id":"next","title":"next"})).unwrap();
+        let items: Vec<Value> = serde_json::from_slice(&fs::read(&history).unwrap()).unwrap();
+        assert_eq!(
+            items
+                .iter()
+                .filter(|item| item["title"] == "different")
+                .count(),
+            1
+        );
+        assert!(!pending.exists());
         fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
     fn private_storage_round_trip_and_failed_replacement() {
         use std::os::windows::fs::OpenOptionsExt;
-        let home = std::env::temp_dir().join(format!("storage-{:?}", windows::core::GUID::new().unwrap()));
+        let home =
+            std::env::temp_dir().join(format!("storage-{:?}", windows::core::GUID::new().unwrap()));
         fs::create_dir(&home).unwrap();
         let dir = home.join(".stardive");
         record_memory(&home, "ark", "first").unwrap();
         let path = memory_path(&home, "ark");
         let old = fs::read(&path).unwrap();
-        let hold = fs::File::options().read(true).share_mode(1).open(&path).unwrap();
+        let hold = fs::File::options()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
         assert!(record_memory(&home, "ark", "second").is_err());
         assert_eq!(fs::read(&path).unwrap(), old);
         drop(hold);
-        assert_eq!(load_dpapi_memory(&home, "ark").unwrap().tasks, ["first"]);
+        assert_eq!(
+            load_dpapi_memory(&home, "ark").unwrap().tasks,
+            ["second", "first"]
+        );
         let corrupt = dpapi_protect(b"stardive-memory-ark-v1\0{}").unwrap();
         fs::write(&path, &corrupt).unwrap();
         assert!(record_memory(&home, "ark", "third").is_err());
         assert_eq!(fs::read(&path).unwrap(), corrupt);
         let history = dir.join("task-history.json");
-        let old: Vec<_> = (0..50).map(|i| json!({"id":i.to_string(),"title":"old","startedAt":i})).collect();
+        let old: Vec<_> = (0..50)
+            .map(|i| json!({"id":i.to_string(),"title":"old","startedAt":i}))
+            .collect();
         let bytes = serde_json::to_vec(&old).unwrap();
         fs::write(&history, &bytes).unwrap();
-        let hold = fs::File::options().read(true).share_mode(0).open(&history).unwrap();
-        let record = || record_task_history(&home, &json!({"text":"new"}), "done", "ok", SystemTime::now());
+        let hold = fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&history)
+            .unwrap();
+        let record = || {
+            record_task_history(
+                &home,
+                &json!({"text":"new"}),
+                "done",
+                "ok",
+                SystemTime::now(),
+            )
+        };
         assert!(record().is_err());
         drop(hold);
         assert_eq!(fs::read(&history).unwrap(), bytes);

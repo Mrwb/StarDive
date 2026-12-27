@@ -2241,7 +2241,7 @@ def run(req, extra=b""):
         if provider not in ("raixis", "ark"):
             raise Failure("当前模型服务没有本机记忆。")
         try:
-            store = Memory(provider)
+            store = Memory(provider, recover=req.get("action") == "read")
         except PermissionError:
             raise Failure("没有权限访问本机记忆，请检查存储权限。") from None
         except (OSError, ValueError, RecursionError):
@@ -2388,10 +2388,7 @@ def _history_entry(item):
     return item
 
 
-def _load_history():
-    from freefall.server import windows_storage as storage
-
-    raw = storage.read_existing(_history_path())
+def _load_history(raw):
     if raw is None:
         return []
     data = json.loads(raw.decode("utf-8"))
@@ -2400,47 +2397,76 @@ def _load_history():
     return [_history_entry(item) for item in data]
 
 
-def _save_history(entries):
+def _save_history(entries, expected=None):
     from freefall.server import windows_storage as storage
 
-    storage.replace(_history_path(), json.dumps(entries[:HISTORY_LIMIT], ensure_ascii=False, indent=2).encode())
+    storage.replace(
+        _history_path(), json.dumps(entries[:HISTORY_LIMIT], ensure_ascii=False, indent=2).encode(), expected
+    )
+
+
+def _pending_history(directory):
+    # Old random names have no ordering information. Replay those first.
+    legacy, ordered = [], []
+    for file in directory.iterdir():
+        if file.name.startswith(".task-pending-") and file.suffix == ".json":
+            (ordered if file.name.startswith(".task-pending-v2-") else legacy).append(file)
+    return sorted(legacy, key=lambda p: p.name) + sorted(ordered, key=lambda p: p.name)
+
+
+def _stage_history(entry):
+    from freefall.server import windows_storage as storage
+
+    directory = _history_path().parent
+    storage.prepare(directory)
+    files = _pending_history(directory)
+    seq = 1
+    if files and files[-1].name.startswith(".task-pending-v2-"):
+        seq += int(files[-1].name.split("-")[3])
+    pending = directory / f".task-pending-v2-{seq:020}-{entry['id']}.json"
+    storage.replace(pending, json.dumps(entry, ensure_ascii=False).encode())
 
 
 def _history_transaction(action, new=None):
     from freefall.server import windows_storage as storage
 
     path = _history_path()
-    with storage.locked(path):
-        items = _load_history()
-        pending = []
+    with storage.locked(path) as snapshot:
+        items = _load_history(snapshot)
+        files = _pending_history(path.parent)
+        if action == "clear":
+            if files:
+                raise Failure("有待恢复的任务记录，请先刷新，核对后再清空。")
+            _save_history([], snapshot)
+            return []
+        by_id = {item["id"]: item for item in items}
         additions = []
-        seen = {item["id"] for item in items}
-        for file in path.parent.iterdir():
-            if not (file.name.startswith(".task-pending-") and file.suffix == ".json"):
-                continue
+        pending = []
+        for file in files:
             raw = storage.read_existing(file)
             if raw is None:
                 raise OSError("missing pending history")
             item = _history_entry(json.loads(raw.decode("utf-8")))
-            if item["id"] not in seen:
+            # Use a stable alternate id if the payload differs. A crash after
+            # commit but before cleanup must not insert the same delta twice.
+            alternate = f"{item['id']}~{file.stem}"
+            if alternate in by_id or (item["id"] in by_id and by_id[item["id"]] != item):
+                item["id"] = alternate
+            if item["id"] not in by_id:
                 additions.append(item)
-                seen.add(item["id"])
-            pending.append(file)
-        if action == "clear" and pending:
-            raise Failure("有待恢复的任务记录，请先刷新，核对后再清空。")
+                by_id[item["id"]] = item
+            elif by_id[item["id"]] != item:
+                raise ValueError("conflicting recovered history")
+            pending.append((file, raw))
         if new is not None:
             additions.append(new)
         if additions:
-            # Windows only journals terminal tasks. Active/queued runs stay in the host.
-            items = sorted(additions + items, key=lambda item: item.get("startedAt", 0), reverse=True)[:HISTORY_LIMIT]
-            _save_history(items)
-        # On a failed cleanup the next transaction de-duplicates by id. Clear
-        # only after cleanup succeeds so an old journal cannot resurrect data.
-        for file in pending:
-            file.unlink()
-        if action == "clear":
-            _save_history([])
-            return []
+            # The file itself is newest-first. Wall time is for display only.
+            items = (additions[::-1] + items)[:HISTORY_LIMIT]
+            _save_history(items, snapshot)
+        for file, raw in pending:
+            if storage.read_existing(file) == raw:
+                file.unlink()
         return items
 
 
@@ -2448,7 +2474,6 @@ def record_history_entry(req, *, status, result, started):
     import uuid
 
     from freefall.redact import redact
-    from freefall.server import windows_storage as storage
 
     title = redact(str(req.get("text") or "").strip())[:200]
     if not title:
@@ -2468,9 +2493,8 @@ def record_history_entry(req, *, status, result, started):
         _history_transaction("append", entry)
     except (OSError, ValueError, RecursionError):
         # This bridge exits after each task. Preserve only the delta for retry.
-        pending = _history_path().with_name(f".task-pending-{entry['id']}.json")
         try:
-            storage.replace(pending, json.dumps(entry, ensure_ascii=False).encode())
+            _stage_history(entry)
         except (OSError, ValueError):
             emit("status", text="任务记录未保存，请检查存储权限。")
         else:

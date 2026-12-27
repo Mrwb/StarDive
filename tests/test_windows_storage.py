@@ -108,7 +108,7 @@ def test_failed_replace_and_decrypt_keep_memory(bridge, monkeypatch):
         def fail(*args):
             raise PermissionError
 
-        mp.setattr(os, "replace", fail)
+        mp.setattr(wm.storage, "_publish", fail)
         with pytest.raises(PermissionError):
             store.update(dict(action="clear"))
     assert store.tasks == ["first"]
@@ -172,3 +172,156 @@ def test_windows_private_acl_and_shared_directory_rejected(bridge):
         assert path.read_bytes() == before
     finally:
         sec.SetFileSecurity(directory, sec.DACL_SECURITY_INFORMATION, original)
+
+
+def test_vanishing_file_cannot_reset_opt_out_or_history(bridge, monkeypatch):
+    path = seed(bridge)
+    memory = wm.Memory("ark")
+    memory.update(dict(action="add", text="original"))
+    memory.update(dict(action="toggle", enabled=False))
+    old = {file: file.read_bytes() for file in (path, memory.path)}
+    calls = dict.fromkeys(old, 0)
+    original = Path.lstat
+
+    def temporarily_missing(file):
+        if file in calls:
+            calls[file] += 1
+            if calls[file] == 2:
+                moved = file.rename(file.with_suffix(".away"))
+                try:
+                    return original(file)
+                finally:
+                    moved.rename(file)
+        return original(file)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "lstat", temporarily_missing)
+        append(bridge)
+        with pytest.raises(OSError):
+            memory.record("blocked")
+    for file, data in old.items():
+        assert file.read_bytes() == data
+    assert not wm.Memory("ark").enabled
+    assert len(bridge.handle_history({})["items"]) == 51
+
+
+@pytest.mark.parametrize("initial", [0, 50])
+def test_external_write_before_publish_is_not_overwritten(bridge, monkeypatch, initial):
+    path = seed(bridge, initial) if initial else bridge._history_path()
+    original = os.fsync
+    injected = False
+
+    def change(fd):
+        nonlocal injected
+        original(fd)
+        if not injected:
+            injected = True
+            rows = json.loads(path.read_bytes()) if initial else []
+            rows.append(dict(id="other", title="external"))
+            path.write_text(json.dumps(rows), encoding="utf-8")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "fsync", change)
+        append(bridge)
+    assert injected
+    rows = bridge.handle_history({})["items"]
+    assert len(rows) == initial + 2
+    assert {"external", "new"} <= {row["title"] for row in rows}
+
+
+def test_rewind_and_conflicting_pending_id(bridge):
+    path = seed(bridge, 200)
+    old = json.loads(path.read_bytes())
+    old[0]["id"] = "a" * 32
+    path.write_text(json.dumps(old), encoding="utf-8")
+    pending = path.with_name(".task-pending-" + "a" * 32 + ".json")
+    pending.write_text(json.dumps(dict(old[0], title="different", startedAt=0)), encoding="utf-8")
+    bridge.record_history_entry({"text": "after rollback"}, status="done", result="", started=0)
+    for _ in range(2):
+        items = bridge.handle_history({})["items"]
+        assert [x["title"] for x in items[:2]] == ["after rollback", "different"]
+        assert items[2:] == old[:198]
+        assert len({x["id"] for x in items}) == 200
+    assert not pending.exists()
+
+
+@pytest.mark.parametrize("action", ["recover", "clear", "disable"])
+def test_encrypted_retry_respects_privacy_and_unknown_fields(bridge, monkeypatch, action):
+    store = wm.Memory("ark")
+    data = dict(store.snapshot(), future={"value": [1, "test"]})
+    store.path.write_bytes(wm._windows_session_bytes(store.tag + json.dumps(data).encode(), protect=True))
+    original = wm.storage._publish
+
+    def fail(src, dst):
+        if dst == store.path:
+            raise PermissionError
+        original(src, dst)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(wm.storage, "_publish", fail)
+        with pytest.raises(OSError):
+            store.record("remember that I prefer tea")
+        assert all(b"I prefer tea" not in p.read_bytes() for p in store.path.parent.glob("*.bin"))
+    if action == "clear":
+        store.update(dict(action="clear"))
+    elif action == "disable":
+        store.update(dict(action="toggle", enabled=False))
+        store.update(dict(action="toggle", enabled=True))
+    store.record("next")
+    saved = wm.Memory("ark")
+    assert saved.preferences == (["I prefer tea"] if action == "recover" else [])
+    assert saved.tasks == (["next", "remember that I prefer tea"] if action == "recover" else ["next"])
+    raw = wm._windows_session_bytes(store.path.read_bytes(), protect=False)
+    assert json.loads(raw[len(store.tag) :])["future"] == data["future"]
+
+
+def test_failed_add_then_disabled_with_orphaned_retry(bridge, monkeypatch):
+    mem = wm.Memory("ark")
+    mem.record("kept")
+    with monkeypatch.context() as mp:
+
+        def fail(*args):
+            raise PermissionError
+
+        mp.setattr(wm.storage, "_publish", fail)
+        with pytest.raises(OSError):
+            mem.update({"action": "add", "text": "private preference"})
+    pending = mem.pending.read_bytes()
+    assert b"private preference" not in pending
+    mem.update({"action": "toggle", "enabled": False})
+    # A leftover temporary file cannot override a disable/re-enable cycle.
+    mem.pending.write_bytes(pending)
+    mem.update({"action": "toggle", "enabled": True})
+    assert wm.Memory("ark").snapshot() == dict(enabled=True, tasks=["kept"], preferences=[])
+
+
+def test_interrupted_cleanup_is_idempotent(bridge):
+    path = seed(bridge)
+    entry = dict(id="0", title="changed", startedAt=0)
+    file = path.parent / ".task-pending-0.json"
+    for _ in range(2):
+        file.write_text(json.dumps(entry), encoding="utf-8")
+        items = bridge.handle_history({})["items"]
+        assert len(items) == 51
+        assert items[0]["title"] == "changed"
+        assert len({i["id"] for i in items}) == 51
+
+
+def test_in_place_writer_during_publication(bridge, monkeypatch):
+    path = seed(bridge)
+    if os.name != "nt":
+        pytest.skip("Windows share modes")
+    publish = wm.storage._publish
+    blocked = []
+
+    def attempt(tmp, dst):
+        if dst == path:
+            with pytest.raises(PermissionError):
+                path.write_bytes(b"[]")
+            blocked.append(True)
+        publish(tmp, dst)
+
+    monkeypatch.setattr(wm.storage, "_publish", attempt)
+    append(bridge)
+    assert blocked == [True]
+    assert len(bridge.handle_history({})["items"]) == 51
