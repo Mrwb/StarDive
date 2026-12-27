@@ -964,6 +964,7 @@ fn execute_task(
 
     let mut answers: Vec<String> = Vec::new();
     let mut needs_input = false;
+    let mut task_needs_input = false;
     let mut question_options: Vec<String> = Vec::new();
     let mut our_task_id: Option<Value> = None;
     let mut task_state: Option<String> = None;
@@ -1205,6 +1206,9 @@ fn execute_task(
                         };
                         if mine && (our_task_id.is_some() || matches!(t.state.as_str(), "done" | "stopped")) {
                             task_state = Some(t.state.clone());
+                            if let Some(waiting) = task_input_update(our_task_id.as_ref(), t) {
+                                task_needs_input = waiting;
+                            }
                         }
                         if mine && !busy_seen {
                             match task_state.as_deref() {
@@ -1270,7 +1274,7 @@ fn execute_task(
         } else {
             answers.join("\n")
         },
-        "needs_input": needs_input,
+        "needs_input": needs_input || task_needs_input,
     });
     if !question_options.is_empty() {
         out["options"] = json!(question_options);
@@ -1393,6 +1397,7 @@ fn execute_live(
     let mut last_sample = started;
     let mut action_armed_at: Option<Instant> = None;
     let mut task_active = false;
+    let mut visible_task = None;
     let mut muted = false;
     let mut last_answers: Vec<String> = Vec::new();
     let mut end_error: Option<String> = None;
@@ -1760,11 +1765,9 @@ fn execute_live(
                 }
                 BrainEvent::TaskUpdated(t) => {
                     task_active = t.state == "active";
-                    let _ = app.emit_to(
-                        "island",
-                        "live",
-                        json!({"stream": stream_id, "kind": "task", "state": t.state}),
-                    );
+                    if let Some(notice) = live_task_notice(&mut visible_task, &stream_id, t) {
+                        let _ = app.emit_to("island", "live", notice);
+                    }
                 }
                 BrainEvent::Label(l) => {
                     if matches!(l.label.as_str(), "Listening" | "Working") {
@@ -2685,6 +2688,43 @@ fn record_task_history(service_home: &Path, req: &Value, status: &str, result: &
     }
 }
 
+fn is_user_task(task: &freefall_client_core::protocol::TaskUpdated) -> bool {
+    matches!(task.origin.as_deref(), None | Some("user"))
+        && (task.task_id.is_i64() || task.task_id.is_u64() || task.task_id.is_string())
+}
+
+// A plain say can be a question. Until the idle label arrives, a later update
+// may clear this hint without clearing an explicit question or its options.
+fn task_input_update(current: Option<&Value>, task: &freefall_client_core::protocol::TaskUpdated) -> Option<bool> {
+    if current != Some(&task.task_id) || !is_user_task(task) {
+        return None;
+    }
+    Some(task.state == "done" && task.needs_input == Some(true))
+}
+
+// A new stream can join mid-task without seeing the active update.
+// Keep this ID local to the island feed, separate from the native mute and stop path.
+fn live_task_notice(
+    current: &mut Option<Value>,
+    stream: &str,
+    task: &freefall_client_core::protocol::TaskUpdated,
+) -> Option<Value> {
+    if !is_user_task(task) {
+        return None;
+    }
+    match task.state.as_str() {
+        // A spoken supplement can restart the same task without a stopped event.
+        "active" => *current = Some(task.task_id.clone()),
+        "done" | "stopped" | "queued" if current.as_ref().is_none_or(|id| id == &task.task_id) => *current = None,
+        _ => return None,
+    }
+    let mut notice = json!({"stream":stream,"kind":"task","state":task.state});
+    if task.state == "done" && task.needs_input == Some(true) {
+        notice["needs_input"] = json!(true);
+    }
+    Some(notice)
+}
+
 fn clean_options(raw: Option<&[String]>) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -2784,6 +2824,59 @@ mod tests {
         assert_eq!(bytes, pcm);
         assert_eq!(bridge.seq.load(Ordering::Relaxed), 1);
         assert!(errors.try_recv().is_err());
+    }
+
+    #[test]
+    fn only_the_bound_user_task_can_set_or_clear_its_question_hint() {
+        let id = json!(7);
+        let mut task = freefall_client_core::protocol::TaskUpdated {
+            task_id: id.clone(),
+            state: "done".into(),
+            title: "sample".into(),
+            origin: Some("user".into()),
+            needs_input: Some(true),
+        };
+        assert_eq!(task_input_update(None, &task), None);
+        assert_eq!(task_input_update(Some(&json!(8)), &task), None);
+        assert_eq!(task_input_update(Some(&id), &task), Some(true));
+        task.origin = Some("model".into());
+        assert_eq!(task_input_update(Some(&id), &task), None);
+        task.origin = None;
+        task.needs_input = None;
+        assert_eq!(task_input_update(Some(&id), &task), Some(false));
+        task.state = "active".into();
+        task.needs_input = Some(true);
+        assert_eq!(task_input_update(Some(&id), &task), Some(false));
+        task.task_id = Value::Null;
+        assert_eq!(task_input_update(Some(&Value::Null), &task), None);
+    }
+
+    #[test]
+    fn live_task_notices_follow_only_the_current_user_task() {
+        let mut current = None;
+        let mut show = |id: i64, state: &str, origin: &str, needs: Option<bool>| {
+            let task = freefall_client_core::protocol::TaskUpdated {
+                task_id: json!(id),
+                state: state.into(),
+                title: "sample".into(),
+                origin: Some(origin.into()),
+                needs_input: needs,
+            };
+            live_task_notice(&mut current, "test", &task)
+        };
+        let plain = |state: &str| json!({"stream":"test","kind":"task","state":state});
+        let asked = json!({"stream":"test","kind":"task","state":"done","needs_input":true});
+        assert_eq!(show(1, "done", "user", Some(true)), Some(asked.clone()));
+        assert_eq!(show(1, "done", "user", None), Some(plain("done")));
+        assert_eq!(show(2, "active", "user", Some(true)), Some(plain("active")));
+        assert_eq!(show(2, "active", "user", None), Some(plain("active")));
+        assert_eq!(show(1, "done", "user", Some(true)), None);
+        assert_eq!(show(3, "active", "model", None), None);
+        assert_eq!(show(3, "done", "model", Some(true)), None);
+        assert_eq!(show(2, "queued", "user", None), Some(plain("queued")));
+        assert_eq!(show(2, "done", "user", Some(true)), Some(asked));
+        assert_eq!(show(4, "stopped", "user", Some(true)), Some(plain("stopped")));
+        assert_eq!(current, None);
     }
 
     #[test]
