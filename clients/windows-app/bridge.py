@@ -3041,13 +3041,13 @@ def _mic_profile(req):
                 raise ValueError
         except ValueError:
             raise Failure("校准录音无效，请重试。") from None
-        speech = pcm[3 * 48000:]
+        speech = pcm[3 * 48000 :]
         try:
             vad = SileroDetector(require_firered=True)
             if not vad.available or vad.backend != "firered":
                 raise Failure("语音检测模型未就绪，请先准备模型。")
             analysis = analyze_calibration(
-                resample_pcm16(pcm[:3 * 48000], 24000, 16000),
+                resample_pcm16(pcm[: 3 * 48000], 24000, 16000),
                 resample_pcm16(speech, 24000, 16000),
                 vad=vad,
             )
