@@ -104,7 +104,9 @@ const assets=path.resolve(__dirname,"../ui");
         return {choices:["Sample"],notes};
       }
       if(req.op==="funnel")return {ok:true,stage:req.stage};
+      if(req.op==="recharge")return {};
       if(req.op==="whoami"){
+        if(window.holdBalance)await new Promise(resolve=>{window.holdBalance=false;window.finishBalance=resolve;});
         if(window.offline)throw new Error("服务暂不可用");
         return window.account||{signed:true,name:"示例账号",credits:123,debt:0};
       }
@@ -222,6 +224,52 @@ const assets=path.resolve(__dirname,"../ui");
   await snap("general");
   assert.deepEqual(await page.evaluate(()=>calls.filter(x=>x==="whoami")),["whoami"]);
   assert.equal(await page.textContent("#profile"),"示例账号 · 123 积分");
+  // Top-up is external. A successful browser launch is not proof that credits arrived.
+  await page.evaluate(()=>{
+    window.account={signed:true,name:"示例账号",credits:0,debt:12};
+    dispatchEvent(new StorageEvent("storage",{key:"raixisBalanceRefresh"}));
+  });
+  await page.waitForSelector("#accountBanner");
+  assert.match(await page.innerText("#accountBannerText"),/欠费 12 积分/);
+  assert.equal(await page.isVisible("#balanceRefresh"),true);
+  await snap("credit-debt");
+  await page.click("#accountBannerAction");
+  assert.equal(await page.evaluate(()=>calls.at(-1)),"recharge");
+  assert.equal(await page.isVisible("#accountBanner"),true);
+  await page.evaluate(()=>{
+    window.offline=true;
+    dispatchEvent(new Event("focus"));
+  });
+  await page.waitForSelector("#balanceError");
+  assert.match(await page.innerText("#accountBannerText"),/欠费 12 积分/);
+  await snap("credit-offline");
+  await page.evaluate(()=>{window.offline=false;account.debt=0;});
+  await page.click("#balanceRefresh");
+  assert.match(await page.innerText("#accountBannerText"),/积分余额不足/);
+  assert.equal(await page.isVisible("#balanceError"),false);
+  await page.evaluate(()=>{account.credits=123;account.debt=1;});
+  await page.click("#balanceRefresh");
+  assert.match(await page.innerText("#accountBannerText"),/欠费 1 积分/);
+  const before=await page.evaluate(()=>{
+    account.debt=0;
+    window.holdBalance=true;
+    const count=calls.length;
+    dispatchEvent(new Event("focus"));
+    dispatchEvent(new Event("focus"));
+    return count;
+  });
+  assert.equal(await page.isDisabled("#balanceRefresh"),true);
+  assert.deepEqual(await page.evaluate(n=>calls.slice(n).filter(x=>x==="whoami"),before),["whoami"]);
+  await page.evaluate(()=>window.finishBalance());
+  await page.waitForSelector("#accountBanner",{state:"hidden"});
+  assert.equal(await page.textContent("#profile"),"示例账号 · 123 积分");
+  await snap("credit-restored");
+  assert.equal(await page.evaluate(()=>{
+    const count=calls.length;
+    dispatchEvent(new Event("focus"));
+    return calls.slice(count).includes("whoami");
+  }),false);
+  console.log("PASS credit debt, retry, zero balance, focus refresh, coalescing and recovery");
   assert.match(await page.innerText("#modelSummary"),/星图锐识/);
   assert.match(await page.innerText("#speechSummary"),/连续语音.*星图锐识/);
   assert.match(await page.innerText("#summary"),/开始共享时鼠标所在屏幕/);
@@ -293,6 +341,10 @@ const assets=path.resolve(__dirname,"../ui");
   assert.match(await page.textContent("#login"),/锐识账号/);
   await page.click("#login");
   assert.equal(await page.textContent("#profile"),"示例账号 · 0 积分");
+  await page.evaluate(()=>window.account.credits=100);
+  await page.click("#whoami");
+  assert.equal(await page.locator("#accountBanner").evaluate(el=>el.hidden),true);
+  assert.equal(await page.textContent("#profile"),"示例账号 · 100 积分");
   await page.evaluate(()=>window.offline=true);
   await page.click("#whoami");
   assert.equal(await page.textContent("#profile"),"账号状态暂时无法确认");
@@ -300,6 +352,8 @@ const assets=path.resolve(__dirname,"../ui");
   await page.evaluate(()=>{window.offline=false;window.account={signed:false,expired:true}});
   await page.click("#whoami");
   assert.equal(await page.textContent("#profile"),"登录已过期，请重新登录");
+  assert.equal(await page.textContent("#accountBannerAction"),"立即登录");
+  assert.equal(await page.locator("#balanceRefresh").evaluate(el=>el.hidden),true);
   assert.equal(await page.isVisible("#login"),true);
   // Local and cloud transcription share the same interaction mode selector.
   await page.click("#tabs button:last-child");

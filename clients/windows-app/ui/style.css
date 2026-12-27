@@ -157,6 +157,9 @@ main{flex:1;min-width:0;display:flex;flex-direction:column}header{height:74px;di
 .sideQuit{margin-top:8px;width:100%;background:#fff!important;color:#49585e!important}
 .bannerCard{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 14px;border:1px solid #e7c995;background:#fff7e6;color:#704617;border-radius:12px;margin-bottom:12px;font-size:13px}
 .bannerCard button{background:var(--accent);color:#fff;white-space:nowrap}
+#accountBanner>div{flex:1;overflow-wrap:anywhere}
+#balanceError{display:block;margin-top:4px;font-size:12px}
+#balanceRefresh{background:transparent;color:var(--accent);border:1px solid currentColor}
 .sectionHead{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:30px 0 12px;padding-bottom:10px;border-bottom:1px solid var(--line)}
 .sectionHead h3{margin:0!important;padding:0!important;border:0!important}
 .badge{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:500;background:var(--wash);color:var(--accent);white-space:nowrap}
