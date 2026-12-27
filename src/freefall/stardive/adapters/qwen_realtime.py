@@ -412,6 +412,51 @@ class _SessionParamRejected(RuntimeError):
     """Non-fatal server error rejecting a session.update parameter combination."""
 
 
+def _is_session_param_rejection(error: object) -> bool:
+    """Return True only when an error clearly indicates unsupported session parameters."""
+    if fatal_telemetry_status(error) is not None:
+        return False
+    code = _extract_error_code(error).lower()
+    if _refusal_status(code) is not None:
+        return False
+    msg = str(error.get("message") or "").lower() if isinstance(error, dict) else ""
+    combined = f"{code} {msg}"
+    if any(
+        k in combined
+        for k in (
+            "rate_limit",
+            "ratelimit",
+            "throttl",
+            "429",
+            "too_many",
+            "internal",
+            "server_error",
+            "service_unavailable",
+            "500",
+            "502",
+            "503",
+            "504",
+        )
+    ):
+        return False
+    return any(
+        k in combined
+        for k in (
+            "invalidparameter",
+            "invalid_parameter",
+            "invalid_request",
+            "invalid_value",
+            "bad_request",
+            "unsupported",
+            "unknown_parameter",
+            "turn_detection",
+            "semantic_vad",
+            "input_audio_transcription",
+            "400",
+        )
+    )
+
+
 def _session_update(
     prompt: str,
     *,
@@ -529,6 +574,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         self._goal_pinned_text: str = ""
         self._active_voice_goal: str = ""
         self._pinned_voice_pcm: bytes = b""
+        self._pinned_voice_transcript: str = ""
         self._active_voice_source_in_window: bool = False
         self._goal_context: weakref.ref[ContextManager] | None = None
         self._goal_step: int = 0
@@ -540,6 +586,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
     def _clear_voice_goal(self) -> None:
         self._active_voice_goal = ""
         self._pinned_voice_pcm = b""
+        self._pinned_voice_transcript = ""
         self._active_voice_source_in_window = False
         self._goal_pinned_text = ""
         self._goal_context = None
@@ -548,7 +595,10 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
     @property
     def has_pinned_voice_goal(self) -> bool:
         return bool(
-            self._pinned_voice_pcm or self._pinned_audio_item_id or any(t.is_voice_source for t in self._ws_turn_items)
+            self._pinned_voice_pcm
+            or self._pinned_voice_transcript
+            or self._pinned_audio_item_id
+            or any(t.is_voice_source for t in self._ws_turn_items)
         )
 
     def retire_active_goal(self) -> None:
@@ -636,10 +686,13 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
     def _native_vad_candidates(
         self, vad_type: str, *, enable_transcription: bool
     ) -> list[tuple[dict[str, object], dict[str, object] | None]]:
+        all_candidates = _vad_candidates(vad_type, enable_transcription=enable_transcription)
         key = (vad_type, bool(enable_transcription))
         if self._resolved_vad_for == key and self._resolved_vad_cfg is not None:
-            return [(dict(self._resolved_vad_cfg), dict(self._resolved_asr_cfg) if self._resolved_asr_cfg else None)]
-        return _vad_candidates(vad_type, enable_transcription=enable_transcription)
+            preferred = (dict(self._resolved_vad_cfg), dict(self._resolved_asr_cfg) if self._resolved_asr_cfg else None)
+            rest = [c for c in all_candidates if c != preferred]
+            return [preferred, *rest]
+        return all_candidates
 
     async def _open_session(
         self,
@@ -698,16 +751,21 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
     ) -> None:
         def check(error: object) -> None:
             if self.hosted_session is not None:
-                if not reject_nonfatal_error or fatal_telemetry_status(error) is not None:
-                    _check_error(error, "handshake")
-            if reject_nonfatal_error:
+                _check_error(error, "handshake")
+            if reject_nonfatal_error and _is_session_param_rejection(error):
                 raise _SessionParamRejected(_extract_error_code(error))
 
         await self._ws_send(
             ws,
             _session_update(prompt, turn_detection=turn_detection, input_audio_transcription=transcription),
         )
-        await wait_for_qwen_session(ws, "session.updated", timeout_s, on_error=check)
+        ev = await wait_for_qwen_session(ws, "session.updated", timeout_s, on_error=check)
+        if turn_detection is not None and isinstance(ev, dict):
+            sess = ev.get("session")
+            if isinstance(sess, dict) and "turn_detection" in sess and sess["turn_detection"] is None:
+                if reject_nonfatal_error:
+                    raise _SessionParamRejected("turn_detection_disabled")
+                raise RuntimeError("QwenRealtime handshake did not enable turn_detection")
 
     async def _negotiate_native_vad_locked(
         self,
@@ -1152,6 +1210,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         context: ContextManager,
         *,
         steering: bool = False,
+        preserve_paused_goal: bool = False,
         extra_text: str = "",
     ) -> dict[str, object]:
         """Prune hot WS window, handle goal pinning, and send any needed context text before audio."""
@@ -1165,12 +1224,13 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             self._hydrated_recovered = False
         hydrated_recover = bool(getattr(context, "hydrated", False)) and not self._hydrated_recovered
         same_context = self._goal_context is None or self._goal_context() is context
+        has_pinned_goal = bool(self._pinned_voice_pcm or self._pinned_voice_transcript)
         reopened = (
             not self._ws_turn_items
             and self._recovery_allowed
             and (
-                (ctx_step > 1 and (bool(self._active_voice_goal) or bool(self._pinned_voice_pcm) or same_context))
-                or (ctx_step >= 1 and bool(self._pinned_voice_pcm))
+                (ctx_step > 1 and (bool(self._active_voice_goal) or has_pinned_goal or same_context))
+                or (ctx_step >= 1 and has_pinned_goal)
                 or hydrated_recover
             )
         )
@@ -1181,7 +1241,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 self._ws_pruned_items += 1
                 deleting.add(stale_id)
             self._stale_pinned_ids.clear()
-        if not steering:
+        if not steering and not preserve_paused_goal:
             self._clear_voice_goal()
             for turn in self._ws_turn_items:
                 turn.is_voice_source = False
@@ -1283,6 +1343,16 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                     "[Current preferences and app notes replace earlier ones.]\n" + (extra or "(none)")
                 )
 
+        if (
+            reopened
+            and (steering or preserve_paused_goal)
+            and not self._active_voice_goal
+            and self._pinned_voice_transcript
+        ):
+            preamble_parts.append(
+                f"[Earlier voice goal before interruption/pause (in-memory context): {self._pinned_voice_transcript}]"
+            )
+
         if extra_text.strip():
             preamble_parts.append(extra_text.strip())
 
@@ -1297,6 +1367,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             "urgent_keys": urgent_keys,
             "hydrated_recover": hydrated_recover,
             "steering": steering,
+            "preserve_paused_goal": preserve_paused_goal,
         }
 
     async def read_native_vad_turn(
@@ -1330,7 +1401,6 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         )
         self.last_telemetry = tel
 
-        speech_started = False
         speech_stopped = False
         response_started = False
         t0: float | None = None
@@ -1431,7 +1501,6 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 ev = json.loads(raw)
                 et = ev.get("type", "")
                 if et == "input_audio_buffer.speech_started":
-                    speech_started = True
                     if on_speech_started is not None:
                         on_speech_started()
                 elif et == "input_audio_buffer.speech_stopped":
@@ -1449,6 +1518,13 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                         on_transcript_delta(preview)
                 elif et == "conversation.item.input_audio_transcription.completed":
                     transcript = str(ev.get("transcript") or "")
+                    if (
+                        transcript.strip()
+                        and not steering
+                        and not prep.get("preserve_paused_goal")
+                        and not self._active_voice_goal
+                    ):
+                        self._pinned_voice_transcript = transcript.strip()[:240]
                     if on_transcript_completed is not None:
                         on_transcript_completed(transcript)
                 elif et == "conversation.item.created":
@@ -1542,11 +1618,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             elif idle_aborted:
                 tel.error = "native_vad_idle_filtered"
                 if self._ws is ws:
-                    if not speech_started:
-                        with suppress(Exception):
-                            await self.clear_live_audio()
-                    else:
-                        await self._retire_socket(abort=True, preserve_goal=True)
+                    await self._retire_socket(abort=True, preserve_goal=True)
         except asyncio.CancelledError:
             self._recovery_allowed = False
             if self._ws is ws:

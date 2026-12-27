@@ -3267,7 +3267,9 @@ class QwenDirectLiveAgent:
             and utterance_started_at < pending_confirm_for_turn.created_at
         ):
             # Speech/text that began before the confirmation prompt was shown can never approve or cancel it.
-            if self.duplex and self.duplex.active and (self.duplex.active.sent or self.duplex.active.preview):
+            if native_vad_turn is not None and self.native_vad is not None:
+                await self.native_vad.abort_turn(native_vad_turn, "stale_confirm")
+            elif self.duplex and self.duplex.active and (self.duplex.active.sent or self.duplex.active.preview):
                 await self.duplex.clear_active_audio()
             elif prestreamed_audio and isinstance(self.adapter, QwenRealtimeAdapter):
                 with suppress(Exception):
@@ -3553,12 +3555,13 @@ class QwenDirectLiveAgent:
         try:
             if pending_confirm_for_turn is not None:
                 confirm_reply = (user_note if text_input else local_transcript).strip()
-                if active_native_turn is not None and active_native_turn.audio_only_confirm:
-                    # Native VAD already isolated screen pixels and sent the confirmation prompt;
-                    # let the live response stream drive confirm_allow / confirm_deny directly.
-                    pure_audio_confirm_turn = True
-                elif confirm_reply and _is_confirm_cancel_phrase(confirm_reply):
-                    if self.duplex and self.duplex.active and (self.duplex.active.sent or self.duplex.active.preview):
+                if not confirm_reply and active_native_turn is not None:
+                    confirm_reply = (active_native_turn.transcript or active_native_turn.transcript_partial).strip()
+                if confirm_reply and _is_confirm_cancel_phrase(confirm_reply):
+                    if active_native_turn is not None and self.native_vad is not None:
+                        await self.native_vad.abort_turn(active_native_turn, "confirm_cancelled")
+                        active_native_turn = None
+                    elif self.duplex and self.duplex.active and (self.duplex.active.sent or self.duplex.active.preview):
                         await self.duplex.clear_active_audio()
                     elif prestreamed_audio and isinstance(self.adapter, QwenRealtimeAdapter):
                         with suppress(Exception):
@@ -3570,6 +3573,10 @@ class QwenDirectLiveAgent:
                     await self._emit_reply("已取消该操作。", text_input=text_input)
                     outcome = "done"
                     early_confirm_done = True
+                elif active_native_turn is not None and active_native_turn.audio_only_confirm:
+                    # Native VAD already isolated screen pixels and sent the confirmation prompt;
+                    # let the live response stream drive confirm_allow / confirm_deny directly.
+                    pure_audio_confirm_turn = True
                 elif confirm_reply and _is_confirm_approve_phrase(
                     confirm_reply, pending_confirm_for_turn, text_input=text_input
                 ):
@@ -3772,6 +3779,9 @@ class QwenDirectLiveAgent:
                 audio_only_confirm_step = (
                     pure_audio_confirm_turn and index == 0 and pending_confirm_for_turn is not None
                 )
+                native_turn_no_frame = bool(
+                    step_native_turn is not None and step_native_turn.raw_frame is None and not audio_only_confirm_step
+                )
                 is_realtime_ws = self.adapter.arch == "realtime_ws"
                 in_place_ws = bool(getattr(self.adapter, "max_hot_ws_turns", None))
                 step_t0 = time.monotonic()
@@ -3911,7 +3921,7 @@ class QwenDirectLiveAgent:
                     next_inspect_focus = None
                     cursor_norm = (
                         None
-                        if step_crop_box is not None
+                        if (step_crop_box is not None or (step_native_turn is not None and marker is None))
                         else (marker if marker is not None else self._normalized_pointer(raw_frame))
                     )
                     hint = ""
@@ -4078,6 +4088,8 @@ class QwenDirectLiveAgent:
                     step_remapped_lines=step_remapped_lines,
                     step_clock_marks=step_clock_marks,
                     step_dispatch_clock=step_dispatch_clock,
+                    step_native_turn=step_native_turn,
+                    native_turn_no_frame=native_turn_no_frame,
                 ):
                     nonlocal \
                         control, \
@@ -4090,7 +4102,8 @@ class QwenDirectLiveAgent:
                         last_action, \
                         step_pixel_changed
                     nonlocal terminal_event, input_hint, unverified_typing, replied_this_step
-                    nonlocal turn_model_inspect, sensitive_intent, pending_confirm_for_turn
+                    nonlocal turn_model_inspect, display_readonly, readonly_intent
+                    nonlocal sensitive_intent, pending_confirm_for_turn
                     for ev in events:
                         if control != "continue" or self._cancel_event.is_set():
                             return
@@ -4161,8 +4174,30 @@ class QwenDirectLiveAgent:
                             cmd_text = str(cmd.args.get("text", "")).strip()
                             if cmd_text and is_sensitive_intent(cmd_text):
                                 sensitive_intent = True
+                        live_native_tx = (
+                            (step_native_turn.transcript or step_native_turn.transcript_partial).strip()
+                            if step_native_turn is not None
+                            else ""
+                        )
+                        if live_native_tx:
+                            if not display_readonly and self._display_readonly(live_native_tx):
+                                display_readonly = True
+                            if not readonly_intent and (display_readonly or is_readonly_intent(live_native_tx)):
+                                readonly_intent = True
+                            if not sensitive_intent and is_sensitive_intent(live_native_tx):
+                                sensitive_intent = True
                         if cmd.verb == "confirm_allow":
                             if audio_only_confirm_step and pending_confirm_for_turn is not None:
+                                if live_native_tx and _is_confirm_cancel_phrase(live_native_tx):
+                                    pending_confirm_for_turn = None
+                                    self._checkpoint_paused = False
+                                    self._takeover_paused = False
+                                    self._pending_ask_options.clear()
+                                    await self._emit_reply("已取消该操作。", text_input=text_input)
+                                    replied_this_step = True
+                                    executed.append("confirm_allow->cancelled_by_transcript")
+                                    control = "done"
+                                    return
                                 approved_item = pending_confirm_for_turn
                                 pending_confirm_for_turn = None
                                 rcpt, control = await self._dispatch_dsl(
@@ -4198,7 +4233,7 @@ class QwenDirectLiveAgent:
                                 pending_confirm_for_turn = None
                                 # Only the first model command disambiguates a new audio request from approval.
                                 self._reset_replay_state()
-                            if was_audio_only_confirm and cmd.verb in (
+                            if (was_audio_only_confirm or native_turn_no_frame) and cmd.verb in (
                                 "click",
                                 "double_click",
                                 "right_click",
@@ -4210,6 +4245,8 @@ class QwenDirectLiveAgent:
                                 input_hint = (
                                     "上一步仅根据语音判定确认，未附带屏幕画面；"
                                     "已放弃待确认操作，请结合最新画面重新定位后再执行。"
+                                    if was_audio_only_confirm
+                                    else "上一步未向模型上传屏幕画面，已拦截基于坐标的操作；请结合最新画面重新定位后再执行。"
                                 )
                                 rcpt, control = "audio_only_needs_frame", "observe"
                             else:
@@ -5064,7 +5101,9 @@ class QwenDirectLiveAgent:
                     elif self._interrupt_reason != "memory_revoked" or self.adapter._ws is turn_ws:
                         await self.adapter.close(abort=True)
                 elif not self._closed and not revoked_mid_turn and not self._audio_paused and self._worker is not None:
-                    if self.idle_disconnect_s and self.idle_disconnect_s < 15:
+                    if self.native_vad is not None:
+                        self.native_vad.arm_idle_disconnect()
+                    elif self.idle_disconnect_s and self.idle_disconnect_s < 15:
                         self._arm_idle_disconnect()
 
     def _can_open(self) -> bool:
@@ -5475,6 +5514,8 @@ class QwenDirectLiveAgent:
                         self._discard_queued_turns("superseded")
                         if self.duplex:
                             self.duplex.mailbox.clear_all()
+                        if self.native_vad:
+                            self.native_vad.reset_candidate("superseded")
                         self.context._queue_checkpoint(generation=generation)
                         await self._ask_confirmation(summary, text_input=text_input)
                         return "local_ax_guard_confirm", "confirm_handoff"

@@ -15,43 +15,73 @@ final class SpeakerProfileController: ObservableObject {
     private var process: Process?
     private var mic: MicrophoneStreaming?
     private var recordingID: UUID?
+    private var recordingMicUid: String?
     private var pcm = Data()
     private let byteCount = 24_000 * 2 * 10
     private(set) var micUid: String?
     private(set) var deviceName = ""
+    private var pendingSelect: (uid: String?, name: String)?
 
-    private var micArgs: [String] {
-        guard let micUid, !micUid.isEmpty else { return [] }
-        return ["--mic-uid", micUid]
+    private static func micArgs(for targetUid: String?) -> [String] {
+        guard let targetUid, !targetUid.isEmpty else { return [] }
+        return ["--mic-uid", targetUid]
+    }
+
+    private static func normalizedUid(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (trimmed.isEmpty || trimmed == "default") ? nil : trimmed
     }
 
     func select(micUid: String, deviceName: String = "") {
-        let trimmed = micUid.trimmingCharacters(in: .whitespacesAndNewlines)
-        let nextUid: String? = (trimmed.isEmpty || trimmed == "default") ? nil : trimmed
+        let nextUid = Self.normalizedUid(micUid)
         let changed = nextUid != self.micUid
-        self.micUid = nextUid
-        self.deviceName = deviceName
-        if flow.phase == .checking {
-            guard changed else { return }
+        switch flow.phase {
+        case .idle:
+            self.micUid = nextUid
+            self.deviceName = deviceName
+            pendingSelect = nil
+            refresh()
+        case .checking:
+            guard changed else {
+                self.deviceName = deviceName
+                return
+            }
             if let process, process.isRunning { process.terminate() }
             process = nil
             flow.cancel()
-        } else if flow.phase != .idle {
-            return
+            self.micUid = nextUid
+            self.deviceName = deviceName
+            pendingSelect = nil
+            refresh()
+        case .recording:
+            guard changed else {
+                self.deviceName = deviceName
+                return
+            }
+            stopMic()
+            flow.cancel()
+            self.micUid = nextUid
+            self.deviceName = deviceName
+            pendingSelect = nil
+            refresh()
+        case .preparing, .enrolling, .toggling, .deleting:
+            // Do not mutate the in-flight operation's UID; apply switch cleanly once it finishes.
+            pendingSelect = (nextUid, deviceName)
         }
-        refresh()
     }
 
-    func refresh() { run(.checking, ["status"]) }
-    func prepare() { run(.preparing, ["prepare"]) }
-    func toggle(_ on: Bool) { run(.toggling(on), ["toggle", on ? "on" : "off"]) }
-    func delete() { run(.deleting, ["delete"]) }
+    func refresh() { run(.checking, ["status"], micUid: micUid) }
+    func prepare() { run(.preparing, ["prepare"], micUid: micUid) }
+    func toggle(_ on: Bool) { run(.toggling(on), ["toggle", on ? "on" : "off"], micUid: micUid) }
+    func delete() { run(.deleting, ["delete"], micUid: micUid) }
 
     func record(device: UInt32?) {
-        guard flow.begin(.recording) else { return }
+        let targetUid = micUid
+        guard flow.begin(.recording, micUid: targetUid ?? "default") else { return }
         let input = makeMic()
         let id = UUID()
         recordingID = id
+        recordingMicUid = targetUid
         mic = input
         input.deviceID = device
         input.onChunk = { [weak self] data in
@@ -86,14 +116,16 @@ final class SpeakerProfileController: ObservableObject {
         flow.recorded(Double(pcm.count) / Double(byteCount))
         if pcm.count == byteCount {
             let audio = pcm
+            let targetUid = recordingMicUid
             stopMic()
-            run(.enrolling, ["enroll", "--rate", "24000"], audio: audio)
+            run(.enrolling, ["enroll", "--rate", "24000"], micUid: targetUid, audio: audio)
         }
     }
 
     private func stopMic() {
         let input = mic
         recordingID = nil
+        recordingMicUid = nil
         mic = nil
         input?.onChunk = nil
         input?.onFailure = nil
@@ -112,12 +144,12 @@ final class SpeakerProfileController: ObservableObject {
         flow.cancel()
     }
 
-    private func run(_ phase: SpeakerProfileFlow.Phase, _ args: [String], audio: Data? = nil) {
-        guard flow.begin(phase) else { return }
+    private func run(_ phase: SpeakerProfileFlow.Phase, _ args: [String], micUid targetUid: String?, audio: Data? = nil) {
+        guard flow.begin(phase, micUid: targetUid ?? "default") else { return }
         let p = Process(), out = Pipe()
         let input = audio == nil ? nil : Pipe()
         do {
-            let (path, arguments) = try tool(["speaker-profile"] + args + micArgs)
+            let (path, arguments) = try tool(["speaker-profile"] + args + Self.micArgs(for: targetUid))
             p.executableURL = URL(fileURLWithPath: path)
             p.arguments = arguments
             p.standardOutput = out
@@ -154,7 +186,14 @@ final class SpeakerProfileController: ObservableObject {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.process === p else { return }
                 self.process = nil
-                if self.flow.finish(success: success) { self.changed() }
+                let confirmed = self.flow.finish(success: success)
+                if confirmed { self.changed() }
+                if let pending = self.pendingSelect {
+                    self.pendingSelect = nil
+                    self.micUid = pending.uid
+                    self.deviceName = pending.name
+                    self.refresh()
+                }
             }
         }
     }

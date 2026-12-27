@@ -44,13 +44,22 @@ import Testing
 
     @Test func decodesMicUidAndCancelsChecking() {
         var flow = SpeakerProfileFlow()
-        #expect(flow.begin(.checking) == true)
+        #expect(flow.begin(.checking, micUid: "BuiltInMicrophoneDevice") == true)
         flow.cancel()
         #expect(flow.phase == .idle)
-        #expect(flow.begin(.checking) == true)
+        #expect(flow.begin(.checking, micUid: "BuiltInMicrophoneDevice") == true)
         flow.receive(#"{"runtime":true,"models_ready":true,"enrolled":true,"enabled":true,"broken":false,"error":"","mic_uid":"BuiltInMicrophoneDevice"}"#)
         flow.finish(success: true)
         #expect(flow.status?.micUid == "BuiltInMicrophoneDevice")
         #expect(flow.status?.enabled == true)
+    }
+
+    @Test func finishRejectsMismatchedMicUid() {
+        var flow = SpeakerProfileFlow()
+        #expect(flow.begin(.checking, micUid: "mic-b") == true)
+        flow.receive(#"{"runtime":true,"models_ready":true,"enrolled":true,"enabled":true,"broken":false,"error":"","mic_uid":"mic-a"}"#)
+        #expect(flow.finish(success: true) == false)
+        #expect(flow.status == nil)
+        #expect(flow.error != nil)
     }
 }
