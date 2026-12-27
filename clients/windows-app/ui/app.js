@@ -1890,7 +1890,7 @@ function island(){
   // WebView2 populates the installed voices asynchronously on first access.
   localVoices();
   if(window.ResizeObserver)observeIsland($("voiceSignal").parentElement);
-  let busy=false, recording=null, generation=0;
+  let busy=false, recording=null, generation=0, progressGeneration=null;
   const caption=$("caption"), input=$("prompt");
   const pill=caption.closest(".pill");
   let journalId="", paint=0, collapse, draftId="";
@@ -2541,6 +2541,8 @@ function island(){
     localStorage.setItem("state",active?"处理中":"待命");
   }
   function state(value){
+    // Ignore progress from a stopped request while it still owns the busy state.
+    progressGeneration=value?generation:null;
     busy=value;$("mic").disabled=busy&&!live?.connected;$("keyboard").disabled=busy;
     publishActivity();
   }
@@ -2597,7 +2599,7 @@ function island(){
     await submitTask(text,p,{clearInput:true});
   }
   listen("progress",({payload:m})=>{
-    if(!busy)return;
+    if(!busy||progressGeneration!==generation)return;
     const verbs={open:"打开应用",click:"点击",type:"输入",press:"按键",scroll:"滚动",move:"移动",inspect:"查看",drag:"拖动",wait:"等待画面更新",do:"执行操作",done:"核对结果"};
     if(live?.connected&&m.event==="step"){
       clearChoices();

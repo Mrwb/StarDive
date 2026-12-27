@@ -363,6 +363,25 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.equal(tasks[1].text,"微信");
     assert.equal(ids.choices.hidden,true);
 
+    // A final host progress event can arrive after Stop, before request("task") settles.
+    let rejectStopped;
+    nextReply=()=>new Promise((_,reject)=>{rejectStopped=reject;});
+    ids.keyboard.onclick();
+    ids.prompt.value="测试停止";
+    ids.prompt.onkeydown(enter);
+    events.progress({payload:{event:"status",text:"等待测试"}});
+    assert.equal(ids.caption.lastElementChild.textContent,"等待测试");
+    events.cancel();
+    for(const event of ["status","step","answer"]){
+      events.progress({payload:{event,text:"迟到的进度"}});
+      assert.equal(ids.caption.firstElementChild.textContent,"已停止",event);
+    }
+    assert.equal(ids.keyboard.disabled,true,"keep controls busy until the host settles");
+    rejectStopped("已停止。");
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(ids.keyboard.disabled,false);
+    assert.equal(ids.caption.firstElementChild.textContent,"已停止");
+
     // Continuous live voice: question shows choices, trusted click calls live_text, voice understood clears choices.
     nextReply=()=>new Promise(()=>{});
     ids.mic.onclick({isTrusted:true});
