@@ -1,0 +1,190 @@
+"""A ready loop must still observe sockets, timers, cancellations and cross-thread input."""
+
+import asyncio
+import select
+import selectors
+import socket
+import sys
+
+import pytest
+
+from freefall import cli, raixis_auth, server
+from freefall.config import Config
+
+
+def run_cli(monkeypatch, serve):
+    monkeypatch.setattr(server, "serve", serve)
+    monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: True)
+    monkeypatch.setattr(cli, "_config_from_args", lambda args: Config(decider="local", stt="off"))
+    monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: [])
+    monkeypatch.delenv("FREEFALL_EXIT_WITH_APP", raising=False)
+    assert cli.main(["serve", "--host", "127.0.0.1", "--port", "0"]) == 0
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS kqueue scheduling")
+def test_brain_does_not_enter_an_empty_kevent_when_callbacks_are_ready(monkeypatch):
+    calls = []
+    original = selectors.KqueueSelector.select
+
+    def record(selector, timeout=None):
+        events = original(selector, timeout)
+        calls.append((timeout, len(events)))
+        return events
+
+    async def listen(*args, **kwargs):
+        calls.clear()
+        for _ in range(25):
+            await asyncio.sleep(0)
+        assert not calls, "an empty zero-timeout kevent can deschedule the macOS event-loop thread"
+
+    monkeypatch.setattr(selectors.KqueueSelector, "select", record)
+    run_cli(monkeypatch, listen)
+    # An unrelated embedding application still owns its default selector.
+    calls.clear()
+    asyncio.run(asyncio.sleep(0))
+    assert (0, 0) in calls
+
+
+def test_brain_observes_ready_io_workers_and_timers_under_continuous_work(monkeypatch):
+    async def listen(*args, **kwargs):
+        loop = asyncio.get_running_loop()
+        reader, writer = socket.socketpair()
+        results = []
+        reader.setblocking(False)
+        writer.setblocking(False)
+        try:
+            for i in range(64):
+                received = loop.create_future()
+                job = loop.create_future()
+                timer = loop.create_future()
+                loop.call_later(0, timer.set_result, i)
+                assert writer.send(bytes([i])) == 1
+                loop.call_soon(received.set_result, i)
+                worker = loop.run_in_executor(None, loop.call_soon_threadsafe, job.set_result, i)
+                async with asyncio.timeout(2):
+                    assert await received == await job == await timer == i
+                    await worker
+                    assert await loop.sock_recv(reader, 1) == bytes([i])
+                results.append(i)
+            writer.shutdown(socket.SHUT_WR)
+            assert await loop.sock_recv(reader, 1) == b""
+            assert results == list(range(64))
+        finally:
+            reader.close()
+            writer.close()
+
+    run_cli(monkeypatch, listen)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS kqueue scheduling")
+def test_nonblocking_probe_preserves_read_write_eof_and_rearm():
+    from freefall.server.event_loop import _ServerKqueue
+
+    read, write = selectors.EVENT_READ, selectors.EVENT_WRITE
+    source, peer = socket.socketpair()
+    with source, peer, _ServerKqueue() as poll, selectors.KqueueSelector() as reference:
+        key = poll.register(source, read, "input")
+        assert poll.select(0) == []
+        peer.sendall(b"ab")
+        assert poll.select(0) == [(key, read)]
+        assert source.recv(1) == b"a"
+        assert poll.select(0) == [(key, read)]
+        key = poll.modify(source, read | write, "both")
+        reference.register(source, read | write, "both")
+        # CPython can return the read and write filters as separate pairs.
+        # Preserve the actual platform's delivery, including multiplicity.
+        events = poll.select(0)
+        assert sorted(events, key=lambda pair: pair[1]) == sorted(reference.select(0), key=lambda pair: pair[1])
+        assert sum(mask for handle, mask in events if handle == key) == read | write
+        assert source.recv(1) == b"b"
+        assert poll.select(0) == [(key, write)]
+        poll.unregister(source)
+        assert poll.select(0) == []
+        key = poll.register(source, read, "eof")
+        peer.shutdown(socket.SHUT_WR)
+        assert poll.select(0) == [(key, read)]
+        assert source.recv(1) == b""
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS kqueue scheduling")
+@pytest.mark.parametrize("error", [ValueError, OSError])
+def test_probe_is_not_used_for_waits_and_failure_never_hides_input(monkeypatch, error):
+    from freefall.server.event_loop import _ServerKqueue
+
+    attempts = []
+
+    def unsupported(r, w, x, deadline):
+        attempts.append((tuple(r), tuple(w), tuple(x), deadline))
+        raise error("unavailable")
+
+    source, peer = socket.socketpair()
+    with source, peer, _ServerKqueue() as poll:
+        key = poll.register(source, selectors.EVENT_READ)
+        monkeypatch.setattr(select, "select", unsupported)
+        peer.sendall(b"x")
+        for timeout in (None, 0.25):
+            assert poll.select(timeout) == [(key, selectors.EVENT_READ)]
+        assert not attempts
+        for _ in range(2):
+            assert poll.select(0) == [(key, selectors.EVENT_READ)]
+        assert attempts == [((poll.fileno(),), (), (), 0)]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS kqueue scheduling")
+def test_busy_callback_queue_still_delivers_socket_input_and_cancellation():
+    from freefall.server.event_loop import run_server
+
+    async def busy():
+        loop = asyncio.get_running_loop()
+        tick_count = 0
+        ready = loop.create_future()
+        reader, writer = socket.socketpair()
+
+        def receive():
+            loop.remove_reader(reader)
+            ready.set_result(reader.recv(1))
+
+        def tick():
+            nonlocal tick_count
+            tick_count += 1
+            if tick_count == 10:
+                writer.sendall(b"!")
+            if not ready.done():
+                loop.call_soon(tick)
+
+        try:
+            loop.add_reader(reader, receive)
+            loop.call_soon(tick)
+            async with asyncio.timeout(2):
+                assert await ready == b"!"
+                parked = asyncio.create_task(asyncio.sleep(60))
+                await asyncio.sleep(0)
+                loop.call_soon(parked.cancel)
+                with pytest.raises(asyncio.CancelledError):
+                    await parked
+            return tick_count, loop
+        finally:
+            loop.remove_reader(reader)
+            reader.close()
+            writer.close()
+
+    count, closed = run_server(busy())
+    assert 10 <= count <= 12
+    assert closed.is_closed()
+
+
+def test_ordinary_runner_fallback_and_exception_cleanup(monkeypatch):
+    from freefall.server import event_loop
+
+    seen = []
+
+    async def fail():
+        seen.append(asyncio.get_running_loop())
+        raise RuntimeError("synthetic serve error")
+
+    with pytest.raises(RuntimeError, match="synthetic serve error"):
+        event_loop.run_server(fail())
+    monkeypatch.setattr(event_loop, "_server_loop", None)
+    with pytest.raises(RuntimeError, match="synthetic serve error"):
+        event_loop.run_server(fail())
+    assert len(seen) == 2 and all(loop.is_closed() for loop in seen)
