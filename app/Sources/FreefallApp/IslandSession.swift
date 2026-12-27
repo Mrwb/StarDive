@@ -243,7 +243,7 @@ final class IslandSession: ObservableObject {
     private var presented = false
     private var invitation = false
     private var awaitingSpeech = false
-    private var latestAnswer: String?
+    private var latestAnswerRevision: UInt64?
     private var latestSurfaceID: String?
     private var latestTask: String?
     private var lastProblem: String?
@@ -328,7 +328,7 @@ final class IslandSession: ObservableObject {
                 if !state.answerIsProblem { state.answer = nil }
                 editing = !state.automaticIslandVoice && !state.draft.isEmpty && state.answer == nil
                 completion = ""
-                latestAnswer = state.answer
+                latestAnswerRevision = state.answerRevision
             }
             if !editing, !awaitingSpeech {
                 if state.listeningPaused && state.canResumeFromInvoke {
@@ -458,7 +458,7 @@ final class IslandSession: ObservableObject {
         finishEditing()
         cancelWait()
         completion = ""
-        latestAnswer = nil
+        latestAnswerRevision = nil
         latestSurfaceID = nil
         lastProblem = nil
         state.surfaceStore.dismissEphemeral()
@@ -585,7 +585,8 @@ final class IslandSession: ObservableObject {
         let thinking = activity == .thinking || !state.pendingText.isEmpty
         let speech = state.live || state.listening || state.awaitingLiveStart
         let busy = running || thinking || speech
-        let freshAnswer = state.answer != nil && state.answer != latestAnswer
+        // A new turn can repeat the last reply verbatim after the island hides.
+        let freshAnswer = state.answer != nil && state.answerRevision != latestAnswerRevision
         let activeSurface = state.surfaceStore.ephemeralSurface
         let freshSurface = activeSurface != nil && activeSurface?.id != latestSurfaceID
         let model = state.overlay.model
@@ -600,8 +601,7 @@ final class IslandSession: ObservableObject {
         }
         if freshAnswer || freshSurface || newError || running || activity == .thinking || state.arkCaptureIssue != nil { cancelWait() }
         if running || thinking { completion = "" }
-        if state.answer == nil { latestAnswer = nil }
-        if freshAnswer { latestAnswer = state.answer }
+        latestAnswerRevision = state.answerRevision
         if activeSurface == nil { latestSurfaceID = nil }
         if freshSurface { latestSurfaceID = activeSurface?.id }
         // A continuous microphone can outlive many turns. Consume each

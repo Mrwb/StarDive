@@ -117,6 +117,33 @@ struct DoubleEscapePauseTests {
         #expect(state.live && !state.listeningPaused && island.phase == .listening && mic.starts == 2)
     }
 
+    @Test(arguments: [false, true])
+    func newAnswerWithSameTextAfterPausedIslandHides(question: Bool) {
+        let suite = "DoubleEscapePauseTests.repeatedAnswer.\(UUID().uuidString)"
+        let (island, state, client, _, store) = makeOfficialIsland(suite: suite)
+        defer { store.removePersistentDomain(forName: suite); client.close() }
+        island.send(.invoke)
+        client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
+            "on": true, "provider": .string(state.selectedLiveProvider)]))
+        state.showAnswer("Continue?")
+        island.refresh()
+        #expect(island.corner?.phase == .reply)
+        island.closeCorner()
+        island.toggleLive()
+        island.send(.dismiss)
+        island.refresh()
+        #expect(island.phase == .hidden && island.corner == nil)
+
+        state.showAnswer("Continue?", question: question)
+        island.refresh()
+        #expect(island.corner?.content == .text("Continue?"))
+        #expect(island.isTimeoutSuppressed == question)
+        #expect(state.listeningPaused && !state.live)
+        island.closeCorner()
+        island.refresh()
+        #expect(island.corner == nil)
+    }
+
     @Test func pausedIslandAutoDismissRespectsHoverMenuAndTyping() async throws {
         let suite = "DoubleEscapePauseTests.guards.\(UUID().uuidString)"
         let (island, state, client, _, store) = makeOfficialIsland(suite: suite)
