@@ -350,7 +350,7 @@ struct SettingsView: View {
                 }
                 if state.edition == .openSource {
                     let detail = state.usesRaixis ? accountVoiceTitle
-                        : state.usesSkydive ? tr("多步任务", "Multi-step tasks") : tr("标准", "Standard")
+                        : state.usesStarDive ? tr("多步任务", "Multi-step tasks") : tr("标准", "Standard")
                     destination(tr("连续语音", "Live voice"), detail, .voice)
                     SeedInsetDivider(leading: 16)
                 }
@@ -714,7 +714,7 @@ struct SettingsView: View {
                         )
                     }
                     if let id = qwenVoiceModel {
-                        PreferenceRow(state.usesSkydive ? tr("实时语音 · 多步任务", "Live voice · Multi-step tasks")
+                        PreferenceRow(state.usesStarDive ? tr("实时语音 · 多步任务", "Live voice · Multi-step tasks")
                                                         : tr("实时语音 · 标准", "Live voice · Standard")) {
                             Text(verbatim: id).font(T.mono)
                             Button(tr("语音设置", "Voice settings")) { state.settingsPane = .voice }

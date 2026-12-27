@@ -142,7 +142,7 @@ enum CatalogRender {
                     try save("official-onboarding-step2-all", OnboardingView(state: official, flow: .walked(to: .share), previewGrants: [true, true, true]))
                     official.settingsPane = .voice
                     try save("official-settings-voice", SettingsView(state: official))
-                    official.raixisStatus = .signedIn(.init(email: "lin@example.com", displayName: "林小满", credits: 2, skydiveAvailable: true))
+                    official.raixisStatus = .signedIn(.init(email: "lin@example.com", displayName: "林小满", credits: 2, stardiveAvailable: true))
                     try save("official-settings-voice-qwen", SettingsView(state: official))
                     official.wantsLive = true
                     try save("official-share-qwen", DisclosureView(state: official))

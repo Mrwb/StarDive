@@ -10,7 +10,7 @@ import Testing
     private let display = PointerDispatchTests.display
 
     private func session(_ poster: EventPoster, mode: InputMode = .drive,
-                         provider: String? = LiveProviders.raixisSkydive,
+                         provider: String? = LiveProviders.raixisStarDive,
                          confirmations: Bool = true) -> ClientSession {
         var config = SessionConfig()
         config.mode = mode
@@ -67,7 +67,7 @@ import Testing
     func pausedTypedTurnCannotFallBackToLocalApproval(_ line: String) async throws {
         let poster = RecordingPoster()
         let s = session(poster, provider: nil)
-        s.sendText("删除所选项目", liveProvider: LiveProviders.raixisSkydive)
+        s.sendText("删除所选项目", liveProvider: LiveProviders.raixisStarDive)
         var shown = 0
         s.events.confirmationShown = { _ in shown += 1 }
         let result = try await send(line, to: s, sensitive: true, epoch: 3)
@@ -101,7 +101,7 @@ import Testing
 
     @Test func resumingAudioKeepsEpochUntilTheTaskReallyRetires() {
         let s = session(RecordingPoster())
-        let provider = LiveProviders.raixisSkydive
+        let provider = LiveProviders.raixisStarDive
         let gate = s.finalReviewGate
         #expect(gate.checkTemporalAndEpoch(frameTs: 0, epoch: 3).isAllowed)
         s.stopLive(keepTask: true)
@@ -192,7 +192,7 @@ import Testing
         capture.display = area
         capture.fullDisplay = area
         capture.secureFields = { _ in .mask([]) }
-        capture.setSkydiveSampling(true)
+        capture.setStarDiveSampling(true)
         #expect(!capture.configuration(for: area).showsCursor)
         #expect(!capture.configuration(for: area, maxEdge: 2048).showsCursor)
 
@@ -349,7 +349,7 @@ import Testing
     func rejectChangedPatchBeforeDispatch(_ kind: String) async throws {
         let poster = RecordingPoster()
         let s = session(poster, mode: kind == "late" ? .background : .drive,
-                        provider: kind == "drag" ? LiveProviders.seedRealtime : LiveProviders.raixisSkydive,
+                        provider: kind == "drag" ? LiveProviders.seedRealtime : LiveProviders.raixisStarDive,
                         confirmations: kind != "no-prompts")
         let x = kind == "offset" ? 655 : 640
         let next = grid(x)

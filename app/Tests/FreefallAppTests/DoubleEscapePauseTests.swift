@@ -32,7 +32,7 @@ struct DoubleEscapePauseTests {
         state.onboarded = true
         state.raixisStatus = .signedIn(RaixisAccount.Profile(
             email: "u@example.com", displayName: "User", credits: 100,
-            realtimeAvailable: true, skydiveAvailable: true
+            realtimeAvailable: true, stardiveAvailable: true
         ))
         state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
         state.readPermissions = { .init(screenRecording: true, accessibility: true, microphone: .allowed) }
@@ -98,7 +98,7 @@ struct DoubleEscapePauseTests {
 
         island.send(.invoke)
         client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
-            "on": true, "provider": .string(LiveProviders.raixisSkydive)]))
+            "on": true, "provider": .string(LiveProviders.raixisStarDive)]))
         island.refresh()
         #expect(state.live && !state.listeningPaused && island.phase == .listening && mic.starts == 1)
         let liveSize = island.size
@@ -133,7 +133,7 @@ struct DoubleEscapePauseTests {
 
         island.send(.invoke)
         client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
-            "on": true, "provider": .string(LiveProviders.raixisSkydive)]))
+            "on": true, "provider": .string(LiveProviders.raixisStarDive)]))
         island.refresh()
         #expect(state.live && island.phase == .listening && mic.starts == 1)
 
@@ -167,7 +167,9 @@ struct DoubleEscapePauseTests {
         #expect(island.corner?.phase == .reply)
         island.closeCorner()
         island.toggleLive()
-        island.send(.dismiss)
+        island.refresh()
+        #expect(island.armedTimeout == island.pausedDismissDelay)
+        island.handleTimeout()
         island.refresh()
         #expect(island.phase == .hidden && island.corner == nil)
 
@@ -225,7 +227,7 @@ struct DoubleEscapePauseTests {
 
         island.send(.invoke)
         client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
-            "on": true, "provider": .string(LiveProviders.raixisSkydive)]))
+            "on": true, "provider": .string(LiveProviders.raixisStarDive)]))
         state.label = .working
         client.handle(Envelope(type: EventType.taskUpdated, ts: 2, data: [
             "task_id": 7, "state": "active", "title": "打开备忘录", "origin": "user"]))

@@ -289,7 +289,7 @@ extension HeadlessLiveTests {
         #expect(output.queued.isEmpty)
     }
 
-    @Test(arguments: [LiveProviders.qwenDirect, LiveProviders.raixisSkydive, "qwen-direct:custom-fast"])
+    @Test(arguments: [LiveProviders.qwenDirect, LiveProviders.raixisStarDive, "qwen-direct:custom-fast"])
     func fastBrainLocksAudioInOnlyForBothDirectAndHosted(provider: String) throws {
         final class Output: LiveVoiceOutput {
             var queued: [Data] = []

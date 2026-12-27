@@ -11,6 +11,6 @@
 
 ## 验证
 
-- Swift 的 CornerOutputTests、IslandSessionTests、HeadlessLiveTests、ListeningAudioWatchTests、HighRiskKeyboardAndTimeoutTests 和 ConfirmHandoffAndSendGateTests 覆盖只读展示、停止、音频证据、旧凭据失效、执行前复核和拒绝回退。
-- Python 的 test_control_authorization、test_ark_live 和 test_skydive_gate_convergence 覆盖自然口头回答、改口、过期语音、目标变化和单次派发。test_user_action_policy 保留普通发送无需额外授权的用例。
+- Swift 的 CornerOutputTests、DoubleEscapePauseTests、IslandSessionTests、HeadlessLiveTests、ListeningAudioWatchTests、HighRiskKeyboardAndTimeoutTests 和 ConfirmHandoffAndSendGateTests 覆盖只读展示、停止、音频证据、旧凭据失效、执行前复核和拒绝回退。
+- Python 的 test_control_authorization、test_ark_live 和 test_stardive_gate_convergence 覆盖自然口头回答、改口、过期语音、目标变化和单次派发。test_user_action_policy 保留普通发送无需额外授权的用例。
 - 本机尚未用真实麦克风验证多轮确认。模拟测试不构成真实付款、删除或发送。

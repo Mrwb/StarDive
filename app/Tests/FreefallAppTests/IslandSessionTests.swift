@@ -380,7 +380,7 @@ func aFailedRequestRespectsEditsEvenWhenTheUserClearedTheField(timeout: Bool) {
     state.quietSessions = true
     state.status = .connected
     state.provider = Doubao.name
-    state.skydiveForArk = true
+    state.stardiveForArk = true
     state.consent.accept(state.recipients(includeLive: true))
     state.live = true
     state.liveReady = true

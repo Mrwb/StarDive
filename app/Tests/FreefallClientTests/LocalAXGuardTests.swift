@@ -96,6 +96,24 @@ struct LocalAXGuardTests {
         #expect(LocalAXGuard.matchRiskKeyword(in: tradeCancel) == nil)
     }
 
+    @Test("Chinese clear, reset and dissolve labels confirm while search clear stays safe")
+    func chineseClearResetAndDissolveKeywords() {
+        for name in ["清除全部数据", "清除浏览数据", "恢复出厂重置", "重置所有设置", "重置密码", "解散群聊", "作废发票", "注销账户", "註銷帳號", "永久清除搜索记录"] {
+            let button = AXTargetSnapshot(role: "AXButton", title: name)
+            #expect(LocalAXGuard.matchRiskKeyword(in: button) != nil, "expected match for \(name)")
+        }
+        for name in [
+            "清空搜索", "清除搜索", "清除筛选", "清除缓存", "清除搜尋", "清除篩選", "清除過濾", "清除快取",
+            "重置筛选", "重置过滤", "重置搜索", "重置缩放", "重置视图", "重置排序", "重置篩選", "重置搜尋", "重置縮放", "重置視圖",
+            "打开设置",
+        ] {
+            let button = AXTargetSnapshot(role: "AXButton", title: name)
+            #expect(LocalAXGuard.matchRiskKeyword(in: button) == nil, "unexpected match for \(name)")
+        }
+        let clearConfirm = AXTargetSnapshot(role: "AXButton", title: "确定", dialog: "要清除所有内容吗？")
+        #expect(LocalAXGuard.matchRiskKeyword(in: clearConfirm) != nil)
+    }
+
     @Test("safe controls pass immediately without ClickPacing prompt")
     func safeControlsProceed() {
         var prompted = false
@@ -201,12 +219,12 @@ extension LocalAXGuardTests {
     }
 
     @MainActor @Test(arguments: ["approve", "deny", "takeover", "starting", "stopping", "restarted"])
-    func raixisSkydiveClick(_ scenario: String) async throws {
-        try await checkClick(scenario, provider: LiveProviders.raixisSkydive)
+    func raixisStarDiveClick(_ scenario: String) async throws {
+        try await checkClick(scenario, provider: LiveProviders.raixisStarDive)
     }
 
     @MainActor @Test(arguments: ["distant", "target", "transient", "missing", "resized", "unknown", "drift"],
-                     [LiveProviders.qwenDirect, LiveProviders.raixisSkydive])
+                     [LiveProviders.qwenDirect, LiveProviders.raixisStarDive])
     func clickChecksThePatchAcrossEveryFrame(_ change: String, provider: String) async throws {
         try await checkClick("ordinary", provider: provider, change: change)
     }
@@ -395,7 +413,7 @@ extension LocalAXGuardTests {
         "key_chord_deny", "key_chord_approve",
         "focus_delete_deny", "focus_delete_approve", "focus_safe_enter", "focus_icon_sensitive_deny",
     ])
-    func skydiveKeyboardAndSemanticFallback(_ scenario: String) async throws {
+    func stardiveKeyboardAndSemanticFallback(_ scenario: String) async throws {
         var config = SessionConfig()
         config.mode = .drive
         config.captureEnabled = false
@@ -404,9 +422,9 @@ extension LocalAXGuardTests {
         let session = ClientSession(config: config, overlay: overlay, poster: poster)
         session.executor.stubReviewRecipient()
         session.bindOverlay()
-        session.startLive(provider: LiveProviders.raixisSkydive)
+        session.startLive(provider: LiveProviders.raixisStarDive)
         session.handle(Envelope(type: EventType.liveState, ts: 0,
-                                data: ["on": true, "provider": .string(LiveProviders.raixisSkydive)]))
+                                data: ["on": true, "provider": .string(LiveProviders.raixisStarDive)]))
         session.recordFrame(CapturedFrame(jpeg: Data(), seq: 1, ts: session.clock.now(), width: 100, height: 100,
                                    display: PointerDispatchTests.display, changedRect: nil))
         session.readClickTarget = { _ in
