@@ -710,7 +710,10 @@ def test_windows_mic_resume_supersedes_retired_qwen_input(monkeypatch, route):
             assert s.live is not None and s.live is not old
             # The desktop reuses the wire. A queued wait or hold from the
             # previous agent must not belong to the new agent's epoch.
-            assert s.live._interrupt_seq == last + 1
+            # Retiring the typed agent reserves one successor. A takeover in the
+            # gap advances the floor once more, even without an active agent.
+            expected_epoch = last + (2 if route == "nack" else 1)
+            assert s.live._interrupt_seq == expected_epoch
             assert any(e["type"] == "live.state" and e["data"]["on"] for e in ws.events)
         finally:
             await s.close()
