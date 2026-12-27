@@ -46,7 +46,7 @@ from ..elements import MAX_TEXT, ElementTable, _clean_text
 from ..live.agent import windows_app_name, windows_desktop_open
 from ..live.seed_trace import CHANNELS, error_code
 from ..platforms import resolve_platform
-from ..skydive import vision
+from ..stardive import vision
 from ..act.keys import normalize_key
 from freefall.safety.gate import (
     AX_FOCUS_FAILED,
@@ -227,7 +227,7 @@ def _copy_view_changed(frame, latest):
     # heartbeats: permit cropping the source inspect frame when scene luma stayed static.
     if not vision.matches_capture_sizes(frame, latest):
         return True
-    from ..skydive.progress import _frame_stalled
+    from ..stardive.progress import _frame_stalled
 
     fl = vision.frame_tile_grid_luma(frame)
     ll = vision.frame_tile_grid_luma(latest)
@@ -1065,22 +1065,6 @@ def _bound_text_verified(observed: object, text: str) -> bool:
     return len(text) < 200 and not observed.get("truncated") and observed.get("value") == text
 
 
-def _confirmation_offer(item: dict, observed: dict) -> tuple[str, str] | None:
-    """Only the first request can offer a single-use confirmation."""
-    if item.get("confirm_handoff") is not True or "confirm_token" in item:
-        return None
-    # Older refusals may omit a delivery count. Asking to send again requires an explicit zero.
-    if observed.get("via") != "none" or observed.get("posted") != "0":
-        return None
-    token = observed.get("confirm_token")
-    summary = observed.get("confirm_summary")
-    if not isinstance(token, str) or not token.strip() or len(token) > 128:
-        return None
-    if not isinstance(summary, str) or not summary.strip():
-        return None
-    return token, summary
-
-
 @dataclass
 class LiveStep:
     """One model frame, one client dispatch. An ACK alone cannot verify the effect."""
@@ -1127,6 +1111,31 @@ class LiveStep:
                 cmd_id = (item or {}).get("cmd_id") or (reply or {}).get("cmd_id")
                 self.open_cmd_id = cmd_id if isinstance(cmd_id, str) and cmd_id else None
 
+    def record_confirmation(self, item, reply):
+        observed = (reply or {}).get("observed")
+        # Only a negotiated, unposted first attempt may pause for a decision.
+        # A retry consumes the original decision and cannot ask a second time.
+        if (
+            reply
+            and reply.get("ok") is False
+            and error_code(reply.get("error")) == "local_ax_guard_confirm"
+            and item.get("confirm_handoff") is True
+            and item.get("confirm_token") is None
+            and not item.get("readonly_mode")
+            and self.confirm_handoff is True
+            and self.confirm_token is None
+            and not self.readonly_mode
+            and isinstance(observed, dict)
+            and observed.get("via") == "none"
+            and observed.get("posted") == "0"
+        ):
+            token = observed.get("confirm_token")
+            summary = observed.get("confirm_summary")
+            if not isinstance(token, str) or not token.strip() or len(token) > 128:
+                return
+            if isinstance(summary, str) and summary.strip():
+                self.confirm_pending = (token, summary)
+
     def valid(
         self,
         session,
@@ -1144,11 +1153,12 @@ class LiveStep:
         # A caret blink elsewhere need not invalidate a click. The native
         # client checks the target region and process just before posting.
         latest = session.ring.newest()
+        windows_direct_drive = bool(getattr(session, "windows_direct_ws_drive_client", False))
         mismatch = _approval_mismatch(
             self.source,
             latest,
             session.clock.now(),
-            allow_scaled_surface=session.direct_live_client,
+            allow_scaled_surface=session.direct_live_client or windows_direct_drive,
         )
         if self.after_click is not None and session.platform == "windows":
             return (
@@ -1171,6 +1181,7 @@ class LiveStep:
             mismatch == "pixels"
             and (
                 session.direct_live_client
+                or windows_direct_drive
                 or (windows_click and _windows_desktop(session) and session.click_history is not None)
                 or (windows_open and windows_desktop_open(session))
                 or (
@@ -1325,7 +1336,7 @@ class WireSink(Executor):
             copy_mapping = {k: frame.meta[k] for k in _COPY_MAPPING if k in frame.meta}
             # The picture is cut from the frame the model looked at, so it is
             # exactly what it asked for and nothing the client did not send.
-            image = crop_png(frame, cmd.args)
+            image = await asyncio.to_thread(crop_png, frame, cmd.args)
             if image is None:
                 return ExecResult(cmd, error="bad_command: nothing to copy in that region")
             item["image"] = image
@@ -1392,12 +1403,13 @@ class WireSink(Executor):
         else:
             # A Windows prompt can outlive the original mapping. The full-frame
             # check below validates the approved view against the latest image.
-            # A direct live client (macOS Skydive) performs native sub-millisecond
-            # pre-dispatch ROI & surface review in FinalReviewGate for click/double/drag/scroll/move;
-            # skip redundant server-side Pillow JPEG decoding only for those natively guarded verbs.
+            # A direct live client (macOS StarDive) or owner-proof Windows direct-WS
+            # Drive client performs native sub-millisecond pre-dispatch ROI & surface
+            # review in FinalReviewGate for click/double/drag/scroll/move; skip redundant
+            # server-side Pillow JPEG decoding only for those natively guarded verbs.
             skip_server_pixel_stale = bool(
                 self.live_step is not None
-                and s.direct_live_client
+                and (s.direct_live_client or getattr(s, "windows_direct_ws_drive_client", False))
                 and cmd.verb in ("click", "double", "drag", "scroll", "move")
             )
             outdated = not check_approval and not skip_server_pixel_stale and await self._stale_target(cmd, frame)
@@ -1779,6 +1791,7 @@ class WireSink(Executor):
             reply = await _local_review(s, item, reply, frame, step, self.stopping)
         if step and step.record_command:
             step.record_command(None, reply)
+            step.record_confirmation(item, reply)
         if step and step.trace:
             status = "unknown" if not reply else "dispatched" if reply.get("ok") is True else "failed"
             step.trace("ack", status=status)
@@ -1819,7 +1832,12 @@ class WireSink(Executor):
                     (
                         isinstance(observed_err, dict)
                         and observed_err.get("via") == "none"
-                        and observed_err.get("posted", "0") == "0"
+                        # A confirmation handoff must prove zero dispatch. An
+                        # incomplete receipt cannot unlock another attempt.
+                        and (
+                            observed_err.get("posted") == "0"
+                            or ("posted" not in observed_err and step.error != "local_ax_guard_confirm")
+                        )
                     )
                     or (
                         observed_err is None
@@ -1828,8 +1846,6 @@ class WireSink(Executor):
                     )
                 ):
                     step.not_executed = True
-                    if code == "local_ax_guard_confirm" and isinstance(observed_err, dict):
-                        step.confirm_pending = _confirmation_offer(item, observed_err)
             if _windows_desktop(s):
                 category = str(error).partition(":")[0]
                 known = {
