@@ -107,7 +107,15 @@ const assets=path.resolve(__dirname,"../ui");
         return {choices:["Sample"],notes};
       }
       if(req.op==="funnel"){funnel.push(req);return {ok:true,stage:req.stage};}
-      if(req.op==="recharge")return {};
+      if(req.op==="recharge"){
+        if(window.failRecharge){window.failRecharge=false;throw Error("打开失败");}
+        if(window.holdRecharge)await new Promise((resolve,reject)=>{
+          window.holdRecharge=false;
+          window.finishRecharge=resolve;
+          window.rejectRecharge=()=>reject(Error("打开失败"));
+        });
+        return {};
+      }
       if(req.op==="whoami"){
         if(sessionStorage.firstBalance){
           const signed=sessionStorage.firstBalance==="signed";
@@ -256,6 +264,56 @@ const assets=path.resolve(__dirname,"../ui");
   assert.match(await page.innerText("#accountBannerText"),/欠费 12 积分/);
   assert.equal(await page.isVisible("#balanceRefresh"),true);
   await snap("credit-debt");
+  // The banner and the account page share one pending browser launch.
+  const beforeRecharge=await page.evaluate(()=>{
+    const count=calls.length;
+    window.holdRecharge=true;
+    document.getElementById("accountBannerAction").click();
+    document.getElementById("recharge").click();
+    return count;
+  });
+  const launches=()=>page.evaluate(n=>calls.slice(n).filter(op=>op==="recharge").length,beforeRecharge);
+  assert.equal(await launches(),1);
+  assert.equal(await page.isDisabled("#recharge"),true);
+  await page.click("#balanceRefresh");
+  await page.evaluate(()=>{
+    dispatchEvent(new Event("focus"));
+    dispatchEvent(new StorageEvent("storage",{key:"raixisBalanceRefresh"}));
+    dispatchEvent(new StorageEvent("storage",{key:"raixisBalanceRefresh"}));
+  });
+  const creditActions=()=>page.evaluate(n=>calls.slice(n).filter(x=>x==="whoami"||x==="recharge"),beforeRecharge);
+  assert.deepEqual(await creditActions(),["recharge"]);
+  assert.equal(await page.isDisabled("#accountBannerAction"),true);
+  await page.evaluate(()=>window.finishRecharge());
+  await page.waitForFunction(()=>!document.getElementById("accountBannerAction").disabled);
+  assert.deepEqual(await creditActions(),["recharge","whoami"]);
+  assert.equal(await launches(),1);
+  assert.equal(await page.isVisible("#balanceError"),false);
+
+  // A failed launch can be retried without losing the current balance notice.
+  const accountNote=await page.textContent("#accountNote");
+  await page.evaluate(()=>window.failRecharge=true);
+  await page.click("#accountBannerAction");
+  await page.waitForSelector("#balanceError");
+  await page.click("#accountBannerAction");
+  assert.equal(await launches(),3);
+  assert.equal(await page.textContent("#accountNote"),accountNote);
+  assert.equal(await page.isVisible("#balanceError"),false);
+
+  // A pending refresh must still run after a failed launch and own the error message.
+  await page.evaluate(()=>{
+    window.holdRecharge=true;
+    document.getElementById("accountBannerAction").click();
+    window.offline=true;
+  });
+  await page.click("#balanceRefresh");
+  await page.evaluate(()=>window.rejectRecharge());
+  await page.waitForSelector("#balanceError");
+  await page.waitForFunction(()=>!document.getElementById("accountBannerAction").disabled);
+  assert.match(await page.textContent("#balanceError"),/刷新失败/);
+  await page.evaluate(()=>{window.offline=false;});
+  await page.click("#balanceRefresh");
+  await page.waitForSelector("#balanceError",{state:"hidden"});
   await page.click("#accountBannerAction");
   assert.equal(await page.evaluate(()=>calls.at(-1)),"recharge");
   assert.equal(await page.isVisible("#accountBanner"),true);

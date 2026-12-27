@@ -1357,19 +1357,41 @@ function settings(){
   const buttons=["login","whoami","logout","recharge"].map($);
   let accountBusy=false,lowCredits=false,balanceLookup=null;
   const balanceRefresh=$("balanceRefresh"),balanceError=$("balanceError");
+  let openingRecharge=null,rechargeNotice=null;
+  function syncRechargeButtons(){
+    $("recharge").disabled=accountBusy||!!openingRecharge;
+    $("accountBannerAction").disabled=accountBusy||(lowCredits&&!!openingRecharge);
+  }
   async function recharge(){
-    try{await request("recharge");}
-    catch(e){
-      $("accountNote").textContent=String(e);
+    if(openingRecharge||accountBusy)return;
+    const note=$("accountNote");
+    // Keep the account notice across retries. A newer lookup owns its own feedback.
+    rechargeNotice??={note:note.textContent,error:balanceError.textContent,hidden:balanceError.hidden};
+    try{
+      openingRecharge=request("recharge");
+      syncRechargeButtons();
+      await openingRecharge;
+      if(!rechargeNotice)return;
+      note.textContent=rechargeNotice.note;
+      balanceError.textContent=rechargeNotice.error;
+      balanceError.hidden=rechargeNotice.hidden;
+      rechargeNotice=null;
+    }catch(e){
+      if(!rechargeNotice)return;
+      note.textContent=String(e);
       if(lowCredits){
         balanceError.textContent="未能打开充值页，请稍后重试。";
         balanceError.hidden=false;
       }
+    }finally{
+      openingRecharge=null;
+      syncRechargeButtons();
     }
   }
   async function accountAction(op){
     if(accountBusy)return;
     accountBusy=true;
+    rechargeNotice=null;
     balanceLookup=op==="whoami"?{changed:false}:null;
     balanceRefresh.disabled=true;
     balanceRefresh.textContent="刷新中…";
@@ -1380,6 +1402,13 @@ function settings(){
     buttons.forEach(x=>x.disabled=true);
     $("accountNote").textContent=op==="whoami"?"正在同步账号…":op==="login"?"请在浏览器中完成登录授权…":"正在退出…";
     try{
+      if(balanceLookup&&openingRecharge){
+        // Opening the page invalidates older account reads. Coalesce requests
+        // made during launch into this one read, even when the launch fails.
+        await openingRecharge.catch(()=>{});
+        if(!balanceLookup)return; // The user changed providers while waiting.
+        balanceLookup.changed=false;
+      }
       const a=await request(op);
       signedIn=a.signed===true;
       lowCredits=signedIn&&(a.debt>0||a.credits<=0);
@@ -1442,9 +1471,9 @@ function settings(){
       accountBusy=false;
       balanceRefresh.disabled=false;
       balanceRefresh.textContent="刷新余额";
-      $("accountBannerAction").disabled=false;
       $("cancelLogin").hidden=true;
       buttons.forEach(x=>x.disabled=false);
+      syncRechargeButtons();
       if(op==="login"&&signedIn)loginPending=true;
       if(!signedIn)loginPending=false;
       syncSetup();

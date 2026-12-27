@@ -52,6 +52,43 @@ struct DoubleEscapePauseTests {
         return (island, state, client, mic, store)
     }
 
+    @Test(arguments: ["noReply", "dismissFirst", "pauseFirst"], ["idle", "answer", "surface", "offline"])
+    func pausedPillTimeoutKeepsPendingOutput(order: String, pending: String) {
+        let suite = "DoubleEscapePauseTests.pendingOutput.\(UUID().uuidString)"
+        let (island, state, client, _, store) = makeOfficialIsland(suite: suite)
+        defer { store.removePersistentDomain(forName: suite); client.close() }
+        island.send(.invoke)
+        client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
+            "on": true, "provider": .string(state.selectedLiveProvider)]))
+        if order != "noReply" {
+            state.showAnswer("A completed reply")
+            island.refresh()
+            #expect(island.corner?.phase == .reply)
+            if order == "pauseFirst" { island.toggleLive() }
+            island.closeCorner()
+        }
+        if order != "pauseFirst" { island.toggleLive() }
+        island.refresh()
+        #expect(island.corner == nil && state.listeningPaused && !state.live)
+        #expect(island.pillPhase == .listening)
+        #expect(island.armedTimeout == island.pausedDismissDelay && !island.isTimeoutSuppressed)
+
+        // The previous timeout runs before the coalesced refresh for the new output.
+        if pending == "answer" { state.showAnswer("A completed reply") }
+        if pending == "surface" { state.surfaceStore.apply(SurfaceAppTests.ephemeralCardWire(id: "late")) }
+        if pending == "offline" { state.status = .unreachable("offline") }
+        island.handleTimeout()
+        island.refresh()
+        switch pending {
+        case "answer": #expect(island.corner?.content == .text("A completed reply"))
+        case "surface":
+            #expect(state.surfaceStore.ephemeralSurface?.id == "late")
+            #expect(island.corner?.phase == .reply)
+        case "offline": #expect(island.corner?.phase == .problem)
+        default: #expect(island.phase == .hidden && state.listeningPaused)
+        }
+    }
+
     @Test func doubleEscapeWhileLivePausesInPlaceWithoutFallingBackToReady() {
         let suite = "DoubleEscapePauseTests.live.\(UUID().uuidString)"
         let (island, state, client, mic, store) = makeOfficialIsland(suite: suite)
@@ -115,6 +152,35 @@ struct DoubleEscapePauseTests {
         #expect(!state.canInvokeLive)
         island.send(.invoke)
         #expect(state.live && !state.listeningPaused && island.phase == .listening && mic.starts == 2)
+    }
+
+    @Test(arguments: [false, true])
+    func newAnswerWithSameTextAfterPausedIslandHides(question: Bool) {
+        let suite = "DoubleEscapePauseTests.repeatedAnswer.\(UUID().uuidString)"
+        let (island, state, client, _, store) = makeOfficialIsland(suite: suite)
+        defer { store.removePersistentDomain(forName: suite); client.close() }
+        island.send(.invoke)
+        client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
+            "on": true, "provider": .string(state.selectedLiveProvider)]))
+        state.showAnswer("Continue?")
+        island.refresh()
+        #expect(island.corner?.phase == .reply)
+        island.closeCorner()
+        island.toggleLive()
+        island.refresh()
+        #expect(island.armedTimeout == island.pausedDismissDelay)
+        island.handleTimeout()
+        island.refresh()
+        #expect(island.phase == .hidden && island.corner == nil)
+
+        state.showAnswer("Continue?", question: question)
+        island.refresh()
+        #expect(island.corner?.content == .text("Continue?"))
+        #expect(island.isTimeoutSuppressed == question)
+        #expect(state.listeningPaused && !state.live)
+        island.closeCorner()
+        island.refresh()
+        #expect(island.corner == nil)
     }
 
     @Test func pausedIslandAutoDismissRespectsHoverMenuAndTyping() async throws {
