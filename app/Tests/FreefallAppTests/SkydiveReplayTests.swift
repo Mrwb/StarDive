@@ -111,7 +111,7 @@ struct SkydiveReplayTests {
         let hosted = labels(settings.voice)
         #expect(hosted.contains(tr("千问实时语音", "Qwen Live")))
         #expect(hosted.contains(state.liveAudioNote))
-        #expect(hosted.contains(settings.cloudSpeechNote))
+        #expect(hosted.contains(settings.cloudSpeechNote) == (edition == .openSource))
         state.wantsLive = true
         #expect(state.shownRecipients.contains(Disclosure.raixisSkydiveRecipient))
         #expect(state.disclosureText.contains(tr("阿里云千问", "Alibaba Cloud Qwen")))

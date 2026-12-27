@@ -231,7 +231,7 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
   }
   const sample=island({...p,speech:"local"},async()=>{
     return sample.tasks.at(-1)?.op==="voice"?{text:"样例"}:{text:"任务完成"};
-  },true,media);
+  },false,media);
   const click=()=>sample.ids.mic.onclick({isTrusted:true});
   const first=click();
   await click();

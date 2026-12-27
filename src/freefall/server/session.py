@@ -620,7 +620,9 @@ class Session:
         # until a client names one: the brain's own OS (platforms.py).
         self.platform = None
         self.live_mac_client = False
-        self.app_notes = getattr(cfg, "app_notes", True)  # per-app notes in the prompt
+        self.app_notes = (
+            False if raixis_auth.is_official_build() else getattr(cfg, "app_notes", True)
+        )  # per-app notes in the prompt
         self.instructions = getattr(cfg, "instructions", True)  # user-level instructions in the prompt
         self.last_error = None
         self.capabilities = set()
@@ -1147,6 +1149,8 @@ class Session:
         except AudioTooLong:
             raise
         except Exception as exc:
+            if raixis_auth.is_official_build():
+                raise
             # A first check can import native libraries. Keep Stop responsive.
             spec = await asyncio.to_thread(local_speech.downloaded, exclude=self.cfg.stt)
             if spec is None:

@@ -344,6 +344,10 @@ final class AppState: ObservableObject {
     @Published var speed: Double { didSet { defaults.set(speed, forKey: "speed") } }
     @Published var letModelSeeFreefall: Bool {
         didSet {
+            if edition == .official {
+                if letModelSeeFreefall { letModelSeeFreefall = false }
+                return
+            }
             defaults.set(letModelSeeFreefall, forKey: "seeFreefall")
             if captureMode == .screen && oldValue != letModelSeeFreefall {
                 if session == nil { refreshTestScope() }
@@ -358,6 +362,10 @@ final class AppState: ObservableObject {
     }
     @Published var drawingsVisible: Bool {
         didSet {
+            if edition == .official {
+                if drawingsVisible { drawingsVisible = false }
+                return
+            }
             defaults.set(drawingsVisible, forKey: "drawingsVisible")
             overlay.drawing.setVisibleToModel(drawingsVisible)
             captureChanged(oldValue != drawingsVisible)
@@ -587,7 +595,15 @@ final class AppState: ObservableObject {
         }
     }
     /// Spoken language, ISO 639-1 ("" = detect).
-    @Published var voiceLanguage: String { didSet { defaults.set(voiceLanguage, forKey: "voiceLanguage") } }
+    @Published var voiceLanguage: String {
+        didSet {
+            if edition == .official {
+                if !voiceLanguage.isEmpty { voiceLanguage = "" }
+                return
+            }
+            defaults.set(voiceLanguage, forKey: "voiceLanguage")
+        }
+    }
     /// How much pointer motion counts as "you took control" in Drive and Dry-run.
     @Published var pointerTolerance: PointerTolerance {
         didSet {
@@ -599,6 +615,10 @@ final class AppState: ObservableObject {
     // Spoken replies (Settings > Voice).
     @Published var voiceOn: Bool {
         didSet {
+            if edition == .official {
+                if voiceOn { voiceOn = false }
+                return
+            }
             defaults.set(voiceOn, forKey: "voiceOn")
             speechChanged(wasEnabled: oldValue)
         }
@@ -1712,9 +1732,9 @@ final class AppState: ObservableObject {
         showBuddy = d.object(forKey: "showBuddy") as? Bool ?? true
         followCursor = d.object(forKey: "followCursor") as? Bool ?? true
         speed = d.object(forKey: "speed") as? Double ?? 0.5
-        letModelSeeFreefall = d.bool(forKey: "seeFreefall")
+        letModelSeeFreefall = edition == .official ? false : d.bool(forKey: "seeFreefall")
         drawingOn = d.object(forKey: "drawingOn") as? Bool ?? true
-        drawingsVisible = d.object(forKey: "drawingsVisible") as? Bool ?? false
+        drawingsVisible = edition == .official ? false : (d.object(forKey: "drawingsVisible") as? Bool ?? false)
         onboarded = d.bool(forKey: "onboarded")
         starterCardsDismissed = d.bool(forKey: Self.starterCardsDismissedKey)
         completedUserTaskCount = max(0, d.integer(forKey: Self.completedUserTaskCountKey))
@@ -1733,9 +1753,9 @@ final class AppState: ObservableObject {
         autoStartBrain = edition == .official || (d.object(forKey: "autoStartBrain") as? Bool ?? true)
         updateDaily = d.bool(forKey: "updateDailyCheck")  // off unless turned on
         voiceLocal = edition == .official ? false : d.bool(forKey: "voiceLocal")
-        voiceLanguage = d.string(forKey: "voiceLanguage") ?? ""
+        voiceLanguage = edition == .official ? "" : (d.string(forKey: "voiceLanguage") ?? "")
         // Answers are written on screen; speaking them is opt-in (off until turned on).
-        voiceOn = d.object(forKey: "voiceOn") as? Bool ?? false
+        voiceOn = edition == .official ? false : (d.object(forKey: "voiceOn") as? Bool ?? false)
         let storedEngine = SpeechSettings.Engine(rawValue: d.string(forKey: "voiceEngine") ?? "") ?? .system  // cloud is opt-in
         voiceEngine = (!edition.supportsOpenAI && storedEngine == .openai) ? .system : storedEngine
         voiceName = d.string(forKey: "voiceName") ?? ""
@@ -1794,7 +1814,8 @@ final class AppState: ObservableObject {
     var brainArguments: [String] {
         let local = edition == .official ? false : voiceLocal
         let model = edition == .official ? "" : speechModel
-        let args = BrainLaunch.Voice(local: local, language: voiceLanguage, model: model).serveArguments
+        let language = edition == .official ? "" : voiceLanguage
+        let args = BrainLaunch.Voice(local: local, language: language, model: model).serveArguments
         return (selfTestDemo || firstLook) ? args + ["--self-test"] : args
     }
 
