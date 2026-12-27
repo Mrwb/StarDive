@@ -40,6 +40,7 @@ use freefall_client_core::safety::{ConfirmPolicy, PointerTolerance};
 use freefall_client_core::session::{Client, ClientConfig};
 use freefall_windows::win::audio::{NativeAudioService, NativeVoicePlayer, SharedVoiceOutput};
 use freefall_windows::win::overlay::NativeOverlayService;
+use freefall_windows::win::desktop_guard::{self, DesktopGuard, Reason};
 use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter, Manager};
 use windows::Win32::Foundation::{HLOCAL, LocalFree};
@@ -244,12 +245,33 @@ struct SessionKey {
 }
 
 struct PersistentSession {
+    desktop: Arc<DesktopGuard>,
     key: SessionKey,
     client: Client<PrioritizedWsTransport>,
     sender: PrioritizedSender,
     provider: String,
     provider_spec: String,
     created: SessionCreated,
+}
+
+impl PersistentSession {
+    // A desktop stop invalidates the entire connection, including late approvals,
+    // frames and commands. Never call reset_stopped_for_new_run on this client.
+    fn stop_for_desktop(&mut self) -> Option<String> {
+        let reason = self.desktop.reason()?;
+        self.sender.clear_pending_media();
+        if !self.client.stopped() {
+            let _ = self.client.send_user_stop();
+        }
+        Some(reason.message().into())
+    }
+
+    fn check_desktop(&mut self) -> Result<(), String> {
+        if self.desktop.check().is_err() {
+            return Err(self.stop_for_desktop().unwrap_or_else(|| Reason::Unknown.message().into()));
+        }
+        Ok(())
+    }
 }
 
 /// Tauri Managed State hosting the persistent Rust Core WebSocket session.
@@ -538,6 +560,10 @@ fn run_session_worker(
             unsafe { std::env::remove_var("STARDIVE_DISPLAY") };
             break;
         }
+        if let Some(s) = &mut session {
+            let _ = s.desktop.poll();
+            if s.stop_for_desktop().is_some() { session = None; }
+        }
         match rx.recv_timeout(Duration::from_millis(120)) {
             Ok(HostCmd::Shutdown) => {
                 shutdown_flag.store(true, Ordering::Release);
@@ -617,6 +643,7 @@ fn run_session_worker(
                     &voice_enabled,
                     &raixis_profile,
                 );
+                let res = finish_run(&mut session, res);
                 if let Some(ref mut s) = session {
                     s.client.stop_capture();
                 }
@@ -673,6 +700,7 @@ fn run_session_worker(
                     *g = None;
                 }
                 app.state::<NativeAudioService>().stop(None);
+                let res = finish_run(&mut session, res);
                 voice_player.flush();
                 let _ = app.emit_to("main", "memory-changed", ());
                 let _ = reply.send(res);
@@ -685,7 +713,10 @@ fn run_session_worker(
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 // Idle keepalive: drain pings or detect disconnected resident Brain cleanly.
                 if session.as_mut().is_some_and(|s| {
-                    s.sender.is_closed() || s.sender.fatal_error().is_some() || s.client.pump(Duration::ZERO).is_err()
+                    if s.desktop.poll().is_err() {
+                        return s.stop_for_desktop().is_some();
+                    }
+                    s.sender.is_closed() || s.sender.fatal_error().is_some() || s.client.discard_idle().is_err()
                 }) {
                     session = None;
                 }
@@ -697,6 +728,14 @@ fn run_session_worker(
             }
         }
     }
+}
+
+fn finish_run(slot: &mut Option<PersistentSession>, result: Result<Value, String>) -> Result<Value, String> {
+    if let Some(reason) = slot.as_mut().and_then(PersistentSession::stop_for_desktop) {
+        *slot = None;
+        return Err(reason);
+    }
+    result
 }
 
 struct ResolvedService {
@@ -733,6 +772,13 @@ fn ensure_connected_session<'a>(
     let tolerance_str = req["tolerance"].as_str().unwrap_or("standard").to_string();
     let pointer_visual = req["pointer"].as_bool().unwrap_or(true);
 
+    if slot.as_mut().and_then(PersistentSession::stop_for_desktop).is_some() {
+        *slot = None;
+    }
+    let start_monitor = || freefall_windows::win::monitor::Monitor::start()
+        .map_err(|_| Reason::Monitor.message());
+    let starting_monitor = slot.is_none().then(start_monitor).transpose()?;
+    desktop_guard::require()?;
     let scope = resolve_scope(req, mode)?;
     if mode == Mode::Drive {
         // Dispatch window style update onto the UI thread instead of calling
@@ -744,6 +790,7 @@ fn ensure_connected_session<'a>(
             }
         });
         if let Some(required_pid) = island::restore_target_pid(req) {
+            desktop_guard::require()?;
             app.state::<island::FocusTracker>().restore_external_focus(required_pid);
         }
     }
@@ -809,7 +856,14 @@ fn ensure_connected_session<'a>(
     }
 
     if !reusable {
+        desktop_guard::require()?;
         *slot = None;
+        let monitor = match starting_monitor {
+            Some(monitor) => monitor,
+            None => start_monitor()?,
+        };
+        let desktop = monitor.guard();
+        desktop.check().map_err(|r| r.message())?;
 
         let mut backends = freefall_windows::win::backends_with_overlay(
             scope.private.as_ref().map(|(binding, _)| *binding),
@@ -823,9 +877,10 @@ fn ensure_connected_session<'a>(
             freefall_windows::win::catalog::prewarm_async();
         }
 
-        let monitor = freefall_windows::win::monitor::Monitor::start()?;
-        let transport =
+        let mut transport =
             PrioritizedWsTransport::connect(&endpoint.ws_url, CONNECT_TIMEOUT, BackpressureConfig::default())?;
+        let writer = desktop.clone();
+        transport.set_media_guard(move || writer.check().is_ok());
         let sender = transport.sender();
 
         let mut cfg = ClientConfig::new(freefall_windows::CLIENT_NAME);
@@ -873,6 +928,7 @@ fn ensure_connected_session<'a>(
         }
 
         *slot = Some(PersistentSession {
+            desktop,
             key: desired_key,
             client,
             sender,
@@ -929,6 +985,7 @@ fn execute_task(
         voice_player,
         voice_enabled,
     )?;
+    session.check_desktop()?;
     session.client.reset_stopped_for_new_run();
 
     let _ = app.emit(
@@ -936,7 +993,9 @@ fn execute_task(
         json!({"event": "status", "text": format!("正在处理 · {}", scope.description)}),
     );
 
-    if let Err(err) = session.client.capture_once() {
+    let captured = session.client.capture_once();
+    session.check_desktop()?;
+    if let Err(err) = captured {
         *slot = None;
         return Err(format!("无法继续捕获所选范围：{err}"));
     }
@@ -951,6 +1010,7 @@ fn execute_task(
     };
     let live_text = live_provider.is_some();
 
+    session.check_desktop()?;
     if let Err(err) = session.client.send_text_with_live_provider(&text, live_provider) {
         *slot = None;
         return Err(format!("本机执行连接中断：{err}"));
@@ -985,6 +1045,10 @@ fn execute_task(
             break Err("任务超时，操作结果待核对。".into());
         }
 
+        if let Err(reason) = session.check_desktop() {
+            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+            return Err(reason);
+        }
         // Enforce strict Rust-side fail-closed confirmation timeout.
         if let Some((ref cid, deadline)) = pending_confirm
             && (Instant::now() >= deadline || (cid.starts_with("local-") && !session.client.review_active(cid)))
@@ -1021,6 +1085,7 @@ fn execute_task(
                         .as_ref()
                         .is_some_and(|(cid, dl)| cid == &confirm_id && Instant::now() < *dl);
                     if valid {
+                        let approved = approved && session.desktop.check().is_ok();
                         pending_confirm = None;
                         freefall_windows::win::monitor::set_confirm_window(0);
                         let _ = app.emit_to("island", "confirm_dismiss", json!({"confirmId": confirm_id}));
@@ -1089,7 +1154,12 @@ fn execute_task(
         }
 
         let prev_results = session.client.results.len();
-        let ev = match session.client.pump(wait) {
+        let pumped = session.client.pump(wait);
+        if let Err(reason) = session.check_desktop() {
+            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+            return Err(reason);
+        }
+        let ev = match pumped {
             Ok(ev) => ev,
             Err(err) => {
                 drop_session = true;
@@ -1230,7 +1300,7 @@ fn execute_task(
             prev_results,
             ev.as_ref(),
         ) {
-            drop_session = true;
+            if session.desktop.reason().is_none() { drop_session = true; }
             break Err(format!("画面捕获中断：{err}"));
         }
     };
@@ -1349,9 +1419,12 @@ fn execute_live(
         voice_player,
         voice_enabled,
     )?;
+    session.check_desktop()?;
     session.client.reset_stopped_for_new_run();
 
-    if let Err(err) = session.client.capture_once() {
+    let captured = session.client.capture_once();
+    session.check_desktop()?;
+    if let Err(err) = captured {
         *slot = None;
         return Err(format!("无法继续捕获所选范围：{err}"));
     }
@@ -1377,7 +1450,11 @@ fn execute_live(
 
     let _ = app.emit("progress", json!({"event": "status", "text": "正在启动语音"}));
     // Drain any stray idle events before starting a new live turn.
-    while let Ok(Some(_)) = session.client.pump(Duration::ZERO) {}
+    if !drain_live_backlog(&mut session.client) {
+        *slot = None;
+        return Err("旧语音会话未清空，请重新提交。".into());
+    }
+    session.check_desktop()?;
     if let Err(err) = session.client.start_live(Some(live_provider), speak_voice) {
         *slot = None;
         return Err(format!("实时语音启动失败：{err}"));
@@ -1435,6 +1512,10 @@ fn execute_live(
             break;
         }
 
+        if let Err(reason) = session.check_desktop() {
+            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+            return Err(reason);
+        }
         // Enforce strict Rust-side fail-closed confirmation timeout.
         if let Some((ref cid, deadline)) = pending_confirm
             && (Instant::now() >= deadline || (cid.starts_with("local-") && !session.client.review_active(cid)))
@@ -1516,6 +1597,7 @@ fn execute_live(
                     }
                 }
                 Ok(HostCmd::LiveText { stream_id: sid, text }) if sid == stream_id => {
+                    session.check_desktop()?;
                     if let Err(err) = session.client.send_text(&text) {
                         fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
                         let _ = session.client.release_input();
@@ -1535,6 +1617,7 @@ fn execute_live(
                         .as_ref()
                         .is_some_and(|(cid, dl)| cid == &confirm_id && Instant::now() < *dl);
                     if valid {
+                        let approved = approved && session.desktop.check().is_ok();
                         pending_confirm = None;
                         freefall_windows::win::monitor::set_confirm_window(0);
                         let _ = app.emit_to("island", "confirm_dismiss", json!({"confirmId": confirm_id}));
@@ -1611,7 +1694,12 @@ fn execute_live(
         }
 
         let prev_results = session.client.results.len();
-        let ev = match session.client.pump(wait) {
+        let pumped = session.client.pump(wait);
+        if let Err(reason) = session.check_desktop() {
+            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+            return Err(reason);
+        }
+        let ev = match pumped {
             Ok(ev) => ev,
             Err(err) => {
                 if let Some((cid, _)) = pending_confirm.take() {
@@ -1834,6 +1922,8 @@ fn execute_live(
             prev_results,
             ev.as_ref(),
         ) {
+            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+            session.check_desktop()?;
             *slot = None;
             return Err(format!("画面捕获中断：{err}"));
         }
@@ -2080,6 +2170,21 @@ fn resolve_windows_asr_model(req: &Value) -> Result<String, String> {
     }
 }
 
+// Outside an active turn, pump() could execute a stale computer.commands
+// packet, play audio, or send a confirmation. Only consume wire frames.
+fn drain_live_backlog<T: freefall_client_core::transport::Transport>(client: &mut Client<T>) -> bool {
+    use freefall_client_core::transport::Incoming;
+    let deadline = Instant::now() + LIVE_STOP_DRAIN_TIMEOUT;
+    while Instant::now() < deadline {
+        match client.transport_mut().recv(Duration::ZERO) {
+            Ok(None) => return true,
+            Ok(Some(Incoming::Closed)) | Err(_) => return false,
+            Ok(Some(_)) => {}
+        }
+    }
+    false
+}
+
 /// Briefly drain incoming WS events after sending `live.stop(false)` so the
 /// matching `live.state(on=False)` acknowledgement is consumed before the
 /// persistent session is reused for the next live run. Returns `true` if the
@@ -2095,10 +2200,15 @@ fn drain_live_stop_ack<T: freefall_client_core::transport::Transport>(
         if left.is_zero() {
             return false;
         }
-        match client.pump(left.min(Duration::from_millis(50))) {
-            Ok(Some(BrainEvent::LiveState(st))) if !st.on => return true,
+        use freefall_client_core::transport::Incoming;
+        match client.transport_mut().recv(left.min(Duration::from_millis(50))) {
+            Ok(Some(Incoming::Closed)) | Err(_) => return false,
+            Ok(Some(Incoming::Text(text))) => match BrainEvent::parse(&text) {
+                Ok(BrainEvent::LiveState(st)) if !st.on => return true,
+                Err(_) => return false,
+                _ => {}
+            },
             Ok(_) => {}
-            Err(_) => return false,
         }
     }
 }
@@ -2755,6 +2865,43 @@ mod tests {
     }
 
     #[test]
+    fn idle_session_never_dispatches_late_desktop_commands() {
+        use freefall_client_core::transport::{Transport, mem_pair};
+        let (backends, _) = freefall_client_core::fakes::backends(None);
+        let (end, mut peer) = mem_pair();
+        let mut client = Client::new(ClientConfig::new("stardive-windows/0.1"), end, backends);
+        peer.send_text(r#"{"type":"computer.commands","data":{"cmds":[{"cmd_id":"stale","line":"say 1","mode":"drive","frame_seq":1}]}}"#.into())
+            .unwrap();
+        client.discard_idle().unwrap();
+        assert!(client.pump(Duration::ZERO).unwrap().is_none());
+        assert!(client.results.is_empty());
+        assert!(peer.recv(Duration::ZERO).unwrap().is_none());
+    }
+
+    #[test]
+    fn desktop_revocation_blocks_even_an_active_microphone() {
+        use freefall_client_core::transport::{Transport, mem_pair};
+        let (client, mut peer) = mem_pair();
+        let mut transport = PrioritizedWsTransport::from_transport(client, BackpressureConfig::default());
+        let (checked, checks) = mpsc::channel();
+        transport.set_media_guard(move || {
+            checked.send(()).unwrap();
+            false
+        });
+        let bridge = LiveAudioBridge {
+            stream_id: "current".into(),
+            sender: transport.sender(),
+            started: Instant::now(),
+            seq: AtomicU32::new(0),
+            active: AtomicBool::new(true),
+            error_tx: mpsc::sync_channel(1).0,
+        };
+        bridge.send_20ms("current", &[0x55; freefall_windows::audio::LIVE_PACKET_BYTES]);
+        checks.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(peer.recv(Duration::from_millis(50)).unwrap().is_none());
+    }
+
+    #[test]
     fn ws_uplink_rejects_muted_stale_and_partial_audio_without_advancing_sequence() {
         use freefall_client_core::media::{self, MediaKind};
         use freefall_client_core::transport::{Incoming, Transport, mem_pair};
@@ -2936,11 +3083,20 @@ mod tests {
         let (end, mut peer) = mem_pair();
         let mut client = Client::new(ClientConfig::new("stardive-windows/0.1"), end, backends);
 
+        peer.send_text(r#"{"type":"computer.commands","data":{"cmds":[{"cmd_id":"stale","line":"say 1","mode":"drive","frame_seq":1}]}}"#.into())
+            .unwrap();
         peer.send_text(r#"{"type":"live.transcript","data":{"role":"agent","text":"tail"}}"#.into())
             .unwrap();
         peer.send_text(r#"{"type":"live.state","data":{"on":false}}"#.into())
             .unwrap();
         assert!(drain_live_stop_ack(&mut client, Duration::from_millis(200)));
+
+        assert!(client.results.is_empty(), "a stop drain dispatched a late command");
+        peer.send_text(r#"{"type":"computer.commands","data":{"cmds":[{"cmd_id":"stale","line":"say 1","mode":"drive","frame_seq":1}]}}"#.into())
+            .unwrap();
+        assert!(drain_live_backlog(&mut client));
+        assert!(client.pump(Duration::ZERO).unwrap().is_none());
+        assert!(client.results.is_empty(), "live startup dispatched a late command");
 
         // Without an ack, drain returns false so caller drops the stale session.
         assert!(!drain_live_stop_ack(&mut client, Duration::from_millis(40)));

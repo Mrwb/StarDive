@@ -9,6 +9,7 @@ pub mod capture;
 pub mod catalog;
 mod clipboard;
 pub mod d3d_tile_diff;
+pub mod desktop_guard;
 mod explorer;
 pub mod input;
 pub mod jpeg;
@@ -112,6 +113,9 @@ fn has_positive_bounds(h: HWND) -> bool {
 fn restore_window_non_blocking(hwnd: isize, binding: TargetBinding, background: bool) -> bool {
     let h = probe::hwnd(hwnd);
     let cmd = if background { SW_SHOWNOACTIVATE } else { SW_RESTORE };
+    if desktop_guard::require().is_err() {
+        return false;
+    }
     // SAFETY: verified target HWND; SW_SHOWNOACTIVATE restores without stealing focus.
     unsafe {
         let _ = ShowWindowAsync(h, cmd);
@@ -142,6 +146,9 @@ fn ensure_foreground_bounded(hwnd: isize, binding: TargetBinding) {
     let h = probe::hwnd(hwnd);
     // SAFETY: verified target HWND; requested only for explicit Drive mode.
     unsafe {
+        if desktop_guard::require().is_err() {
+            return;
+        }
         let _ = SetForegroundWindow(h);
     }
     let deadline = Instant::now() + Duration::from_millis(300);
@@ -187,6 +194,9 @@ fn wake_single_instance_catalog(target: &app_catalog::ResolvedTarget) -> bool {
                 ) else {
                     return false;
                 };
+                if desktop_guard::require().is_err() {
+                    return false;
+                }
                 manager
                     .ActivateApplication(&HSTRING::from(aumid.as_str()), PCWSTR::null(), AO_NONE)
                     .is_ok()
@@ -224,7 +234,7 @@ fn wake_single_instance_catalog(target: &app_catalog::ResolvedTarget) -> bool {
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
-            spawn_breakaway(&mut cmd, 0).is_ok()
+            desktop_guard::require().is_ok() && spawn_breakaway(&mut cmd, 0).is_ok()
         }
     }
 }
@@ -394,6 +404,7 @@ pub fn prepare_target(name: &str, expected: Option<TargetBinding>, background: b
             let cmd = if background { SW_SHOWNOACTIVATE } else { SW_SHOW };
             // SAFETY: unique verified hidden main window of the target instance.
             unsafe {
+                desktop_guard::require()?;
                 let _ = ShowWindowAsync(h, cmd);
             }
             let deadline = Instant::now() + Duration::from_millis(1200);

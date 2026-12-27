@@ -1315,6 +1315,15 @@ impl<T: Transport> Client<T> {
         })
     }
 
+    /// Idle persistent sessions have no authority to execute commands.
+    pub fn discard_idle(&mut self) -> Result<(), String> {
+        match self.t.recv(Duration::ZERO)? {
+            None => Ok(()),
+            Some(Incoming::Closed) => Err(closed(self.t.close_reason())),
+            Some(_) => Ok(()),
+        }
+    }
+
     /// Receive and handle at most one message, and carry on after a `wait`
     /// that is over. Returns early when a `wait` ends before `timeout`.
     pub fn pump(&mut self, timeout: Duration) -> Result<Option<BrainEvent>, String> {

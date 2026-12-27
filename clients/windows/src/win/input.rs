@@ -26,7 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SMTO_ABORTIFHUNG, SMTO_NORMAL, SendMessageTimeoutW, WM_NULL, WindowFromPoint,
 };
 
-use super::{landing, monitor, probe};
+use super::{desktop_guard, landing, monitor, probe};
 use crate::background::{self, Msg};
 use crate::keys::{self, EXTRA_INFO, Record};
 use crate::winlist;
@@ -96,6 +96,16 @@ fn focus_window(target: TargetBinding) -> Result<HWND, String> {
 }
 
 fn post(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<Instant, String> {
+    if !matches!(
+        msg,
+        background::WM_KEYUP
+            | background::WM_SYSKEYUP
+            | background::WM_LBUTTONUP
+            | background::WM_RBUTTONUP
+            | background::WM_MBUTTONUP
+    ) {
+        desktop_guard::require()?;
+    }
     let at = Instant::now();
     // SAFETY: PostMessageW copies the values; the window was checked to be the target's.
     unsafe { PostMessageW(Some(h), msg, WPARAM(wparam), LPARAM(lparam)) }.map_err(err("post"))?;
@@ -211,6 +221,7 @@ fn post_background_chord(
         return Err("background_shortcut_failed: target window is unresponsive".into());
     }
 
+    desktop_guard::require()?;
     // SAFETY: attaches only this background thread to the verified target
     // thread; never touches unrelated foreground windows or steals focus.
     if !unsafe { AttachThreadInput(current_tid, target_tid, true) }.as_bool() {
@@ -226,59 +237,69 @@ fn post_background_chord(
         return Err(format!("background_shortcut_failed: read keyboard state: {e}"));
     }
 
-    let mut next = saved;
-    mods.apply_to_keyboard_state(&mut next);
-    // SAFETY: applies modifier mask only while attached; unconditionally
-    // restored by `_guard` on every exit path.
-    if let Err(e) = unsafe { SetKeyboardState(&next) } {
-        unsafe {
-            let _ = AttachThreadInput(current_tid, target_tid, false);
-        }
-        return Err(format!("background_shortcut_failed: set keyboard state: {e}"));
-    }
     let _guard = background::KeyboardStateGuard::new(saved, move |orig| {
-        // SAFETY: best-effort restoration + detach on drop (including unwind).
+        // SAFETY: restore and detach on every failure, including desktop changes.
         unsafe {
             let _ = SetKeyboardState(orig);
             let _ = AttachThreadInput(current_tid, target_tid, false);
         }
     });
+    desktop_guard::require()?;
+    let mut next = saved;
+    mods.apply_to_keyboard_state(&mut next);
+    // SAFETY: applies modifier mask only while attached; unconditionally
+    // restored by `_guard` on every exit path.
+    unsafe { SetKeyboardState(&next) }.map_err(err("background_shortcut_failed: set keyboard state"))?;
 
     let mut posted_at = None;
     let mod_vks = mods.non_alt_vks();
-    for &mvk in &mod_vks {
+    let mut pressed = 0;
+    let outcome = (|| -> Result<(), String> {
+        for &mvk in &mod_vks {
+            // SAFETY: pure virtual-key scan mapping.
+            let scan = unsafe { MapVirtualKeyW(mvk as u32, MAPVK_VK_TO_VSC) };
+            let extended = keys::EXTENDED_VKS.contains(&mvk);
+            posted_at = Some(post(
+                h,
+                background::WM_KEYDOWN,
+                mvk as usize,
+                background::key_lparam(background::WM_KEYDOWN, scan, extended),
+            )?);
+            pressed += 1;
+        }
+        for step in steps {
+            // SAFETY: pure virtual-key scan mapping.
+            let scan = unsafe { MapVirtualKeyW(step.vk as u32, MAPVK_VK_TO_VSC) };
+            let extended = keys::EXTENDED_VKS.contains(&step.vk);
+            posted_at = Some(post(
+                h,
+                step.msg,
+                step.vk as usize,
+                background::chord_key_lparam(step.msg, scan, extended, step.alt_down),
+            )?);
+        }
+        Ok(())
+    })();
+    // Still release successfully posted modifiers if a later key was blocked.
+    let mut outcome = outcome;
+    for &mvk in mod_vks[..pressed].iter().rev() {
+        if !owned_by(h, target) {
+            return Err("off_target_window".into());
+        }
         // SAFETY: pure virtual-key scan mapping.
         let scan = unsafe { MapVirtualKeyW(mvk as u32, MAPVK_VK_TO_VSC) };
         let extended = keys::EXTENDED_VKS.contains(&mvk);
-        posted_at = Some(post(
-            h,
-            background::WM_KEYDOWN,
-            mvk as usize,
-            background::key_lparam(background::WM_KEYDOWN, scan, extended),
-        )?);
-    }
-    for step in steps {
-        // SAFETY: pure virtual-key scan mapping.
-        let scan = unsafe { MapVirtualKeyW(step.vk as u32, MAPVK_VK_TO_VSC) };
-        let extended = keys::EXTENDED_VKS.contains(&step.vk);
-        posted_at = Some(post(
-            h,
-            step.msg,
-            step.vk as usize,
-            background::chord_key_lparam(step.msg, scan, extended, step.alt_down),
-        )?);
-    }
-    for &mvk in mod_vks.iter().rev() {
-        // SAFETY: pure virtual-key scan mapping.
-        let scan = unsafe { MapVirtualKeyW(mvk as u32, MAPVK_VK_TO_VSC) };
-        let extended = keys::EXTENDED_VKS.contains(&mvk);
-        posted_at = Some(post(
+        match post(
             h,
             background::WM_KEYUP,
             mvk as usize,
             background::key_lparam(background::WM_KEYUP, scan, extended),
-        )?);
+        ) {
+            Ok(at) => posted_at = Some(at),
+            Err(e) => outcome = Err(e),
+        }
     }
+    outcome?;
 
     // Give the target thread's message loop a short bounded window to dequeue
     // the posted WM_KEYDOWN / TranslateAccelerator / TranslateMessage while
@@ -481,8 +502,24 @@ fn input(r: &Record, swapped: bool) -> Option<INPUT> {
     })
 }
 
+fn release_only(records: &[Record]) -> bool {
+    records.iter().all(|r| match r {
+        Record::Key { flags, .. } => flags & keys::KEYEVENTF_KEYUP != 0,
+        Record::Mouse { flags, .. } => matches!(*flags, 0x04 | 0x10 | 0x40),
+        Record::Sleep { .. } => false,
+    })
+}
+
 /// One SendInput call; returns how many records Windows accepted.
 fn send(records: &[Record], swapped: bool) -> usize {
+    // keys::drive also uses this callback for partial-send cleanup.
+    if !release_only(records) && desktop_guard::require().is_err() {
+        return 0;
+    }
+    send_raw(records, swapped)
+}
+
+fn send_raw(records: &[Record], swapped: bool) -> usize {
     let inputs: Vec<INPUT> = records.iter().filter_map(|r| input(r, swapped)).collect();
     if inputs.is_empty() {
         return records.len();
@@ -1110,7 +1147,8 @@ impl WinInput {
         let records = records_for(&self.held, screen, &layout_fn(layout));
         // Forget them either way: retrying a blocked release would only repeat.
         self.held.clear();
-        if send(&records, self.swapped) < records.len() {
+        // Only releases derived from our held state, including drag rollback.
+        if send_raw(&records, self.swapped) < records.len() {
             return Err(format!("input: Windows blocked releasing {}", names.join(", ")));
         }
         Ok(names)

@@ -756,6 +756,7 @@ mod os {
                     "stale_target".into()
                 });
             }
+            crate::win::desktop_guard::require()?;
             let posted_at = Instant::now();
             // SAFETY: single SetValue call on the verified, auto-focus-disabled UIA element.
             let write_res = unsafe { pat.SetValue(&text) };

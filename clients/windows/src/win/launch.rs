@@ -85,6 +85,7 @@ fn is_default_browser_path(path: &str) -> bool {
 }
 
 fn check(epoch: LaunchEpoch) -> Result<(), String> {
+    super::desktop_guard::require()?;
     let Some((input, motion)) = monitor::motion_epoch() else {
         return Err("input: stopped".into());
     };
@@ -297,6 +298,9 @@ fn wake_from_shell(name: &str, epoch: LaunchEpoch) -> Result<bool, String> {
 }
 
 fn request_focus(h: HWND) {
+    if super::desktop_guard::require().is_err() {
+        return;
+    }
     mark("open_focus_requested");
     // SAFETY: callers verified the matching HWND and checked the motion epoch.
     unsafe {
@@ -306,6 +310,9 @@ fn request_focus(h: HWND) {
             } else {
                 "open_restore_failed"
             });
+        }
+        if super::desktop_guard::require().is_err() {
+            return;
         }
         mark(if SetForegroundWindow(h).as_bool() {
             "open_focus_accepted"
@@ -450,6 +457,7 @@ pub(super) fn activate(name: &str, desktop: bool) -> Result<Option<Activation>, 
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null());
+                super::desktop_guard::require()?;
                 let _child = super::spawn_breakaway(&mut cmd, 0).map_err(|_| "open_failed")?;
                 mark("open_spawned");
             }

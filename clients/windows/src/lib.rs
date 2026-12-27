@@ -78,7 +78,7 @@ pub fn disclosure(a: &Args) -> String {
         "StarDive is sharing {what} with the brain at {} until this run ends. \
          Windows draws a yellow border around what is shared. Press Esc twice to stop everything. \
          Esc twice may not reach StarDive while a window running as administrator has focus; \
-         click another window first, or close this terminal to stop.",
+         a detected higher-integrity foreground or desktop switch ends this run. Start again on a normal desktop.",
         a.brain
     )
 }
@@ -287,6 +287,8 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         None
     };
     let background = a.mode == freefall_client_core::protocol::Mode::Background;
+    let monitor = win::monitor::Monitor::start()?;
+    monitor.guard().check().map_err(|r| r.message())?;
     let target = a
         .private
         .as_deref()
@@ -301,7 +303,6 @@ fn real(a: &Args, owner_token: Option<String>, output: impl FnMut(String)) -> Re
         return Err("selected application changed".into());
     }
     let backends = win::backends(target, background)?;
-    let monitor = win::monitor::Monitor::start()?;
     if should_prewarm_catalog(a, desktop_launch(a), std::env::var_os("STARDIVE_DISPLAY").is_some()) {
         win::catalog::prewarm_async();
     }
