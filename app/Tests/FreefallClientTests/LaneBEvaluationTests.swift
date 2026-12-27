@@ -53,9 +53,9 @@ struct LaneBEvaluationTests {
             let session = ClientSession(config: config, overlay: overlay, poster: poster)
             session.executor.stubReviewRecipient()
             session.bindOverlay()
-            session.startLive(provider: LiveProviders.raixisSkydive)
+            session.startLive(provider: LiveProviders.raixisStarDive)
             session.handle(Envelope(type: EventType.liveState, ts: 0,
-                                    data: ["on": true, "provider": .string(LiveProviders.raixisSkydive)]))
+                                    data: ["on": true, "provider": .string(LiveProviders.raixisStarDive)]))
 
             let map = Mapping(shotW: 1280, shotH: 800, display: PointerDispatchTests.display)
             let baseTs = Double(round) * 10.0
@@ -212,13 +212,12 @@ struct LaneBEvaluationTests {
                     let finderSession = ClientSession(config: configDrive, overlay: overlay, poster: poster)
                     finderSession.executor.stubReviewRecipient()
                     finderSession.bindOverlay()
-                    finderSession.startLive(provider: LiveProviders.raixisSkydive)
+                    finderSession.startLive(provider: LiveProviders.raixisStarDive)
                     finderSession.handle(Envelope(type: EventType.liveState, ts: 0,
-                                                  data: ["on": true, "provider": .string(LiveProviders.raixisSkydive)]))
-                    finderSession.latest = map
-                    finderSession.frames[1] = map
-                    finderSession.history.record(seq: 1, ts: baseTs, changedRect: nil, captured: baseTs,
-                                                 display: PointerDispatchTests.display)
+                                                  data: ["on": true, "provider": .string(LiveProviders.raixisStarDive)]))
+                    finderSession.recordFrame(CapturedFrame(jpeg: Data(), seq: 1, ts: baseTs,
+                                                            width: map.shotW, height: map.shotH,
+                                                            display: map.display, changedRect: nil, captured: baseTs))
                     finderSession.events.confirmationShown = { _ in
                         DispatchQueue.main.async {
                             fakeNow = 1.0

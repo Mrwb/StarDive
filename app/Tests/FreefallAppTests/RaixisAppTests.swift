@@ -211,7 +211,7 @@ func completedVoiceTurnsShareOneFollowUpRead(outcome: String) {
     state.creditRefreshClock = { 100 }
     let low = outcome.hasPrefix("return")
     state.raixisStatus = .signedIn(.init(email: "a@example.com", displayName: "A", credits: low ? 0 : 50,
-                                        realtimeAvailable: true, skydiveAvailable: true))
+                                        realtimeAvailable: true, stardiveAvailable: true))
     var requests: [(Int32?, Data, Data, Bool) -> Void] = []
     state.runRaixisCLI = { args, _, done in
         if args.first == "whoami" { requests.append(done) }
@@ -847,14 +847,14 @@ private func collectAccessibilityText(_ view: NSView) -> [String] {
         email: "demo@example.com",
         displayName: "Demo",
         credits: 100,
-        skydiveAvailable: true
+        stardiveAvailable: true
     ))
 
     #expect(official.speechModel.isEmpty)
     #expect(!official.voiceLocal)
     #expect(!official.voiceKeptLocal)
     #expect(!official.brainArguments.contains("--stt"))
-    #expect(official.hostedSkydive && official.usesSkydive)
+    #expect(official.hostedStarDive && official.usesStarDive)
     #expect(official.doubaoLiveRefusal == nil)
 
     var brainRestarts = 0
@@ -1089,7 +1089,7 @@ private func collectAccessibilityText(_ view: NSView) -> [String] {
         displayName: "VoiceUser",
         credits: 50,
         realtimeAvailable: true,
-        skydiveAvailable: true,
+        stardiveAvailable: true,
         onboardingUnlock: .init(
             status: "active",
             totalUnlockable: 100,
@@ -1140,7 +1140,7 @@ private func collectAccessibilityText(_ view: NSView) -> [String] {
     state.setLive(true)
     client.handle(Envelope(type: EventType.liveState, ts: 1.0, data: [
         "on": true,
-        "provider": .string(LiveProviders.raixisSkydive),
+        "provider": .string(LiveProviders.raixisStarDive),
     ]))
     #expect(state.live && state.liveReady)
 
@@ -1223,7 +1223,7 @@ private func collectAccessibilityText(_ view: NSView) -> [String] {
         displayName: "TranscriptUser",
         credits: 50,
         realtimeAvailable: true,
-        skydiveAvailable: false
+        stardiveAvailable: false
     ))
     state.privateApp = "Notes"
     state.mode = .background
