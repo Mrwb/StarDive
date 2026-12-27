@@ -2268,8 +2268,19 @@ function settings(){
     $("feedbackHeading").scrollIntoView({block:"start"});
   };
   listen("voice-settings",()=>page(3));
-  listen("open-history",()=>page(7));
-  listen("open-update",()=>{page(6);$("checkUpdate").click();});
+  // Tray commands navigate without clicking a settings control. Close only
+  // the feedback preview and move focus to a stable target on the new page.
+  listen("open-history",()=>{
+    closeFeedbackQrModal();
+    page(7);
+    $("historyBack").focus();
+  });
+  listen("open-update",()=>{
+    closeFeedbackQrModal();
+    page(6);
+    $("checkUpdate").click();
+    $("updateNote").focus();
+  });
   listen("progress",({payload:m})=>{$("service").textContent=m.event==="status"?m.text:"处理中";});
   listen("cancel",()=>{resetEscape();$("service").textContent="已停止";});
   addEventListener("storage",e=>{

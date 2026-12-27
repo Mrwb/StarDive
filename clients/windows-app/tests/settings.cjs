@@ -143,6 +143,11 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
       if(req.op==="feedback_qr")return window.feedbackQrResp||{ok:true,source:"remote",dataUrl:""};
       throw new Error("unexpected command: "+req.op);
     }}};
+    const listen=window.__TAURI__.event.listen;
+    window.__TAURI__.event.listen=(name,handler)=>{
+      if(name==="open-history"||name==="open-update")(window.trayEvents??={})[name]=handler;
+      return listen(name,handler);
+    };
   });
   page.setDefaultTimeout(6000);
   const snap=name=>page.screenshot({path:path.join(evidence,name+".png")});
@@ -717,6 +722,21 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
     assert.equal(await page.isVisible("#feedbackQrModal"),false);
     assert.equal(await focused(),trigger);
   }
+  // A tray command can arrive while the QR preview is modal.
+  await page.press("#zoomFeedbackQr","Enter");
+  await page.evaluate(()=>window.trayEvents["open-history"]());
+  assert.equal(await page.isVisible("#feedbackQrModal"),false);
+  assert.equal(await focused(),"historyBack");
+  await page.keyboard.press("Tab");
+  assert.equal(await focused(),"historySearch");
+  await page.press("#historyBack","Enter");
+  assert.equal(await focused(),"showHistory");
+  await page.press("#feedbackQrBox","Enter");
+  const beforeTrayUpdate=await page.evaluate(()=>calls.filter(op=>op==="update_check").length);
+  await page.evaluate(()=>window.trayEvents["open-update"]());
+  assert.equal(await page.isVisible("#feedbackQrModal"),false);
+  assert.equal(await focused(),"updateNote");
+  assert.equal(await page.evaluate(()=>calls.filter(op=>op==="update_check").length),beforeTrayUpdate+1);
   await page.click("#checkUpdate");
   assert.equal(await page.isVisible("#applyUpdate"),true);
   assert.equal(await page.isVisible("#updateNotesLink"),true);
