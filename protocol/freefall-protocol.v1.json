@@ -187,9 +187,11 @@
       "type": "object", "additionalProperties": false,
       "properties": {
         "pointer": {"$ref": "#/$defs/ClientState/properties/pointer"},
-        "discard": {"const": true, "description": "Drop only the current recording without transcription or a decision."}
+        "discard": {"const": true, "description": "Drop only the current recording without transcription or a decision."},
+        "transcribe_only": {"enum": ["sensevoice:small", "qwen3-asr:0.6b", "qwen3-asr:1.7b", "whisper-local", "raixis"], "description": "Owner-only Windows recording. Return the transcript without dispatching a task."}
       },
-      "examples": [{}, {"discard": true}, {"pointer": {"x": -10, "y": 32}}]
+      "if": {"required": ["transcribe_only"]}, "then": {"maxProperties": 1},
+      "examples": [{}, {"discard": true}, {"pointer": {"x": -10, "y": 32}}, {"transcribe_only": "sensevoice:small"}]
     },
     "InputTextAppend": {
       "x-events": ["input.text.append"], "x-direction": "client-to-brain", "x-swift": "InputTextAppend",
@@ -396,7 +398,7 @@
       "properties": {
         "provider": {"type": ["string", "null"]},
         "speak": {"type": ["boolean", "null"], "description": "Play the live model's voice. Spoken replies are opt-in: anything but true keeps it silent (transcripts still arrive)."},
-        "record_replay": {"type": ["boolean", "null"], "description": "One explicit request from the local owner for a private Skydive replay. Applies to this live stream only. The service acknowledges recording with live.state.replay_id."}
+        "record_replay": {"type": ["boolean", "null"], "description": "One explicit request from the local owner for a private StarDive replay. Applies to this live stream only. The service acknowledges recording with live.state.replay_id."}
       },
       "examples": [{}, {"provider": "gemini-live", "speak": true}, {"provider": "qwen-direct:qwen3.8-omni-flash-realtime", "record_replay": true}, {"provider": "raixis-realtime:qwen3.8-omni-flash-realtime", "speak": false}]
     },
@@ -671,7 +673,7 @@
         "provider": {"type": ["string", "null"]},
         "fps": {"type": ["number", "null"]},
         "audio_rate": {"type": "integer"},
-        "replay_id": {"type": "string", "description": "Opaque local episode identifier for a requested private Skydive recording. Never a file path."},
+        "replay_id": {"type": "string", "description": "Opaque local episode identifier for a requested private StarDive recording. Never a file path."},
         "error": {"type": "string"}
       },
       "examples": [{"on": true, "provider": "fake-live", "fps": 1, "audio_rate": 24000}, {"on": true, "provider": "qwen-direct:qwen3.8-omni-flash-realtime", "replay_id": "ep-20261223T043615Z-0123456789abcdef0123456789abcdef"}, {"on": true, "provider": "raixis-realtime:qwen3.8-omni-flash-realtime", "fps": 4, "audio_rate": 24000}, {"on": false, "audio_on": false, "task_active": true, "provider": "qwen-direct:qwen3.8-omni-flash-realtime"}, {"on": false, "audio_on": false, "task_active": false, "provider": "qwen-direct:qwen3.8-omni-flash-realtime"}]
@@ -682,6 +684,7 @@
       "properties": {
         "role": {"enum": ["user", "agent"]}, "text": {"type": "string"}, "final": {"type": "boolean"},
         "confirm_id": {"type": "string", "minLength": 1},
+        "recording_seq": {"type": "integer", "minimum": 0, "maximum": 4294967295},
         "audio_seq": {"type": "integer", "minimum": 0, "maximum": 4294967295},
         "kind": {"enum": ["question"], "description": "Optional semantic marker indicating a disambiguation question awaiting user speech or click."},
         "options": {"type": "array", "minItems": 1, "maxItems": 4, "items": {"type": "string", "minLength": 1, "maxLength": 64}, "description": "Optional concise clickable choices for a disambiguation question."},
@@ -689,6 +692,14 @@
         "acting": {"type": "boolean", "description": "Optional marker on a final user transcript emitted while the same turn is already dispatching desktop actions."}
       },
       "allOf": [
+        {
+          "if": {"required": ["recording_seq"]},
+          "then": {
+            "required": ["final", "acting"],
+            "properties": {"role": {"const": "user"}, "final": {"const": true}, "acting": {"const": false}},
+            "not": {"anyOf": [{"required": ["confirm_id"]}, {"required": ["audio_seq"]}]}
+          }
+        },
         {
           "if": {"anyOf": [{"required": ["confirm_id"]}, {"required": ["audio_seq"]}]},
           "then": {
@@ -708,6 +719,7 @@
                    {"role": "agent", "text": "要操作哪个页面？", "final": true, "kind": "question", "options": ["微信", "浏览器"]},
                    {"role": "user", "text": "打开黄金矿工", "final": true, "after_reply": true},
                    {"role": "user", "text": "打开浏览器", "final": true, "acting": true},
+                   {"role": "user", "text": "打开浏览器", "final": true, "acting": false, "recording_seq": 42},
                    {"role": "user", "text": "允许本次", "final": true, "confirm_id": "0004", "audio_seq": 73}]
     },
     "LiveActivity": {

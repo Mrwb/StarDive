@@ -103,49 +103,90 @@
 <p id="accountNote" role="status"></p>
 </div>
 </div></div>
-<button class="row" data-jump="3">语音设置<span>麦克风与声纹　〉</span></button>
+<button class="row" data-jump="3">语音设置<span>选择对话方式　〉</span></button>
 </section>
-<section hidden>
-<h3>语音输入</h3>
-<div class="prefCard">
+<section id="voicePreferences" hidden>
+<div class="voiceGroup">
+<h3 data-symbol="mic">声音输入</h3>
+<div class="voiceCard">
 <p id="journalNotice" hidden>本机诊断版记录转写、操作与回复的时间，不保存对话正文、录音或截图。</p>
 <label>麦克风<select id="micDevice"><option value="">系统默认</option></select></label>
 <p id="micHint" role="status"></p>
-<label id="speechService">语音服务<select id="speech"><option value="local">本机识别</option><option value="whisper-local">本机 Whisper 服务</option><option value="raixis">星图锐识 · 云端转写</option></select></label>
-<label id="speechModeRow">交互方式<select id="speechMode"><option value="single">单次录音</option><option value="live">连续语音</option></select></label>
-<div id="localAsr" hidden>
-<label>本地语音模型<select id="asrModel"><option value="sensevoice:small">SenseVoice Small · 内置</option><option value="qwen3-asr:0.6b">千问 Qwen3-ASR 0.6B</option><option value="qwen3-asr:1.7b">千问 Qwen3-ASR 1.7B</option></select></label>
-<p id="asrStatus" role="status"></p>
-<button id="asrInstall" hidden>下载模型</button>
+<label>静默自动暂停<select id="idlePause"><option value="0">关闭</option><option value="1">1 分钟</option><option value="3">3 分钟</option><option value="5">5 分钟</option><option value="10">10 分钟</option></select></label>
+<p id="idlePauseHint">持续聆听期间连续静默达到该时长后自动暂停并关麦；正在执行中的任务将继续完成。</p>
 </div>
-<label id="languageRow"><span id="languageLabel">口语语言</span><select id="speechLanguage"><option value="">自动检测</option><option value="zh">普通话</option><option value="yue">粤语</option><option value="en">英语</option><option value="ja">日语</option><option value="ko">韩语</option></select></label>
-<p id="speechHint"></p>
 </div>
-<div id="personalVoice" class="prefCard">
-<div class="sectionHead"><h3>个人声纹（可选）</h3><span id="voiceBadge" class="badge muted">未录制 · 已关闭</span></div>
+<div class="voiceGroup" id="micCalibration">
+<h3 data-symbol="wave">收音灵敏度与校准</h3>
+<div class="voiceCard">
+<div class="micInfo"><span id="micNameCurrent">系统默认</span><span id="micBadge" class="badge muted">状态未知</span></div>
+<p id="micDiagnosis"></p>
+<div class="segments" id="micMode" role="group" aria-label="灵敏度" hidden>
+<button type="button" data-mode="quiet">安静独处</button>
+<button type="button" data-mode="auto">自动</button>
+<button type="button" data-mode="nearfield">近场抗扰</button>
+</div>
+<label id="micSyncRow" hidden><span>校准时同步更新个人声纹（不自动开启）<small>使用同一段朗读。</small></span><input id="micSync" type="checkbox"></label>
+<div class="actions">
+<button type="button" id="micCalibrate" class="regular" disabled>校准当前麦克风</button>
+<button type="button" id="micClear" class="regular" hidden>清除校准</button>
+<button type="button" id="micCancel" class="regular" hidden>取消</button>
+</div>
+<p id="micGuide">先保持环境原样 3 秒，再自然朗读 10 秒。</p>
+<p id="micResult" role="status"></p>
+</div>
+</div>
+<details id="personalVoice" class="voiceCard">
+<summary>个人声纹（可选）<span id="voiceBadge" class="badge muted">未启用</span></summary>
+<div class="voiceStack">
+<p>默认关闭。开启后，连续语音仅响应你的声音，减少旁人交谈和电视外放的干扰。录制声纹的样本不上传，声纹模板仅在本机加密保存。使用云端语音时，指令音频会发送给服务商。</p>
 <label>仅响应我的声音<input id="ownerOnly" type="checkbox"></label>
-<p>录制声纹的样本不上传，声纹仅在本机加密保存。使用云端语音时，指令音频会发送给服务商。</p>
 <div class="actions">
 <button id="voiceRecord" type="button">录制声纹（10 秒）</button>
 <button id="voiceCancel" type="button" class="regular" hidden>取消</button>
 <button id="voiceDelete" type="button" class="regular" hidden>删除声纹</button>
 </div>
-<p id="voiceMessage" role="status"></p><button id="voiceRetry" class="regular" hidden>刷新声纹状态</button>
+<p id="voiceMessage" role="status"></p><button id="voiceRetry" class="regular" hidden>刷新状态</button>
 </div>
-<div id="gatewayVoice" hidden>
-<h3>连续语音</h3><div class="prefCard">
+</details>
+<div class="voiceGroup" id="speechService" hidden>
+<h3 data-symbol="wave">语音转文字</h3>
+<div class="voiceCard">
+<label id="languageRow">口语语言<select id="speechLanguage"><option value="">自动检测</option><option value="zh">普通话</option><option value="yue">粤语</option><option value="en">英语</option><option value="ja">日语</option><option value="ko">韩语</option></select></label>
+<label><span>使用本机 Whisper 服务<small>音频仅留本机，同时关闭连续语音。</small></span><input type="checkbox" id="voiceLocal"></label>
+<p id="whisperHint"></p>
+</div>
+</div>
+<div class="voiceGroup" id="gatewayVoice" hidden>
+<h3 data-symbol="live">连续语音</h3>
+<div class="voiceCard">
+<label id="liveChoice">使用连续语音<input id="useLive" type="checkbox"></label>
+<div id="liveKindRow" class="micInfo"><span>实时语音模型</span><span id="liveKind" class="badge"></span></div>
+<p id="speechHint"></p>
+<div id="liveOptions" class="voiceStack">
 <label>说话人校验<select id="speaker"><option value="session">仅本次通话</option><option value="saved">使用个人声纹</option><option value="off">关闭校验</option></select></label>
 <p id="speakerHint"></p>
-<label>静默自动暂停<select id="idlePause"><option value="0">关闭</option><option value="1">1 分钟</option><option value="3">3 分钟</option><option value="5">5 分钟</option><option value="10">10 分钟</option></select></label>
-<p id="idlePauseHint">静默超时后自动关麦，任务继续执行。点击小岛上的麦克风即可恢复。</p>
-</div><p id="liveDisclosure"></p>
+<button id="sessionModel" type="button" class="regular" hidden>下载声纹模型（约 68 MB）</button>
+<p id="liveDisclosure"></p>
 </div>
-<div id="voiceOutputSection">
-<h3>语音输出</h3><div class="prefCard">
+</div>
+</div>
+<div class="voiceGroup" id="localAsr" hidden>
+<h3 data-symbol="text">转写模型</h3>
+<div class="voiceCard">
+<label>识别方式<select id="speech"></select></label>
+<p id="transcriptionNote"></p>
+<div id="speechModels" class="voiceStack"></div>
+<p id="asrStatus" role="status"></p>
+</div>
+</div>
+<div class="voiceGroup" id="voiceOutputSection" hidden>
+<h3 data-symbol="speaker">朗读回复</h3>
+<div class="voiceCard">
 <label>朗读回复<input id="read" type="checkbox" aria-describedby="replyHint"></label>
 <div class="replyRow">
 <label for="voiceName">声音</label>
-<select id="voiceName"><option value="">系统默认</option></select>
+<select id="voiceName"><option value="">默认</option></select>
 <button class="regular" id="previewVoice" type="button">试听</button>
 </div>
 <div class="replyRow">
@@ -338,7 +379,7 @@
 <div id="vwBody"></div>
 <div class="voicePrivacy">
 <svg viewBox="0 0 24 24"><path d="M12 2l8 3v6q0 7-8 11-8-4-8-11V5Z M8 12l3 3 5-6"/></svg>
-<div><strong>声纹仅保存在这台电脑上</strong><p>录制声纹的样本不上传，提取特征后即丢弃。声纹在本机加密保存，可在「语音」中关闭或删除。</p></div>
+<div><strong>声纹仅保存在这台电脑上</strong><p>录音不上传，提取特征后即丢弃。声纹在本机加密保存，可在「语音」中关闭或删除。</p></div>
 </div>
 </div>
 <div id="vwFoot">
