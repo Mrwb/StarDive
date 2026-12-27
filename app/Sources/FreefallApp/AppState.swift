@@ -4482,8 +4482,8 @@ final class AppState: ObservableObject {
             ["recharge-url", "--json", "--fallback-url", safeFallback.absoluteString],
             5
         ) { [weak self] code, stdout, _, timedOut in
+            guard let self, !finished else { return }
             finished = true
-            guard let self else { return }
             self.raixisRechargeCancel = nil
             guard !self.raixisSigningOut else { return }
             let target = (!timedOut && code == 0)
@@ -4492,7 +4492,11 @@ final class AppState: ObservableObject {
             _ = self.openExternalURL(target)
         }
         if !finished {
-            raixisRechargeCancel = cancel
+            raixisRechargeCancel = {
+                // A cancelled process can still deliver its completion on the main queue.
+                finished = true
+                cancel()
+            }
         }
     }
 
