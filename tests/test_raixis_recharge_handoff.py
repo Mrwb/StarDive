@@ -157,6 +157,12 @@ def test_windows_bridge_recharge_opens_handoff_url_and_rejects_untrusted_host(mo
     opened: list[str] = []
     monkeypatch.setattr(bridge, "_open_external_url", lambda url: opened.append(url) or True)
 
+    with monkeypatch.context() as legacy:
+        legacy.delattr(raixis_auth, "request_recharge_url")
+        assert bridge.run({"op": "recharge"}) == {}
+        assert opened == [raixis_auth.RECHARGE_URL]
+    opened.clear()
+
     handoff = "https://www.raixis.com/recharge?tab=credits&from=stardive#handoff=win_ticket_1234567890"
     monkeypatch.setattr(raixis_auth, "request_recharge_url", lambda: handoff)
     assert bridge.run({"op": "recharge"}) == {}
