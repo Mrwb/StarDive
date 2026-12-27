@@ -217,6 +217,14 @@ def test_unclosed_quote_never_leaks_following_lines_as_click_or_type():
     ]
 
 
+def test_quoted_type_distinguishes_destinations_from_literal_text():
+    assert parse_dsl_line("type “draft” INTO a field") is None
+    assert parse_dsl_line('type "message" in the editor') is None
+    assert parse_dsl_line('type "a note in the editor"').args["text"] == "a note in the editor"
+    assert parse_dsl_line('type "a" and "b"').args["text"] == '"a" and "b"'
+    assert parse_dsl_line("type 'unfinished") is None
+
+
 def test_streamed_type_quarantines_unclosed_quotes_and_recovers():
     parser = DSLStreamParser()
     events = parser.feed('type "partial')
