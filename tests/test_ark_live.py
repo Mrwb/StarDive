@@ -256,6 +256,7 @@ def test_malformed_speech_never_starts_a_job(session, monkeypatch, data):
         ("direct", 429, "Transcription failed (HTTP 429)."),
         ("direct", 503, "Transcription failed (HTTP 503)."),
         ("hosted", 429, "锐识实时语音请求过多，请稍后重试"),
+        ("windows_ws", 429, "锐识实时语音请求过多，请稍后重试"),
         ("hosted", 503, "锐识实时服务暂不可用，请稍后重试。"),
         ("upstream", 502, "锐识上游语音服务认证失败，请稍后重试。"),
         ("mismatch", 404, None),
@@ -273,8 +274,14 @@ def test_ark_recognition_notice_belongs_to_the_current_phrase(session, monkeypat
 
     s = session
     live = s.live = ark.ArkConversation(s, ARK_SEED)
-    hosted = route in ("hosted", "upstream")
-    if hosted:
+    hosted = route in ("hosted", "upstream", "windows_ws")
+    if route == "windows_ws":
+        s.platform = "windows"
+        s.owner = s.owner_proof = True
+        s.capabilities.add("live")
+        s.cfg.provider = "raixis:fixture"
+        assert s.stream_audio_live_client and s.desktop is None
+    elif hosted:
         s.desktop = SimpleNamespace(send=lambda *a, **kw: None)
     live.backend = SimpleNamespace(name="raixis:fixture" if hosted else ARK_SEED, terminal_error=None)
     attempts, stops = [], []
@@ -1426,7 +1433,7 @@ def test_voice_proposal_needs_current_card_and_client_reply(session, monkeypatch
                 await hear("允许本次")
                 assert not proposals()
                 await s.emit("say", text="等待确认")
-                for words, expected in [("允许本次。", "允许本次"), ("Allow once.", "allow once")]:
+                for words, expected in [("允许本次。", "允许本次"), ("Allow once.", "allow once"), ("确定。", "确定")]:
                     await hear(words)
                     assert proposals()
                     assert proposals()[-1] == dict(

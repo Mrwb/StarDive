@@ -9,6 +9,7 @@ import re
 from collections import deque
 from typing import Literal
 
+from . import spoken_decision
 from ..windows_timing import mark as timeline_mark
 from ..audio.stt import pcm_to_wav
 from ..audio.utterance import clean_transcript, is_stop
@@ -146,7 +147,6 @@ class ArkConversation:
         self._pending_phrases = 0
         self._check_lock = asyncio.Lock()
         self.captioner = None
-        self.local_asr = None
         self._preview = None
         self._caption_seq = 0
         self._preview_samples = 0
@@ -328,17 +328,6 @@ class ArkConversation:
         )
 
     async def _recognize(self, pcm):
-        # All final audio paths, including interruptions and pending confirmations,
-        # must honor the same route. Never upload audio after a local failure.
-        if self.local_asr is not None:
-            timeline_mark("local_asr_request")
-            try:
-                text = await self.local_asr.transcribe(pcm, self.rate)
-            except (Exception, asyncio.CancelledError):
-                timeline_mark("local_asr_failed")
-                raise
-            timeline_mark("local_asr_completed")
-            return text
         try:
             return await recognize(self.backend, pcm, self.rate)
         except ProviderError as exc:
@@ -379,7 +368,7 @@ class ArkConversation:
         if deadline.expired() or not self._waiting(key):
             return
         cleaned = clean_transcript(text)
-        if key.startswith("local-") and text.strip().rstrip("。.!！") == "取消":
+        if spoken_decision.declined(text):
             self.s.resolve(key, False)
             return
         if is_stop(cleaned) or re.sub(r"[\W_]+", "", cleaned.casefold()) in {
@@ -395,18 +384,16 @@ class ArkConversation:
             self.s.resolve(key, False)
             return
         # Match before cleaning: dropping e.g. "(maybe)" would invent assent.
-        match = _ALLOW_ONCE.fullmatch(text.strip().lower())
-        if not match and key.startswith("local-"):
-            match = re.fullmatch(r"(确认)[。.!！]?", text.strip())
-        if not match or decision is None or decision is not self._decision:
+        phrase = spoken_decision.affirmative(text)
+        if not phrase or decision is None or decision is not self._decision:
             return
         seq, playback = decision
-        if seq is None or self._echo(text) or match[1].replace(" ", "") in playback:
+        if seq is None or self._echo(text) or phrase.replace(" ", "") in playback:
             return
         # A slower refusal on this card must get the last word.
         if any(t is not asyncio.current_task() and not t.done() for t in self._answers):
             return
-        await self.s.emit("live.transcript", role="user", final=True, text=match[1], confirm_id=key, audio_seq=seq)
+        await self.s.emit("live.transcript", role="user", final=True, text=phrase, confirm_id=key, audio_seq=seq)
 
     def _stage(self, stage, text=""):
         if self.captioner is not None and self.s.desktop and not self.closed:
@@ -719,6 +706,8 @@ class ArkConversation:
 
     async def close(self, *, keep_task: bool = False):
         self.closed = True
+        if temporary := getattr(self.microphone, "session_speaker", None):
+            temporary.close()
         if keep_task:
             self.detached_job = True
             if self.job is not None and self.s.job is self.job and not self.job.done():
