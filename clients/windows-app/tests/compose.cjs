@@ -192,6 +192,17 @@ for(const legacy of ["dry-run","guide"]){
 }
 console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider and target, other modes, retained draft and IME");
 (async()=>{
+  for(const mode of ["drive","background"]){
+    const note="已停止：权限较高，切回普通窗口后重新提交";
+    const {ids,tasks}=island({...p,mode},()=>Promise.reject(note),true);
+    ids.keyboard.onclick();
+    ids.prompt.value="synthetic";
+    ids.prompt.onkeydown(enter);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(ids.caption.firstElementChild.textContent,"已停止");
+    assert.equal(ids.caption.lastElementChild.textContent,note.slice(4));
+    assert.equal(tasks.length,1);
+  }
   // Resolve microphone acquisition explicitly. A cancelled request may still
   // return a live track after the next recording has started.
   const pending=[], started=[];
@@ -281,6 +292,36 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.equal(sample.ids.voiceSignal.dataset.phase,"idle",reason);
     assert.equal(mic.track.readyState,"ended",reason);
   }
+
+  // voice-toggle shortcut in non-Raixis single-shot mode uses single recording (start + stop -> voice -> task), never live.
+  {
+    const startedRec=[];
+    const toggleMedia={
+      ...media,
+      navigator:{mediaDevices:{getUserMedia:async()=>microphone()}},
+      MediaRecorder:class extends media.MediaRecorder{
+        start(){this.state="recording";startedRec.push(this);}
+      }
+    };
+    const oss=island({...p,provider:"ollama",ollamaModel:"qwen3-vl:4b-instruct",speech:"local"},async()=>{
+      return oss.tasks.at(-1)?.op==="voice"?{text:"单次快捷键指令"}:{text:"完成"};
+    },false,toggleMedia);
+    await oss.events["voice-toggle"]();
+    assert.equal(startedRec.length,1,"first voice-toggle must start single-shot MediaRecorder");
+    assert.equal(oss.tasks.length,0,"must not invoke live op on non-Raixis single-shot mode");
+    await oss.events["voice-toggle"]();
+    await startedRec[0].stopped;
+    assert.deepEqual(oss.tasks.map(t=>t.op),["voice","task"]);
+    assert.equal(oss.tasks[1].text,"单次快捷键指令");
+    await oss.events["voice-toggle"]();
+    const interrupted=startedRec.at(-1);
+    interrupted.queueStopEvents();
+    interrupted.onerror?.(new Error("synthetic"));
+    await interrupted.stopped;
+    assert.deepEqual(oss.tasks.map(t=>t.op),["voice","task"]);
+    assert.equal(oss.ids.caption.firstElementChild.textContent,"录音中断");
+  }
+  console.log("PASS voice-toggle single-shot recording for non-Raixis providers");
   for(const [title,reply] of [
     ["回复",()=>Promise.resolve({text:"任务结束"})],
     ["待核对",()=>Promise.reject("已尝试提交，未核实新增消息。")]
@@ -371,6 +412,10 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.equal(tasks[1].text,"微信");
     assert.equal(ids.choices.hidden,true);
 
+    events.progress({payload:{event:"error",idleUi:true,text:"空闲提示"}});
+    assert.equal(ids.caption.firstElementChild.textContent,"未完成");
+    assert.equal(ids.caption.lastElementChild.textContent,"空闲提示");
+
     // A final host progress event can arrive after Stop, before request("task") settles.
     let rejectStopped;
     nextReply=()=>new Promise((_,reject)=>{rejectStopped=reject;});
@@ -380,7 +425,7 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     events.progress({payload:{event:"status",text:"等待测试"}});
     assert.equal(ids.caption.lastElementChild.textContent,"等待测试");
     events.cancel();
-    for(const event of ["status","step","answer"]){
+    for(const event of ["status","step","answer","error"]){
       events.progress({payload:{event,text:"迟到的进度"}});
       assert.equal(ids.caption.firstElementChild.textContent,"已停止",event);
     }
