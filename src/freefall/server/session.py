@@ -111,6 +111,7 @@ TASK_HISTORY = 6  # earlier requests and how they ended, for follow-ups ("that g
 HISTORY_TTL_S = 30 * 60  # an earlier task is context for half an hour
 MAX_MEMORY_CHARS = 2000
 _STATE_REPORT_BATCH = 8
+_STATE_BUDGET_NS = 500_000
 
 
 class LiveStartError(ValueError):
@@ -541,7 +542,7 @@ class Session:
         self.control_question = None
         self.state = {}
         self.state_t = 0.0  # monotonic time of the last client.state
-        self._state_burst = 0
+        self._state_burst: tuple[int, int] | None = None
         # When and after which command a line last moved keyboard focus
         # (SessionBrain); a focus report older than that does not count.
         self.focus_moved_t = 0.0
@@ -1365,7 +1366,7 @@ class Session:
     async def receive(self, msg):
         # Only consecutive state reports share a batch. Control messages,
         # media and rejected inputs break it before they can suspend.
-        preceding_states, self._state_burst = self._state_burst, 0
+        previous_batch, self._state_burst = self._state_burst, None
         if isinstance(msg, bytes):
             if pending := self._ingest_media(msg, defer_heavy=True):
                 kind = pending[0]
@@ -1401,6 +1402,7 @@ class Session:
                         return
                     await live.feed_audio_packet_async(payload, seq, ts)
             return
+        started = time.perf_counter_ns()
         event = json.loads(msg)
         d = event["data"]
         if not isinstance(d, dict):
@@ -1643,10 +1645,15 @@ class Session:
                 # Buffered WebSocket receives can complete synchronously.
                 # Publish every report in order, but let ready write
                 # completions and cancellation run during a long burst.
-                if preceding_states + 1 >= _STATE_REPORT_BATCH:
+                # Count handler time only, not time waiting on the socket.
+                # A slow burst yields earlier. A single report following
+                # a control message never inherits a previous batch.
+                count, used = previous_batch or (0, 0)
+                used += time.perf_counter_ns() - started
+                if count + 1 >= _STATE_REPORT_BATCH or (count >= 1 and used >= _STATE_BUDGET_NS):
                     await asyncio.sleep(0)
                 else:
-                    self._state_burst = preceding_states + 1
+                    self._state_burst = count + 1, used
             case "computer.command.results":
                 for r in d["results"]:
                     # A result without a command id answers nothing this

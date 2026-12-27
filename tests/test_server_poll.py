@@ -58,6 +58,32 @@ def test_buffered_state_reports_leave_room_for_ready_write_callbacks(tmp_path):
     assert all(i * 8 <= value < (i + 1) * 8 for i, value in enumerate(observed)), observed
 
 
+def test_state_processing_budget_excludes_time_between_messages(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from freefall.server import session as session_module
+
+    async def run():
+        s = session_module.Session(Config(data_dir=str(tmp_path), provider="fake", decider="fake", stt="off"))
+        # Three handlers take 100, 100 and 300 microseconds. The long
+        # gaps between them are not time spent handling the reports.
+        times = iter((0, 100_000, 10_000_000, 10_100_000, 20_000_000, 20_300_000))
+        timesource = SimpleNamespace(**vars(session_module.time))
+        timesource.perf_counter_ns = lambda: next(times)
+        seen = []
+        try:
+            with monkeypatch.context() as patch:
+                patch.setattr(session_module, "time", timesource)
+                asyncio.get_running_loop().call_soon(lambda: seen.append(s.state["pointer"]["x"]))
+                for x in (1, 2, 3):
+                    await s.receive(json.dumps({"type": "client.state", "data": {"pointer": {"x": x, "y": 1}}}))
+                assert seen == [3]
+        finally:
+            await s.close()
+
+    asyncio.run(run())
+
+
 def test_state_burst_does_not_split_adjacent_confirmation_stop_and_revoke(tmp_path, monkeypatch):
     from freefall.server.session import Session
 
