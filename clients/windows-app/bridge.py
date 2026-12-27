@@ -2212,10 +2212,10 @@ def run(req, extra=b""):
     if op == "recharge":
         from freefall import raixis_auth
 
-        # Do not accept a URL from the WebView. Use the Mac account page and
-        # its HTTPS Raixis host restriction for server-provided links.
-        profile = raixis_auth.fetch_account()
-        url = profile.get("recharge_url")
+        # Do not accept a URL from the WebView. Request a short-lived single-use
+        # handoff URL from Raixis (with silent fallback to the standard recharge page)
+        # and enforce the HTTPS Raixis host restriction before opening the browser.
+        url = raixis_auth.request_recharge_url()
         if not isinstance(url, str) or not re.fullmatch(
             r"https://(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)*raixis\.com(?:\:443)?(?:/[^\s\\]*)?", url, re.I | re.ASCII
         ):

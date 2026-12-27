@@ -154,6 +154,51 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
 }
 
 @MainActor
+@Test func openRaixisRechargeUsesHandoffURLDeduplicatesClicksAndFallsBackOnFailure() {
+    let suite = "com.starixs.StarDive.recharge-handoff"
+    let (state, store) = raixisTestState(suite: suite)
+    defer { store.removePersistentDomain(forName: suite) }
+
+    let fallback = URL(string: "https://www.raixis.com/recharge?tab=credits&from=stardive")!
+    var opened: [URL] = []
+    state.openExternalURL = {
+        opened.append($0)
+        return true
+    }
+
+    var calls = 0
+    var capturedArgs: [String] = []
+    var finish: ((Int32?, Data, Data, Bool) -> Void)?
+    state.runRaixisCLI = { args, _, done in
+        calls += 1
+        capturedArgs = args
+        finish = done
+        return {}
+    }
+
+    state.openRaixisRecharge(fallback: fallback)
+    // Second rapid click while in-flight must be ignored.
+    state.openRaixisRecharge(fallback: fallback)
+    #expect(calls == 1)
+    #expect(state.openingRaixisRecharge)
+    #expect(capturedArgs == ["recharge-url", "--json", "--fallback-url", fallback.absoluteString])
+
+    let handoff = "https://www.raixis.com/recharge?tab=credits&from=stardive#handoff=MacTicket_0123456789"
+    finish?(0, Data(#"{"ok":true,"url":"\#(handoff)"}"#.utf8), Data(), false)
+    #expect(!state.openingRaixisRecharge)
+    #expect(opened.map(\.absoluteString) == [handoff])
+
+    // Timeout falls back silently to the static recharge URL.
+    state.runRaixisCLI = { _, _, done in
+        done(nil, Data(), Data(), true)
+        return {}
+    }
+    state.openRaixisRecharge(fallback: fallback)
+    #expect(!state.openingRaixisRecharge)
+    #expect(opened.last == fallback)
+}
+
+@MainActor
 @Test func raixisRefreshAndSignOutBehavior() {
     let (state, store) = raixisTestState(suite: "com.starixs.StarDive.raixis-signout")
     defer { store.removePersistentDomain(forName: "com.starixs.StarDive.raixis-signout") }
