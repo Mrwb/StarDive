@@ -717,8 +717,12 @@ final class AppState: ObservableObject {
     /// Set on the launch where a saved ⌃Space was changed to ⌃⇧Space.
     @Published var talkMovedNote: String?
     /// The latest answer StarDive gave in words (Copy / Insert).
+    private(set) var answerRevision: UInt64 = 0
+    private(set) var screenFailureNotice = false
     @Published var answer: String? {
         didSet {
+            answerRevision &+= 1
+            screenFailureNotice = false
             if answer == nil && !questionOptions.isEmpty { questionOptions = [] }
         }
     }
@@ -1252,6 +1256,11 @@ final class AppState: ObservableObject {
     var dismissIsland: () -> Void = {}
     var onEscapePause: () -> Void = {}
     var arkPermissionNote: String? { disclosureAccepted ? nil : tr("请先确认画面和语音的数据去向。", "Confirm who receives your screen and voice first.") }
+    var offersReconnect: Bool {
+        if case .unreachable = status { return true }
+        return status == .off || arkCaptureIssue != nil || screenFailureNotice
+    }
+
     func retryArkAccess() {
         if needsScreenPermissionHelp {
             showSettings(.privacy)
@@ -1289,7 +1298,7 @@ final class AppState: ObservableObject {
 
     // A task label alone never authorizes an action.
     var decisionHint: String {
-        tr("请在 Agent Island 中核对操作", "Review the request in Agent Island")
+        tr("请在右上角核对操作", "Review the request in the top right")
     }
 
     func useReplyAsDraft() {
@@ -2228,7 +2237,7 @@ final class AppState: ObservableObject {
         cancelLiveStart()
         arkFrameReady = false
         liveReady = false
-        if answerIsProblem && (answer == Self.screenPermissionMessage || answer == Self.screenStoppedMessage ||
+        if answerIsProblem && (screenFailureNotice || answer == Self.screenPermissionMessage || answer == Self.screenStoppedMessage ||
                                (inputProblem?.id == "screen-recording" && inputProblem?.full == answer)) {
             answer = nil
             answerIsProblem = false
@@ -2515,9 +2524,8 @@ final class AppState: ObservableObject {
         arkFrameReady = false
         arkCaptureIssue = reason == .permission ? ScreenCapturer.needsScreenRecording : ScreenCapturer.sharingStopped
         barDetail = message
+        // Keep recovery available without opening a settings window over the task.
         showProblem(message, pane: .privacy)
-        // Discovery can be refused asynchronously after the launch check.
-        if interruptedSession && reason == .permission { showSettings(.privacy) }
     }
 
     /// What the app does with a session's events. Separate from opening it,
@@ -2803,7 +2811,7 @@ final class AppState: ObservableObject {
             guard let self, let s, self.session === s else { return }
             self.surfaceStore.close(close)
         }
-        // Live text is cumulative. Keep it visible on the island even when
+        // Live text is cumulative. Keep it visible in the answer card even when
         // playback is disabled or the mic was paused while a task finishes,
         // without starting a second system voice.
         var partialReply: String?
@@ -2939,7 +2947,8 @@ final class AppState: ObservableObject {
                 // A service notice cannot replace a pending approval or local permission card.
                 guard self.overlay.model.confirm == nil, !self.waitingForDecision, !self.answerIsProblem else { return }
                 if self.usesSeedModel { self.barDetail = notice.short }
-                self.showProblem(notice.full)
+                self.showProblem(notice.full, pane: .privacy)
+                self.screenFailureNotice = true
                 return
             }
             if self.usesSeedModel {
@@ -3999,7 +4008,7 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// Clickable disambiguation option selected on the island (voice-first fallback).
+    /// Clickable disambiguation option selected in the answer card (voice-first fallback).
     /// Clears immediately so duplicate clicks cannot send the choice twice.
     func chooseQuestionOption(_ option: String) {
         let chosen = option.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -4014,6 +4023,15 @@ final class AppState: ObservableObject {
         } else {
             ask(chosen)
         }
+    }
+
+    // Dismissing a notification must not clear permission, sharing or approval state.
+    func dismissProblemNotice() {
+        guard answerIsProblem else { return }
+        if barDetail == answer { barDetail = "" }
+        answerIsProblem = false
+        answer = nil
+        problemPane = nil
     }
 
     /// What went wrong, in full, in the answer card ("What happened").

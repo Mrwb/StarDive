@@ -65,7 +65,7 @@ enum IslandPhase: String {
         case .processing, .working: return .init(width: 416, height: 64)
         case .approval: return .init(width: 486, height: 196)
         case .reply: return .init(width: 486, height: 268)
-        case .problem: return .init(width: 456, height: 146)
+        case .problem: return .init(width: 456, height: 198)
         case .finished: return .init(width: 356, height: 58)
         }
     }
@@ -116,9 +116,67 @@ final class IslandSession: ObservableObject {
             && (phase == .ready || phase == .typing || isPausedListeningPhase)
     }
 
-    /// Reserve space for real controls first, then as many lines as are needed
-    /// up to the reading limit. Longer text scrolls without moving the controls.
+    // A conversation can keep accepting input while its last question is visible.
+    // Only a live local decision can supply the approval payload.
+    struct Corner: Equatable {
+        let phase: IslandPhase
+        let content: IslandContent?
+        let revision: UInt64
+    }
+    @Published private(set) var corner: Corner?
+    private var dismissedCorner: Corner?
+    private var lastCornerSize: CGSize = .zero
+
+    var pillPhase: IslandPhase {
+        switch phase {
+        case .approval, .reply, .problem:
+            return state.live || state.usesUnifiedIsland ? .listening : .ready
+        default: return phase
+        }
+    }
+
+    func closeCorner() {
+        guard let corner, corner.phase != .approval else { return }
+        self.corner = nil
+        if corner.phase == .reply { state.surfaceStore.dismissEphemeral() }
+        var dismissedContent = corner.content
+        if corner.phase == .problem && state.answerRevision == corner.revision {
+            state.dismissProblemNotice()
+            // After clearing a detailed notice, refresh can fall back to the
+            // shorter cause of the same failure. Dismiss that version too.
+            if case .unreachable(let reason) = state.status {
+                dismissedContent = .text(reason)
+            } else if state.arkCaptureIssue == nil, state.overlay.model.state == .error {
+                dismissedContent = .text(state.overlay.model.labelText)
+            }
+        }
+        dismissedCorner = Corner(phase: corner.phase, content: dismissedContent, revision: state.answerRevision)
+        hover(false)
+        didChange(phase)
+    }
+
+    private func updateCorner(_ next: IslandPhase, _ payload: IslandContent?) {
+        let card: Corner
+        switch next {
+        case .approval, .problem, .reply:
+            card = Corner(phase: next, content: payload, revision: state.answerRevision)
+        case .typing where state.answer != nil:
+            // Do not tear down the editor to receive a reply or a capture error.
+            let text = state.answerIsProblem ? state.problemDescription : state.answer
+            card = Corner(phase: state.answerIsProblem ? .problem : .reply,
+                          content: text.map(IslandContent.text), revision: state.answerRevision)
+        default:
+            if next == .hidden { dismissedCorner = nil }
+            if corner != nil { corner = nil }
+            return
+        }
+        guard card != dismissedCorner else { return }
+        dismissedCorner = nil
+        if corner != card { corner = card }
+    }
+
     var size: CGSize {
+        let phase = pillPhase
         var result = phase.size
         if phase == .ready && !state.automaticIslandVoice {
             // Account for longer mode names and custom shortcuts in the same row.
@@ -134,8 +192,19 @@ final class IslandSession: ObservableObject {
             result.width = max(result.width, 468)
             result.height += 40
         }
+        return result
+    }
+
+    /// Keep controls in view. Long replies and decisions scroll within the card.
+    var cornerSize: CGSize {
+        guard let corner else { return .zero }
+        let phase = corner.phase
+        var result = phase.size
+        if phase == .reply && state.surfaceStore.ephemeralSurface == nil {
+            result.width = 380
+        }
         let text: String
-        switch content {
+        switch corner.content {
         case .approval(let decision): text = decision.summary
         case .text(let body) where phase == .reply || phase == .problem: text = body
         case .outline(let title, let items, _) where phase == .reply:
@@ -156,7 +225,7 @@ final class IslandSession: ObservableObject {
             result.height = min(340, max(172, ceil(measured.height) + 124))
             return result
         }
-        let chrome: CGFloat = decision ? 126 + decisionHint : (phase == .reply ? 84 + optionRow : 114)
+        let chrome: CGFloat = decision ? 126 + decisionHint : (phase == .reply ? 84 + optionRow : 130)
         result.height += decisionHint + optionRow
         result.height = min(result.height, max(decision ? 142 : 116 + optionRow, ceil(measured.height) + chrome))
         return result
@@ -202,6 +271,7 @@ final class IslandSession: ObservableObject {
             phase = preview
             if preview == .approval, let c = state.pendingDecision { content = .approval(c) }
             else if let text = state.answer { content = .text(text) }
+            updateCorner(preview, content)
             return
         }
         state.fallbackToTypingForMissingMicrophone = { [weak self] in
@@ -261,6 +331,7 @@ final class IslandSession: ObservableObject {
             return
         }
         if state.needsRaixisSignIn, [.invoke, .edit, .beginSpeech, .tapSpeech].contains(input) {
+            dismissedCorner = nil
             invitation = false
             presented = true
             editing = false
@@ -445,7 +516,10 @@ final class IslandSession: ObservableObject {
     }
 
     private var shouldSuppressTimeout: Bool {
-        state.canStop || (phase == .reply && (state.turnProgress == .question || state.surfaceStore.ephemeralSurface != nil))
+        if phase == .reply {
+            return state.turnProgress == .question || state.surfaceStore.ephemeralSurface != nil
+        }
+        return state.canStop
     }
 
     private var isPausedListeningPhase: Bool {
@@ -454,6 +528,7 @@ final class IslandSession: ObservableObject {
     }
 
     private var currentTimeout: TimeInterval? {
+        if phase == .reply && corner == nil { return nil }
         if isPausedListeningPhase { return pausedDismissDelay }
         return phase.timeout
     }
@@ -471,7 +546,8 @@ final class IslandSession: ObservableObject {
                 self.armTimeout()
                 return
             }
-            self.send(.dismiss)
+            if self.phase == .reply { self.closeCorner() }
+            else { self.send(.dismiss) }
         }
         timer = timeout
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: timeout)
@@ -489,15 +565,8 @@ final class IslandSession: ObservableObject {
     private func set(_ next: IslandPhase, _ payload: IslandContent? = nil) {
         let changed = phase != next
         let replaced = content != payload
-        guard changed || replaced else {
-            if (next == .ready || next == .reply || next == .typing || next == .listening) && panelSize != size {
-                panelSize = size
-                didChange(next)
-            }
-            if timeoutSuppressed != shouldSuppressTimeout || armedTimeout != currentTimeout { armTimeout() }
-            return
-        }
-        let oldSize = size
+        let priorCorner = corner
+        updateCorner(next, payload)
         if replaced { content = payload }
         if changed {
             phase = next
@@ -505,8 +574,16 @@ final class IslandSession: ObservableObject {
             if next != .approval { decisionBias = .none }
             if next == .hidden { hovering = false }
         }
-        if changed || size != oldSize { panelSize = size; didChange(next) }
-        armTimeout()
+        let outputSize = cornerSize
+        let pillSize = size
+        if changed || panelSize != pillSize || lastCornerSize != outputSize || priorCorner?.phase != corner?.phase {
+            panelSize = pillSize
+            lastCornerSize = outputSize
+            didChange(next)
+        }
+        if changed || replaced || priorCorner != corner || timeoutSuppressed != shouldSuppressTimeout || armedTimeout != currentTimeout {
+            armTimeout()
+        }
     }
 
     /// Resolve the real session after a batch of Published changes. No elapsed

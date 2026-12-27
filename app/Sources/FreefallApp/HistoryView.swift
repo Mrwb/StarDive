@@ -295,7 +295,7 @@ struct HistoryView: View {
                     }
                     if waiting {
                         SeedCard(padding: 12, fill: P.warning, border: P.hold.opacity(0.32)) {
-                            PreferenceHint(tr("请在 Agent Island 核对操作和对象。", "Review the action and target in Agent Island."), color: P.hold)
+                            PreferenceHint(tr("请在右上角核对操作和对象。", "Review the action and target in the top right."), color: P.hold)
                         }
                     }
                     if !result.isEmpty {
