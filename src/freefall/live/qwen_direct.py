@@ -61,6 +61,7 @@ from ..stardive.audio import (
     is_filler_transcript,
 )
 from ..server.action_approval import sensitive_intent as is_sensitive_intent
+from ..server.display_stream import DisplayRequest, MosaicComposition, compose_linked_mosaic
 from ..stardive.action_barrier import (
     PostActionBarrier,
     ReplayLockState,
@@ -136,6 +137,7 @@ from ..stardive.vision import (
     passthrough_jpeg,
     physical_region_size,
     remap_dsl_command_from_crop,
+    remap_dsl_command_from_mosaic,
     scale_frame,
 )
 from ..types import Frame
@@ -2909,9 +2911,61 @@ class QwenDirectLiveAgent:
             tuple((k, dict(v) if isinstance(v, dict) else v) for k, v in sorted(self.s.displays.items())),
         )
 
-    def _display_readonly(self, text: str) -> bool:
+    def _display_route(self, text: str) -> DisplayRequest | None:
         inbox = getattr(self.s, "display_inbox", None)
-        return bool(inbox is not None and text and inbox.route(text).read_only)
+        if inbox is None or not text:
+            return None
+        return inbox.route(text)
+
+    async def _build_linked_mosaic(
+        self,
+        raw_frame: Frame,
+        *,
+        allow_mosaic: bool,
+        display_request: DisplayRequest | None = None,
+    ) -> tuple[MosaicComposition | None, dict[int, int] | None]:
+        """Offload read-only linked-display mosaic composition off the event loop.
+
+        Returns `(mosaic, reference_versions)` or `(None, None)` when single-screen or
+        composition fails safely on extreme/degenerate dimensions.
+        """
+        if not allow_mosaic or self.s.capture_mode != "screen" or self.s.frame_hold(raw_frame) is not None:
+            return None, None
+        inbox = getattr(self.s, "display_inbox", None)
+        if inbox is None or raw_frame.meta.get("display") != inbox.foreground:
+            return None, None
+        refs = [
+            f for f in inbox.candidates(self.s.clock.now(), request=display_request) if self.s.frame_hold(f) is None
+        ]
+        if not refs:
+            return None, None
+        try:
+            mosaic = await self._run_vision(compose_linked_mosaic, raw_frame, refs)
+        except (ValueError, OSError) as exc:
+            _log.warning("linked_mosaic_fallback_single_screen err=%s", type(exc).__name__)
+            return None, None
+        for ref in mosaic.shown_references:
+            inbox.served(ref)
+        versions = (
+            inbox.read_set(display_request, list(mosaic.shown_references)) if display_request is not None else None
+        )
+        return mosaic, (versions or None)
+
+    @staticmethod
+    def _mosaic_prompt_hint(mosaic: MosaicComposition | None) -> str:
+        if mosaic is None:
+            return ""
+        ordinals = ",".join(str(t.ordinal) for t in mosaic.thumbnails)
+        extra = mosaic.total_candidates - len(mosaic.thumbnails)
+        extra_note = f"另有 {extra} 块参考屏未在本帧展示，可点名屏号查看。" if extra > 0 else ""
+        return (
+            f"[多屏视图] 左侧红框为当前操作屏，右侧缩略图为只读参考屏({ordinals})；"
+            f"只读参考屏仅用于对照阅读，无法直接点击或输入。{extra_note}"
+        )
+
+    def _display_readonly(self, text: str) -> bool:
+        route = self._display_route(text)
+        return bool(route is not None and route.read_only)
 
     def _sharing_disabled(self) -> bool:
         return self.s.capture_mode == "app" and not (isinstance(self.s.target_app, str) and self.s.target_app.strip())
@@ -3134,6 +3188,7 @@ class QwenDirectLiveAgent:
         frame_ts: float | None = None,
         crop_box: tuple[int, int, int, int] | None = None,
         crop_src_dim: tuple[int, int] | None = None,
+        mosaic: MosaicComposition | None = None,
     ) -> None:
         """Preview only complete segments of the parser's current line."""
         if not self.stream_dsl_deltas:
@@ -3163,6 +3218,10 @@ class QwenDirectLiveAgent:
             if crop_box is not None:
                 src_w, src_h = crop_src_dim if crop_src_dim is not None else (raw_frame.width, raw_frame.height)
                 preview = remap_dsl_command_from_crop(preview, crop_box, src_w, src_h)
+            elif mosaic is not None:
+                preview, mosaic_err = remap_dsl_command_from_mosaic(preview, mosaic)
+                if mosaic_err is not None:
+                    return
             if await self._draw_overlay(preview, raw_frame, preview=True, frame_ts=frame_ts):
                 self._ink_preview = preview
             else:
@@ -3306,11 +3365,13 @@ class QwenDirectLiveAgent:
             if callable(update_prompt):
                 await update_prompt(base_prompt)
         if text_input:
-            display_readonly = self._display_readonly(user_note)
+            display_request = self._display_route(user_note)
+            display_readonly = bool(display_request is not None and display_request.read_only)
             readonly_intent = display_readonly or is_readonly_intent(user_note)
             sensitive_intent = is_sensitive_intent(user_note)
         else:
-            display_readonly = self._display_readonly(local_transcript) if local_transcript else False
+            display_request = self._display_route(local_transcript) if local_transcript else None
+            display_readonly = bool(display_request is not None and display_request.read_only)
             readonly_intent = display_readonly or (is_readonly_intent(local_transcript) if local_transcript else False)
             sensitive_intent = is_sensitive_intent(local_transcript) if local_transcript else False
         if not sensitive_intent and getattr(self.context, "_live_notes", ""):
@@ -3750,6 +3811,9 @@ class QwenDirectLiveAgent:
                 step_t0 = time.monotonic()
                 step_session_t = self.s.clock.now()
                 frame_ts = step_t0
+                step_mosaic: MosaicComposition | None = None
+                step_mosaic_versions: dict[int, int] | None = None
+                archive_frame: ScaledFrame | None = None
                 step_remapped_lines: list[str] = []
                 step_verbs: list[str] = []
                 turn_steps += 1
@@ -3822,8 +3886,31 @@ class QwenDirectLiveAgent:
                             marker = point
                     # Session already validated the JPEG and measured its dimensions.
                     max_bytes = REALTIME_MAX_IMAGE_BYTES if is_realtime_ws else None
-                    if step_focus is None and marker is None:
-                        scaled = passthrough_jpeg(
+                    step_mosaic, step_mosaic_versions = await self._build_linked_mosaic(
+                        raw_frame,
+                        allow_mosaic=step_focus is None,
+                        display_request=display_request,
+                    )
+                    if step_mosaic is not None:
+                        if reason := self._turn_block_reason(turn_authority):
+                            if reason != "cancelled":
+                                outcome = "error"
+                                turn_err = reason
+                                await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
+                            break
+                        scaled = await self._run_vision(
+                            scale_frame,
+                            step_mosaic.image,
+                            cursor_norm=None,
+                            frame_ts=raw_frame.t,
+                            seq=raw_frame.seq,
+                            tier=next_tier,
+                            budget_tokens=budget,
+                            max_bytes=max_bytes,
+                        )
+                        # Reference display pixels must never enter command history or recall_frame:
+                        # keep an active-display-only frame for archival / ContextManager storage.
+                        archive_frame = passthrough_jpeg(
                             raw_frame.jpeg,
                             raw_frame.width,
                             raw_frame.height,
@@ -3833,26 +3920,55 @@ class QwenDirectLiveAgent:
                             budget_tokens=budget,
                             max_bytes=max_bytes,
                         )
-                    if scaled is None:
-                        scaled = await self._run_vision(
-                            scale_frame,
-                            raw_frame.jpeg,
-                            cursor_norm=marker,
-                            # The session clock timestamps receipt of this exact image.
-                            # Keep wait credit and interruption ordering on the monotonic clock.
-                            frame_ts=raw_frame.t,
-                            seq=raw_frame.seq,
-                            tier=next_tier,
-                            budget_tokens=budget,
-                            max_bytes=max_bytes,
-                            crop_focus_norm=step_focus,
-                        )
+                        if archive_frame is None:
+                            archive_frame = await self._run_vision(
+                                scale_frame,
+                                raw_frame.jpeg,
+                                frame_ts=raw_frame.t,
+                                seq=raw_frame.seq,
+                                tier=next_tier,
+                                budget_tokens=budget,
+                                max_bytes=max_bytes,
+                            )
                         if reason := self._turn_block_reason(turn_authority):
                             if reason != "cancelled":
                                 outcome = "error"
                                 turn_err = reason
                                 await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
                             break
+                    else:
+                        if step_focus is None and marker is None:
+                            scaled = passthrough_jpeg(
+                                raw_frame.jpeg,
+                                raw_frame.width,
+                                raw_frame.height,
+                                frame_ts=raw_frame.t,
+                                seq=raw_frame.seq,
+                                tier=next_tier,
+                                budget_tokens=budget,
+                                max_bytes=max_bytes,
+                            )
+                        if scaled is None:
+                            scaled = await self._run_vision(
+                                scale_frame,
+                                raw_frame.jpeg,
+                                cursor_norm=marker,
+                                # The session clock timestamps receipt of this exact image.
+                                # Keep wait credit and interruption ordering on the monotonic clock.
+                                frame_ts=raw_frame.t,
+                                seq=raw_frame.seq,
+                                tier=next_tier,
+                                budget_tokens=budget,
+                                max_bytes=max_bytes,
+                                crop_focus_norm=step_focus,
+                            )
+                            if reason := self._turn_block_reason(turn_authority):
+                                if reason != "cancelled":
+                                    outcome = "error"
+                                    turn_err = reason
+                                    await self._reject_blocked(reason, clear_ink=index > 0, text_input=text_input)
+                                break
+                        archive_frame = scaled
                     step_crop_box = scaled.crop_box
                     step_crop_src_dim = (scaled.src_width, scaled.src_height)
                     step_tier = scaled.tier
@@ -3880,6 +3996,8 @@ class QwenDirectLiveAgent:
                         if step_crop_box is not None
                         else (marker if marker is not None else self._normalized_pointer(raw_frame))
                     )
+                    if step_mosaic is not None and cursor_norm is not None:
+                        cursor_norm = step_mosaic.map_active_point(*cursor_norm)
                     hint = ""
                     if marker is not None and step_crop_box is None:
                         hint = "cursor=(x,y) 表示语音结束时用户的鼠标位置，只用于解析指代。"
@@ -3887,12 +4005,16 @@ class QwenDirectLiveAgent:
                             hint += "用户指着某处并请你点击时，用 click 和该处坐标。"
                         hint += "用户请你指出位置时，只画圈。语音明确指定的目标优先。"
                     crop_hint = _ROI_CROP_HINT if step_crop_box is not None else ""
+                mosaic_hint = self._mosaic_prompt_hint(step_mosaic)
                 stale_frame_note = "" if audio_only_confirm_step else barrier.stale_frame_warning(raw_frame)
+                # Realtime WS reads stream_kwargs['frame']=scaled directly; non-WS HTTP adapters
+                # read turn_rec.frame during stream_turn and get stripped back to archive_frame before archival.
+                turn_frame = archive_frame if (step_mosaic is not None and is_realtime_ws) else scaled
                 turn_rec = self.context.start_turn(
                     user_text=pending_text,
-                    frame=scaled,
+                    frame=turn_frame,
                     cursor_norm=cursor_norm,
-                    sei_note="\n".join(filter(None, (hint, crop_hint, stale_frame_note, review))),
+                    sei_note="\n".join(filter(None, (hint, crop_hint, mosaic_hint, stale_frame_note, review))),
                     receipt=last_receipt,
                     recalled_frame=recalled_frame,
                     frame_tag="" if audio_only_confirm_step else barrier.step_tag(raw_frame),
@@ -3921,7 +4043,7 @@ class QwenDirectLiveAgent:
                 # The realtime audio path sends only explicit text on the first step.
                 step_text = (
                     turn_rec.user_text
-                    if (marker is not None or review or step_crop_box is not None or bool(ax_note))
+                    if (marker is not None or review or step_crop_box is not None or bool(ax_note) or bool(mosaic_hint))
                     else pending_text
                 )
                 speech_cursor = None
@@ -4053,6 +4175,8 @@ class QwenDirectLiveAgent:
                     step_crop_box=step_crop_box,
                     step_crop_src_dim=step_crop_src_dim,
                     step_remapped_lines=step_remapped_lines,
+                    step_mosaic=step_mosaic,
+                    step_mosaic_versions=step_mosaic_versions,
                     step_clock_marks=step_clock_marks,
                     step_dispatch_clock=step_dispatch_clock,
                 ):
@@ -4113,6 +4237,7 @@ class QwenDirectLiveAgent:
                                 frame_ts=frame_ts,
                                 crop_box=step_crop_box,
                                 crop_src_dim=step_crop_src_dim,
+                                mosaic=step_mosaic,
                             )
                             continue
                         cmd = (
@@ -4120,7 +4245,26 @@ class QwenDirectLiveAgent:
                             if step_crop_box is not None
                             else ev.command
                         )
-                        if step_crop_box is not None:
+                        if step_mosaic is not None:
+                            mapped_cmd, mosaic_err = remap_dsl_command_from_mosaic(cmd, step_mosaic)
+                            if mosaic_err is not None:
+                                if mosaic_err == "read_only_display":
+                                    executed.append(f"{cmd.verb}->read_only_display")
+                                    blocked_by = "read_only_display"
+                                    control = "blocked"
+                                    return
+                                if mosaic_err == "inspect_readonly_thumb":
+                                    executed.append("inspect->read_only_display")
+                                    input_hint = (
+                                        "参考屏缩略图不支持局部放大，请直接从多屏视图读取，或在主操作屏使用 inspect。"
+                                    )
+                                    control = "observe"
+                                    return
+                                executed.append(f"{cmd.verb}->{mosaic_err}")
+                                control = "observe"
+                                return
+                            cmd = mapped_cmd
+                        if step_crop_box is not None or step_mosaic is not None:
                             step_remapped_lines.append(cmd.raw)
                         self._trace(
                             "action",
@@ -4203,6 +4347,7 @@ class QwenDirectLiveAgent:
                                     generation=_turn_write_gen(),
                                     barrier=barrier,
                                     dispatch_clock=step_dispatch_clock,
+                                    mosaic_versions=step_mosaic_versions,
                                 )
                         if control == "authority_blocked":
                             blocked_reason = rcpt
@@ -4358,7 +4503,12 @@ class QwenDirectLiveAgent:
                         if step_recalled is not None and isinstance(self.adapter, QwenRealtimeAdapter):
                             self.flywheel.record_recall(turn_rec.step_id, step_recalled.seq, step_recalled.jpeg)
                         if scaled is not None:
-                            self.flywheel.record_image("view", turn_rec.step_id, raw_frame.seq, scaled.jpeg)
+                            flywheel_img = (
+                                archive_frame.jpeg
+                                if (step_mosaic is not None and archive_frame is not None)
+                                else (raw_frame.jpeg if step_mosaic is not None else scaled.jpeg)
+                            )
+                            self.flywheel.record_image("view", turn_rec.step_id, raw_frame.seq, flywheel_img)
                     self._trace("model_start", step=turn_rec.step_id, frame_seq=raw_frame.seq)
                     if self.replay:
                         self.replay.detail(
@@ -4611,6 +4761,9 @@ class QwenDirectLiveAgent:
                         await self.adapter.close()
                     _record_step_timing()
                     break
+                # Strip mosaic pixels from turn_rec before any post-stream archival or window retention.
+                if step_mosaic is not None:
+                    turn_rec.frame = archive_frame
                 # Only the last action asks for the next view. A note or move
                 # earlier in that response must not reset consecutive observations.
                 progress.observe(last_action, raw_frame.jpeg, frame_luma=frame_tile_grid_luma(raw_frame))
@@ -4618,7 +4771,7 @@ class QwenDirectLiveAgent:
                     # The next image can answer the question. Keep the
                     # read-only restriction but accept a fresh explanation.
                     blocked_by = None
-                if blocked_by and control == "continue" and not self.adapter.last_telemetry.error:
+                if blocked_by and control in ("continue", "blocked") and not self.adapter.last_telemetry.error:
                     control = "blocked"
                     if not executed:
                         executed.append(
@@ -4630,6 +4783,7 @@ class QwenDirectLiveAgent:
                         else "当前请求仅做说明或标注，未执行键鼠操作。"
                     )
                     await self._emit_reply(notice, text_input=text_input)
+                    blocked_by = None
                 terminal = control in ("done", "asked", "cancelled", "failed", "blocked")
 
                 tel = self.adapter.last_telemetry
@@ -4788,7 +4942,9 @@ class QwenDirectLiveAgent:
                             )
                 last_receipt = "; ".join(executed) or (f"error:{tel.error}" if tel.error else "no_command")
                 archived_reply = (
-                    "\n".join(step_remapped_lines) if (step_crop_box is not None and step_remapped_lines) else raw_text
+                    "\n".join(step_remapped_lines)
+                    if ((step_crop_box is not None or step_mosaic is not None) and step_remapped_lines)
+                    else raw_text
                 )
                 self.context.queue_turn(turn_rec, archived_reply, last_receipt, generation=_turn_write_gen())
                 if self.flywheel is not None:
@@ -5200,6 +5356,7 @@ class QwenDirectLiveAgent:
         confirm_token: str | None = None,
         barrier: PostActionBarrier | None = None,
         dispatch_clock: StepDispatchClock | None = None,
+        mosaic_versions: dict[int, int] | None = None,
     ) -> tuple[str, str]:
         is_click = cmd.verb in ("click", "double_click", "right_click")
         if not is_click:
@@ -5325,6 +5482,10 @@ class QwenDirectLiveAgent:
             return "open_unavailable", "failed"
         if cmd.verb != "open" and self._opened and not self._target_valid():
             return "target_not_frontmost", "observe"
+        if mosaic_versions and parsed.verb in MUTATING:
+            inbox = getattr(self.s, "display_inbox", None)
+            if inbox is not None and not inbox.still_current(mosaic_versions, self.s.clock.now()):
+                return "stale_target", "observe"
 
         # Only continuous animation at the reobserved target can proceed to native final review.
         if confirm_token is None and self.enable_roi_guard and is_click:
@@ -5370,13 +5531,16 @@ class QwenDirectLiveAgent:
                 confirm_handoff=True if (confirm_token is None and self.s.direct_live_client) else None,
                 confirm_token=confirm_token,
             )
-            if authority is not None or cmd.verb == "open" or self._opened:
+            if authority is not None or cmd.verb == "open" or self._opened or mosaic_versions:
                 check_open = cmd.verb == "open"
                 check_focus = cmd.verb != "open" and bool(self._opened)
+                check_refs = mosaic_versions if parsed.verb in MUTATING else None
+                ref_inbox = getattr(self.s, "display_inbox", None) if check_refs else None
                 step.target_valid = lambda: (
                     (authority is None or self._turn_block_reason(authority) is None)
                     and (not check_open or self._can_open())
                     and (not check_focus or self._target_valid())
+                    and (ref_inbox is None or not check_refs or ref_inbox.still_current(check_refs, self.s.clock.now()))
                 )
             if self.flywheel is not None:
                 step.trace = lambda kind, **fields: self._trace(kind, step=self.context.step_count, **fields)
