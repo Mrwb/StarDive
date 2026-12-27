@@ -55,6 +55,9 @@ public struct SessionConfig {
     /// Applies in Drive and Dry-run; Background keeps Standard.
     public var pointerTolerance: PointerTolerance = .standard
     public var takeoverTolerance: PointerTolerance { pointerTolerance.effective(for: mode) }
+    /// Quiescent cooldown (seconds) after physical user takeover during which
+    /// mutating commands are vetoed as `stale_context`. 0 disables the window.
+    public var takeoverCooldownSeconds: Double = 0.0
     /// Live mode: play the agent's voice (brain -> client PCM). Off for stardive-client.
     public var speakLive = false
     /// This client streams the microphone (the app). The command-line client
@@ -426,6 +429,7 @@ public final class ClientSession {
         confirmCountdown = config.confirmCountdown
         speakLive = config.speakLive
         self.overlay = overlay
+        finalReviewGate.setTakeoverCooldown(config.takeoverCooldownSeconds)
         executor = Executor(mode: config.mode, targetApp: config.targetApp,
                             poster: poster ?? (config.recordInputOnly ? RecordingPoster() : nil), clock: clock)
         executor.linkedDisplay = config.linkedDisplays?.geometries.first
@@ -514,6 +518,7 @@ public final class ClientSession {
 
     public func start() {
         KeyboardLayout.shared.warmUp()
+        PeriodSubstitutionGuard.shared.recoverIfNeeded()
         start(installTap: { $0.start() }) {
             connection.connect()
             bindOverlay()
@@ -3000,6 +3005,7 @@ public final class ClientSession {
             frameTs: cmd.frame_ts,
             capturedTs: frameCapturedTs,
             epoch: cmd.epoch,
+            nowTs: clock.now(),
             readonlyMode: cmd.readonly_mode == true,
             // Match READONLY_BLOCKED_VERBS. Local emergency release does
             // not use the wire command queue and remains unconditional.

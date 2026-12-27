@@ -49,6 +49,8 @@ public struct ActionReviewContext: Equatable, Sendable {
     public var capturedTs: Double?
     /// Turn/arbitration epoch from wire protocol (`WireCommand.epoch`).
     public var epoch: Int?
+    /// Gate 1: optional current monotonic timestamp on `SessionClock` for takeover cooldown.
+    public var nowTs: Double?
     /// Gate 2: read-only flag from protocol (`WireCommand.readonly_mode == true`).
     public var readonlyMode: Bool
     /// Gate 2: whether this command mutates OS state.
@@ -70,6 +72,7 @@ public struct ActionReviewContext: Equatable, Sendable {
         frameTs: Double? = nil,
         capturedTs: Double? = nil,
         epoch: Int? = nil,
+        nowTs: Double? = nil,
         readonlyMode: Bool = false,
         isMutating: Bool = true,
         targetValid: Bool = true,
@@ -82,6 +85,7 @@ public struct ActionReviewContext: Equatable, Sendable {
         self.frameTs = frameTs
         self.capturedTs = capturedTs
         self.epoch = epoch
+        self.nowTs = nowTs
         self.readonlyMode = readonlyMode
         self.isMutating = isMutating
         self.targetValid = targetValid
@@ -110,13 +114,33 @@ public final class FinalReviewGate: @unchecked Sendable {
         var lastInterruptTs: Double = 0.0
         var minAcceptedEpoch: Int = 0
         var highestObservedEpoch: Int?
+        var takeoverCooldownSeconds: Double = 0.0
         var stats = FinalReviewStats()
     }
 
     private let lock = NSLock()
     private var state = State()
 
-    public init() {}
+    public init(takeoverCooldownSeconds: Double = 0.0) {
+        state.takeoverCooldownSeconds = Self.sanitizedCooldown(takeoverCooldownSeconds)
+    }
+
+    private static func sanitizedCooldown(_ seconds: Double) -> Double {
+        seconds.isFinite && seconds > 0 ? seconds : 0.0
+    }
+
+    public var takeoverCooldownSeconds: Double {
+        lock.withLock { state.takeoverCooldownSeconds }
+    }
+
+    public func setTakeoverCooldown(_ seconds: Double) {
+        lock.withLock { state.takeoverCooldownSeconds = Self.sanitizedCooldown(seconds) }
+    }
+
+    /// True while a mutating action should wait for physical user input to settle.
+    public func inTakeoverCooldown(at nowTs: Double) -> Bool {
+        lock.withLock { isInTakeoverCooldownLocked(nowTs: nowTs) }
+    }
 
     /// Current monotonic interrupt watermark on `SessionClock`.
     public var lastInterruptTs: Double {
@@ -210,7 +234,11 @@ public final class FinalReviewGate: @unchecked Sendable {
         lock.withLock {
             state.stats.totalActionsEvaluated += 1
 
-            // Gate 1: Temporal & Epoch fence
+            // Gate 1: Temporal & Epoch fence (plus physical takeover quiescent cooldown)
+            if ctx.isMutating, let nowTs = ctx.nowTs, isInTakeoverCooldownLocked(nowTs: nowTs) {
+                state.stats.vetoedGate1TemporalEpoch += 1
+                return .veto(gate: .gate1TemporalEpoch, error: "stale_context", detail: "takeover_cooldown")
+            }
             let g1 = evaluateGate1Locked(frameTs: ctx.frameTs, capturedTs: ctx.capturedTs,
                                          epoch: ctx.epoch, recordEpoch: true)
             if case .veto = g1 {
@@ -299,6 +327,14 @@ public final class FinalReviewGate: @unchecked Sendable {
             allowCaretBlink: allowCaretBlink,
             allowScaledSameSurface: allowScaledSameSurface
         )
+    }
+
+    private func isInTakeoverCooldownLocked(nowTs: Double) -> Bool {
+        let cooldown = state.takeoverCooldownSeconds
+        guard cooldown > 0, state.lastInterruptTs > 0, nowTs.isFinite, nowTs >= state.lastInterruptTs else {
+            return false
+        }
+        return (nowTs - state.lastInterruptTs) < cooldown
     }
 
     private func evaluateGate1Locked(frameTs: Double?, capturedTs: Double?, epoch: Int?,

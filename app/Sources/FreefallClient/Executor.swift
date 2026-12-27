@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Carbon
 import Foundation
 import FreefallCore
 
@@ -189,6 +190,12 @@ public final class Executor {
 
     /// The frontmost app's pid: where drive-mode key events land.
     public var frontmostPID: () -> pid_t? = { Apps.frontmost?.processIdentifier }
+    /// Frontmost app's bundle identifier for classifying security prompts vs transient system helpers.
+    public var frontmostBundleID: () -> String?
+    /// Checks macOS `IsSecureEventInputEnabled()` right before posting keyboard/unicode events.
+    public var isSecureInputEnabled: () -> Bool
+    /// Suppresses macOS double-space-to-period substitution while typing consecutive spaces.
+    public var periodSubstitutionGuard: PeriodSubstitutionGuard?
     /// Private mode: the process instance capture is bound to (the app the
     /// user shares). The session sets it; nil falls back to the target app
     /// by name, taken once per command.
@@ -219,6 +226,7 @@ public final class Executor {
     }
 
     struct TargetLeftFront: Error {}
+    struct SecureInputActive: Error {}
     struct FinalReviewVetoed: Error { let error: String }
     public enum WindowCheck { case ready, advanced, denied }
     /// Keys refused before they are posted; `message` is the outcome's error.
@@ -404,8 +412,13 @@ public final class Executor {
     public init(mode: InputMode, targetApp: String? = nil, poster: EventPoster? = nil, clock: SessionClock = SessionClock()) {
         self.mode = mode
         self.targetApp = targetApp
-        self.poster = poster ?? CGEventPoster()
+        let resolvedPoster = poster ?? CGEventPoster()
+        self.poster = resolvedPoster
         self.clock = clock
+        let isLivePoster = resolvedPoster is CGEventPoster
+        self.frontmostBundleID = isLivePoster ? { Apps.frontmost?.bundleIdentifier } : { nil }
+        self.isSecureInputEnabled = isLivePoster ? { IsSecureEventInputEnabled() } : { false }
+        self.periodSubstitutionGuard = isLivePoster ? PeriodSubstitutionGuard.shared : nil
     }
 
     public var inputBackend: String {
@@ -735,19 +748,22 @@ public final class Executor {
                                 planned: [OSEvent], cursor: CGPoint?, observed: [String: String] = [:],
                                 targetError: String = "stale_target") -> ExecOutcome {
         let reason: String
+        var extraObserved = observed
         switch error {
         case let veto as FinalReviewVetoed: reason = veto.error
         case let refused as RefusedKeys: reason = refused.message
+        case is SecureInputActive:
+            reason = "stale_target"
+            extraObserved["reason"] = "secure_input_active"
         case is TargetLeftFront: reason = targetError
         case is CancellationError: reason = "stale_context"
         default: reason = String(describing: error)
         }
         guard postedCount > start else {
-            return ExecOutcome(ok: false, error: reason, via: "none", planned: planned, cursor: cursor)
+            return ExecOutcome(ok: false, error: reason, via: "none", observed: extraObserved, planned: planned, cursor: cursor)
         }
-        var receipt = observed
-        receipt["posted"] = String(postedCount - start)
-        return ExecOutcome(ok: false, error: reason, via: via, postedAt: time, observed: receipt,
+        extraObserved["posted"] = String(postedCount - start)
+        return ExecOutcome(ok: false, error: reason, via: via, postedAt: time, observed: extraObserved,
                            planned: planned, cursor: cursor)
     }
 
@@ -775,6 +791,11 @@ public final class Executor {
     @discardableResult
     func postAll(_ evs: [OSEvent], to target: PostTarget, keysTo: PostTarget? = nil,
                  beforeKey: (() -> Bool)? = nil, beforeDown: (() -> Bool)? = nil) throws -> Double? {
+        let typedText = evs.compactMap { $0.kind == .unicode ? $0.text : nil }.joined()
+        let guardActive = !typedText.isEmpty && PeriodSubstitutionGuard.needsGuard(for: typedText)
+        if guardActive { periodSubstitutionGuard?.begin() }
+        defer { if guardActive { periodSubstitutionGuard?.end() } }
+
         var droppedAt: Double?
         var prevKind: OSEvent.Kind?
         do {
@@ -791,6 +812,10 @@ public final class Executor {
                 }
                 prevKind = e.kind
                 if cancelled { throw CancellationError() }
+                if e.kind == .keyDown || e.kind == .unicode, isSecureInputEnabled() {
+                    ClientLogs.log(.input, level: .warning, "refused keyboard dispatch: secure event input active")
+                    throw SecureInputActive()
+                }
                 if linkedDisplay != nil, e.kind == .keyDown || e.kind == .unicode {
                     let pid: pid_t?
                     switch keysTo ?? target {
@@ -1945,10 +1970,20 @@ public final class Executor {
     }
 
     func waitFrontmost(_ pid: pid_t) -> Bool {
-        let deadline = Date().addingTimeInterval(frontmostWait)
+        var deadline = Date().addingTimeInterval(frontmostWait)
+        var extendedForHelper = false
         while true {
             if cancelled { return false }
             if frontmostPID() == pid { return true }
+            switch TransientFocusPolicy.classify(bundleID: frontmostBundleID()) {
+            case .securityPrompt:
+                return false
+            case .benignHelper where !extendedForHelper && frontmostWait > 0:
+                extendedForHelper = true
+                deadline = max(deadline, Date().addingTimeInterval(min(frontmostWait, 0.25)))
+            default:
+                break
+            }
             if !(Date() < deadline) { return false }  // `<` only: see #1167
             usleep(20_000)
         }
