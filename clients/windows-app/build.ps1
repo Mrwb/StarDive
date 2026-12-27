@@ -29,7 +29,9 @@ if ($CacheDir -and -not $PSBoundParameters.ContainsKey('SpeakerModels')) {
 
 if (-not $Brain) {
     $defaultBrain = Join-Path $repo 'clients\windows\packaging\out\stage\brain'
-    if (-not (Test-Path -LiteralPath (Join-Path $defaultBrain 'python\python.exe'))) {
+    if (-not (Test-Path -LiteralPath (Join-Path $defaultBrain 'python\python.exe')) -or
+        -not (Test-Path -LiteralPath (Join-Path $defaultBrain 'python\Lib\site-packages\win32\win32security.pyd')) -or
+        -not (Test-Path -LiteralPath (Join-Path $defaultBrain 'python\Lib\site-packages\win32\win32file.pyd'))) {
         Write-Host "Building fresh pinned Windows brain ($Version) via build-msi.ps1 -SkipMsi"
         $msiArgs = @{ HostPython = $HostPython; Version = $Version; SkipMsi = $true }
         if ($CacheDir) { $msiArgs['CacheDir'] = $CacheDir }
@@ -40,6 +42,9 @@ if (-not $Brain) {
 }
 $brainDir = (Resolve-Path -LiteralPath $Brain).Path
 if (!(Test-Path -LiteralPath "$brainDir/python/python.exe")) { throw "Expected the bundled Windows brain folder at $brainDir" }
+
+& "$brainDir/python/python.exe" -I -B -c "import win32file, win32security"
+if ($LASTEXITCODE) { throw "Rebuild the Windows brain with the storage security modules before packaging." }
 
 # Pin FireRedVAD streaming weights with exact SHA-256 digests matching src/freefall/audio/speaker_embedding.py.
 # ERes2NetV2 speaker verification weights (68.1 MB) are downloaded on demand only when the user enrolls a voiceprint.

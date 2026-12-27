@@ -6,6 +6,7 @@ import os
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,6 +18,19 @@ def bridge(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     if sys.platform != "win32":
         monkeypatch.setattr(wm, "_windows_session_bytes", lambda data, **kw: data[::-1])
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setitem(
+        sys.modules,
+        "native",
+        SimpleNamespace(
+            apps=None,
+            dismissible_dialog=None,
+            focus_bound_app=None,
+            prepare_bound_app=None,
+            screens=None,
+            u=None,
+        ),
+    )
     src = Path(__file__).resolve().parents[1] / "clients/windows-app/bridge.py"
     spec = importlib.util.spec_from_file_location("storage_bridge", src)
     mod = importlib.util.module_from_spec(spec)
@@ -111,7 +125,7 @@ def test_timeout_preserves_data_and_pending_is_not_replayed_after_clear(bridge, 
     before = path.read_bytes()
     with wm.storage.locked(path), monkeypatch.context() as mp:
         ticks = iter([0, 3])
-        mp.setattr(wm.storage.time, "monotonic", lambda: next(ticks))
+        mp.setattr(wm.storage, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
         append(bridge)
     assert path.read_bytes() == before
     assert len(bridge.handle_history({})["items"]) == 51

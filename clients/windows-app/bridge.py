@@ -2471,8 +2471,10 @@ def record_history_entry(req, *, status, result, started):
         pending = _history_path().with_name(f".task-pending-{entry['id']}.json")
         try:
             storage.replace(pending, json.dumps(entry, ensure_ascii=False).encode())
-        except OSError:
-            print("StarDive: history unavailable, could not stage task", file=sys.stderr)
+        except (OSError, ValueError):
+            emit("status", text="任务记录未保存，请检查存储权限。")
+        else:
+            emit("status", text="任务记录已暂存，恢复访问后请刷新任务记录。")
 
 
 def handle_history(req):

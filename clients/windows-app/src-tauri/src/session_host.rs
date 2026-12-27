@@ -3251,7 +3251,53 @@ mod tests {
         assert!(dpapi_unprotect(&[]).is_err());
         let protected_empty = dpapi_protect(&[]).unwrap();
         assert!(dpapi_unprotect(&protected_empty).unwrap().is_empty());
+    }
 
+    #[test]
+    #[ignore = "run with STARDIVE_TEST_PYTHON and PYTHONPATH=src for Windows bridge interop"]
+    fn windows_storage_python_interop() {
+        let home = std::env::temp_dir().join(format!("interop-{:?}", windows::core::GUID::new().unwrap()));
+        fs::create_dir(&home).unwrap();
+        let python = std::env::var_os("STARDIVE_TEST_PYTHON").expect("project Python");
+        let run = |script: &str| {
+            let status = std::process::Command::new(&python)
+                .args(["-B", "-c", script])
+                .env("USERPROFILE", &home)
+                .env("HOME", &home)
+                .arg(&home)
+                .status().unwrap();
+            assert!(status.success());
+        };
+        record_memory(&home, "ark", "native").unwrap();
+        let path = memory_path(&home, "ark");
+        let guard = storage::lock(&path).unwrap();
+        run(r#"
+import sys
+from pathlib import Path
+from freefall.server.windows_memory import Memory
+assert Path.home() == Path(sys.argv[1])
+try:
+    Memory("ark")
+except TimeoutError:
+    pass
+else:
+    raise AssertionError("Python acquired a Rust-held file lock")
+"#);
+        drop(guard);
+        run(r#"
+import sys
+from pathlib import Path
+from freefall.server.windows_memory import Memory
+assert Path.home() == Path(sys.argv[1])
+store = Memory("ark")
+assert store.tasks == ["native"]
+store.update(dict(action="add", text="python"))
+"#);
+        record_memory(&home, "ark", "next").unwrap();
+        let saved = load_dpapi_memory(&home, "ark").unwrap();
+        assert_eq!(saved.tasks, ["next", "native"]);
+        assert_eq!(saved.preferences, ["python"]);
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
