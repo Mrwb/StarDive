@@ -41,7 +41,14 @@ task = bridge.Task()
 task.record = Mock()
 with (
     tempfile.TemporaryDirectory() as home,
-    patch.dict(os.environ, HOME=home, USERPROFILE=home, STARDIVE_ISLAND_INPUT="1", STARDIVE_DESKTOP_UI="1"),
+    patch.dict(
+        os.environ,
+        HOME=home,
+        USERPROFILE=home,
+        STARDIVE_EDITION="official",
+        STARDIVE_ISLAND_INPUT="1",
+        STARDIVE_DESKTOP_UI="1",
+    ),
     patch.object(bridge.sp, "CREATE_NO_WINDOW", 0, create=True),
     patch.object(bridge, "screens", return_value=[dict(key="7,-1200,0,0,900", label="Sample", pointer=True)]),
     patch.object(bridge, "allowed_account") as account,
@@ -72,7 +79,7 @@ with (
     account.assert_called_once_with()
     assert spawn.call_args_list[0].args[0][-2:] == ["--provider", bridge.RAIXIS_SEED]
     assert spawn.call_args.kwargs["env"]["STARDIVE_LIVE"] == "1"
-    assert spawn.call_args_list[0].kwargs["env"]["STARDIVE_SPEECH_LANGUAGE"] == "zh"
+    assert spawn.call_args_list[0].kwargs["env"]["STARDIVE_SPEECH_LANGUAGE"] == ""
     assert spawn.call_args_list[0].kwargs["env"]["STARDIVE_SPEAKER"] == "session"
     client.stdin.write.assert_called_once_with(b"drive\tRaixis-Live\n")
     service.stdout = [
@@ -133,14 +140,15 @@ with (
         assert "STARDIVE_WINDOWS_ASR" not in env
     for spec in ("sensevoice:small", "qwen3-asr:0.6b", "qwen3-asr:1.7b"):
         os.environ["STARDIVE_ISLAND_INPUT"] = "1"
-        spawn.side_effect = [service, client]
-        client.stdin.write.reset_mock()
         local = bridge.Task()
         local.record = Mock()
         with patch("freefall.audio.windows_asr.installed", return_value=True):
-            local.run({**req, "speech": "local-live", "asrModel": spec})
-        client.stdin.write.assert_called_once_with(b"drive\tRaixis-Live\n")
-        assert spawn.call_args_list[-2].kwargs["env"]["STARDIVE_WINDOWS_ASR"] == spec
+            try:
+                local.run({**req, "speech": "local-live", "asrModel": spec})
+            except bridge.Failure as exc:
+                assert "官方发行版" in str(exc)
+            else:
+                raise AssertionError("official build accepted local-live")
     with patch("freefall.audio.windows_asr.installed", return_value=False):
         try:
             bridge.local_model({"asrModel": "qwen3-asr:1.7b"})
@@ -148,7 +156,7 @@ with (
             assert "下载" in str(exc)
         else:
             raise AssertionError("missing local model silently accepted")
-    assert spawn.call_count == 12
+    assert spawn.call_count == 6
 print("PASS account-only service, Windows live marker, answer, completion, mismatched routes blocked")
 
 with (
@@ -228,6 +236,7 @@ def check_raixis_voice_no_confirm_popup():
         return "打开计算器"
 
     with (
+        patch.dict(os.environ, STARDIVE_EDITION="official"),
         patch.object(bridge, "filter_voice_pcm", side_effect=lambda audio: audio),
         patch("freefall.server.windows_ui.transcribe", side_effect=fake_transcribe),
         patch.object(bridge, "allowed_account", return_value={"signed": True}) as acct,
