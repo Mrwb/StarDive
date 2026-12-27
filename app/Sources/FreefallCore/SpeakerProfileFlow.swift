@@ -4,6 +4,7 @@ public struct SpeakerProfileFlow {
     public struct Status: Decodable, Equatable {
         public let runtime, modelsReady, enrolled, enabled, broken: Bool
         public let error: String
+        public let micUid: String?
         public var available: Bool { runtime && modelsReady && !broken }
     }
 
@@ -76,6 +77,6 @@ public struct SpeakerProfileFlow {
     }
 
     public mutating func cancel() {
-        if phase == .recording || phase == .preparing { phase = .idle }
+        if phase == .recording || phase == .preparing || phase == .checking { phase = .idle }
     }
 }

@@ -17,6 +17,30 @@ final class SpeakerProfileController: ObservableObject {
     private var recordingID: UUID?
     private var pcm = Data()
     private let byteCount = 24_000 * 2 * 10
+    private(set) var micUid: String?
+    private(set) var deviceName = ""
+
+    private var micArgs: [String] {
+        guard let micUid, !micUid.isEmpty else { return [] }
+        return ["--mic-uid", micUid]
+    }
+
+    func select(micUid: String, deviceName: String = "") {
+        let trimmed = micUid.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nextUid: String? = (trimmed.isEmpty || trimmed == "default") ? nil : trimmed
+        let changed = nextUid != self.micUid
+        self.micUid = nextUid
+        self.deviceName = deviceName
+        if flow.phase == .checking {
+            guard changed else { return }
+            if let process, process.isRunning { process.terminate() }
+            process = nil
+            flow.cancel()
+        } else if flow.phase != .idle {
+            return
+        }
+        refresh()
+    }
 
     func refresh() { run(.checking, ["status"]) }
     func prepare() { run(.preparing, ["prepare"]) }
@@ -80,7 +104,7 @@ final class SpeakerProfileController: ObservableObject {
     func cancel() {
         switch flow.phase {
         case .recording: stopMic()
-        case .preparing:
+        case .preparing, .checking:
             if let process, process.isRunning { process.terminate() }
             process = nil
         default: return
@@ -93,7 +117,7 @@ final class SpeakerProfileController: ObservableObject {
         let p = Process(), out = Pipe()
         let input = audio == nil ? nil : Pipe()
         do {
-            let (path, arguments) = try tool(["speaker-profile"] + args)
+            let (path, arguments) = try tool(["speaker-profile"] + args + micArgs)
             p.executableURL = URL(fileURLWithPath: path)
             p.arguments = arguments
             p.standardOutput = out

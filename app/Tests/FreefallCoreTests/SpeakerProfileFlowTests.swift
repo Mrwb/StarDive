@@ -41,4 +41,16 @@ import Testing
         #expect(flow.error == "钥匙串不可用")
         #expect(flow.status?.broken == true)
     }
+
+    @Test func decodesMicUidAndCancelsChecking() {
+        var flow = SpeakerProfileFlow()
+        #expect(flow.begin(.checking) == true)
+        flow.cancel()
+        #expect(flow.phase == .idle)
+        #expect(flow.begin(.checking) == true)
+        flow.receive(#"{"runtime":true,"models_ready":true,"enrolled":true,"enabled":true,"broken":false,"error":"","mic_uid":"BuiltInMicrophoneDevice"}"#)
+        flow.finish(success: true)
+        #expect(flow.status?.micUid == "BuiltInMicrophoneDevice")
+        #expect(flow.status?.enabled == true)
+    }
 }

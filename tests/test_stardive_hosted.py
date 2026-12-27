@@ -288,7 +288,8 @@ def test_prestream_rejection_does_not_reupload(gateway, monkeypatch):
         from test_qwen_direct_session import _pcm24k_tone
         from freefall.audio.silero import SileroDetector
 
-        agent.duplex.gate.detector = SileroDetector(probability=lambda _: 1)
+        ctrl = agent.native_vad or agent.duplex
+        ctrl.gate.detector = SileroDetector(probability=lambda _: 1)
         agent.feed_audio(_pcm24k_tone(200))
         agent.flush_audio()
         async with asyncio.timeout(2):
