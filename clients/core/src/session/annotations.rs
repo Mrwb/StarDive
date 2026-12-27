@@ -23,7 +23,7 @@ impl<T: Transport> Client<T> {
             || c.confirm_token.is_some()
             || c.open_folder.is_some()
             || c.single_window.is_some()
-            || c.line.len() > 32768
+            || c.line.len() > lines::MAX_ANNOTATION_BYTES
         {
             return Err(original);
         }
@@ -103,10 +103,12 @@ impl<T: Transport> Client<T> {
             let highlighted = overlay.annotate("box", args, mapping).is_ok();
             return Ok(json!({"via":"clipboard","copied":"picture","highlighted":highlighted}));
         }
-        if !draw::is_any_draw_verb(&cmd.verb) {
-            return Err(original);
-        }
-        overlay.annotate(draw::base_verb(&cmd.verb), Value::Object(cmd.args), mapping)?;
+        let shape = match cmd.verb.as_str() {
+            "point_at" | "el_point" => "point",
+            verb if draw::is_any_draw_verb(verb) => draw::base_verb(verb),
+            _ => return Err(original),
+        };
+        overlay.annotate(shape, Value::Object(cmd.args), mapping)?;
         Ok(json!({"via":"overlay"}))
     }
 }

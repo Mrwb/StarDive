@@ -13,6 +13,7 @@ struct Desktop {
     evidence: Rc<Cell<u8>>,
     copied: Rc<Cell<Option<[u32; 4]>>>,
     drawn: Rc<RefCell<Vec<String>>>,
+    args: Rc<RefCell<Value>>,
     secure: Rc<Cell<bool>>,
 }
 impl Capture for Desktop {
@@ -73,6 +74,7 @@ impl Overlay for Desktop {
     fn annotate(&mut self, shape: &str, args: Value, m: Mapping) -> Result<(), String> {
         self.check_area(shape, &args, m)?;
         self.drawn.borrow_mut().push(shape.into());
+        *self.args.borrow_mut() = args;
         Ok(())
     }
     fn draw(&mut self, _: &InkDraw, _: [f64; 4], _: Option<[u32; 2]>) {}
@@ -107,6 +109,95 @@ fn fixture() -> (Client<MemTransport>, MemTransport, Desktop, FakeHandles) {
 
 fn cmd(line: &str) -> WireCommand {
     serde_json::from_value(json!({"cmd_id":"c1","line":line,"seq":1,"frame_seq":1,"mode":"drive"})).unwrap()
+}
+
+#[test]
+fn point_coordinates_use_the_overlay_and_text_stays_delegated() {
+    let (mut c, _, d, h) = fixture();
+    for line in [
+        r#"point 60 35 "Sample""#,
+        r#"point 60.5,35.4 "Sample""#,
+        r#"point ６０ ３５ "Sample""#,
+    ] {
+        let mut p = cmd(line);
+        p.readonly_mode = Some(true);
+        let result = c.execute(&p);
+        assert!(result.ok, "{line}: {result:?}");
+        assert_eq!(result.observed.unwrap()["via"], "overlay");
+        assert_eq!(&*d.drawn.borrow(), &["point"]);
+        assert_eq!(*d.args.borrow(), json!({"x":60,"y":35,"label":"Sample"}));
+        d.drawn.borrow_mut().clear();
+    }
+    for line in [r#"point "Find Save""#, r#"point "60 35""#] {
+        assert_eq!(c.execute(&cmd(line)).observed.unwrap()["via"], "noop");
+    }
+    assert!(d.drawn.borrow().is_empty());
+    assert!(h.posted.borrow().is_empty() && h.acted.borrow().is_empty());
+}
+
+#[test]
+fn point_refusals_are_not_successful_noops() {
+    let (mut c, _, d, h) = fixture();
+    for line in ["point 800 10", "point 0 -1", "point 10", "point 10 20 7", "point #1"] {
+        assert!(!c.execute(&cmd(line)).ok, "{line}");
+    }
+    let mut lost = cmd("point 0 0");
+    lost.frame_seq = Some(99);
+    assert_eq!(c.execute(&lost).error.as_deref(), Some("no_frame_mapping"));
+    d.secure.set(true);
+    assert_eq!(c.execute(&cmd("point 0 0")).error.as_deref(), Some("secure_input"));
+    assert!(d.drawn.borrow().is_empty());
+    c.b.overlay = None;
+    assert!(!c.execute(&cmd("point 0 0")).ok);
+    assert_eq!(c.execute(&cmd(r#"point "Find Save""#)).observed.unwrap()["via"], "noop");
+    assert!(h.posted.borrow().is_empty() && h.acted.borrow().is_empty());
+}
+
+#[test]
+fn point_at_element_rechecks_the_bound_table_without_posting_input() {
+    let app = TargetBinding { pid: 7, start_time: 1 };
+    let (mut b, h) = fakes::backends(Some(app));
+    let d = Desktop::default();
+    b.overlay = Some(Box::new(d.clone()));
+    let mut cfg = ClientConfig::new("windows");
+    cfg.mode = Mode::Background;
+    cfg.scope = CaptureScope::Private {
+        display: 1,
+        binding: app,
+        name: "Fixture".into(),
+    };
+    let (wire, _peer) = mem_pair();
+    let mut c = Client::new(cfg, wire, b);
+    h.tree.borrow_mut().push(privacy::AxNode {
+        role: "button".into(),
+        title: Some("Preview".into()),
+        enabled: true,
+        owner: Some(app),
+        rect: [32, 24, 60, 22],
+        ..Default::default()
+    });
+    assert!(c.capture_once().unwrap());
+    let mut point = cmd(r#"point #1 "7""#);
+    point.mode = Some(Mode::Background);
+    point.readonly_mode = Some(true);
+    point.element = Some(ElementRef {
+        table: "t1".into(),
+        n: 1,
+    });
+    let shown = c.execute(&point);
+    assert!(shown.ok, "{shown:?}");
+    assert_eq!(shown.observed.unwrap()["via"], "overlay");
+    assert_eq!(d.drawn.borrow().as_slice(), ["point"]);
+    assert_eq!(d.args.borrow()["label"], "7");
+    assert_eq!(d.args.borrow()["element"]["x"], 32);
+
+    h.tree.borrow_mut()[0].rect[0] += 1;
+    point.cmd_id = "c2".into();
+    assert_eq!(c.execute(&point).error.as_deref(), Some("stale_target"));
+    assert_eq!(d.drawn.borrow().len(), 1);
+    assert_eq!(h.ax_reads.borrow().as_slice(), [app; 3]);
+    assert!(h.acted.borrow().is_empty());
+    assert!(h.posted.borrow().is_empty());
 }
 
 #[test]
@@ -233,6 +324,7 @@ fn command_stream_draws_copies_and_clears_without_injecting_input() {
         "arrow 1 2 3 4",
         "stroke 1 2 3 4",
         "pen 1 2 3 4",
+        "point 60 35",
         "step 2 20 30",
         "label 20 30 \"hi\"",
         "card 20 30 \"hi\"",

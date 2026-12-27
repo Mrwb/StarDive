@@ -7,7 +7,7 @@
 //! press KEY[+KEY]     hold KEY | release KEY                 wait MS
 //! press #N            type #N "text"                         focus #N
 //! open "App or folder"
-//! inspect/say/done/note/task/point ...   (no input: acknowledged as noop)
+//! inspect/say/done/note/task ...   point "instruction"   (acknowledged as noop)
 //! ```
 //!
 //! The brain strips bullets, backticks and `click(...)` brackets, then sends
@@ -15,7 +15,7 @@
 //! `type hello` arrive like that and must mean here what the brain checked.
 //! Element lines always arrive in the form above.
 //!
-//! Command-stream drawings and copy are parsed in session/annotations.rs
+//! Command-stream drawings (including point X Y and point #N) and copy are parsed in session/annotations.rs
 //! by freefall-lines after checking the native overlay and frame mapping.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,7 +83,7 @@ pub enum Line {
     Open {
         target: String,
     },
-    /// say, done, note, task, inspect, point: nothing is posted.
+    /// say, done, note, task, inspect and text-only point: nothing is posted.
     NoInput {
         verb: String,
     },
@@ -244,6 +244,16 @@ fn canonical(verb: &str) -> &str {
     }
 }
 
+// Text-only point requests are delegated by the brain. Keep the distinction
+// in the shared grammar, including quoted numbers and Unicode coordinates.
+fn point_instruction(line: &str) -> bool {
+    use freefall_lines::{Parsed, parse_line};
+    line.len() <= MAX_ANNOTATION_BYTES
+        && matches!(parse_line(line, None, None, 0, None, true), Some(Parsed::Command(cmd)) if cmd.verb == "point")
+}
+
+pub(crate) const MAX_ANNOTATION_BYTES: usize = 32_768;
+
 pub fn parse(line: &str) -> Result<Line, String> {
     let line = line.trim();
     let end = line
@@ -340,6 +350,7 @@ pub fn parse(line: &str) -> Result<Line, String> {
             }
             Line::Open { target }
         }
+        "point" if !point_instruction(line) => return Err("invalid or unsupported point annotation".into()),
         "inspect" | "say" | "done" | "note" | "task" | "point" => Line::NoInput { verb: verb.into() },
         "" => return Err("empty line".into()),
         other => return Err(format!("unknown verb {other}")),
