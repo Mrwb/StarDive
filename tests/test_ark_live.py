@@ -249,85 +249,58 @@ def test_malformed_speech_never_starts_a_job(session, monkeypatch, data):
 
 
 @pytest.mark.parametrize("filtered", [False, True])
-@pytest.mark.parametrize("status", [401, 403, 404, 429, 503, 200, "stale"])
-def test_direct_ark_speech_keeps_the_http_status_but_not_the_response(session, monkeypatch, filtered, status):
-    s = session
-    live = s.live = ark.ArkConversation(s, ARK_SEED)
-    requests = []
-
-    def fail(request):
-        requests.append(request.url.path)
-        if status == "stale":
-            if filtered:
-                live._caption_seq += 1
-            else:
-                live.generation += 1
-            return httpx.Response(403, json={"error": {"message": "private"}})
-        if status == 200:
-            return sse([{"type": "error", "error": {"code": 403, "message": "private"}}])
-        return httpx.Response(status, json={"error": {"message": "private, quotes HTTP 418"}})
-
-    async def run():
-        async with httpx.AsyncClient(transport=httpx.MockTransport(fail)) as client:
-            monkeypatch.setattr(_http, "client", lambda *_: client)
-            live.scope = live._scope()
-            live.previous_job = s.job
-            if filtered:
-                live.microphone = SimpleNamespace(process=lambda pcm: pcm)
-                live._pending_phrases = 1
-                await live._check_phrase((live.scope, s.job), WORD, live._caption_seq)
-            else:
-                ready = asyncio.get_running_loop().create_future()
-                ready.set_result(None)
-                await live._finish(live.generation, ready, WORD)
-        assert len(requests) == 1 and requests[0].endswith("/responses")
-        assert not s.job and not events(s, "computer.commands") and not events(s, "live.transcript")
-        if status == "stale":
-            assert not events(s, "error")
-            return
-        fallback = (
-            "语音核对失败，未提交此句。" if filtered else "Doubao Live could not process that request. Try again."
-        )
-        message = fallback if status == 200 else f"Transcription failed (HTTP {status})."
-        assert events(s, "error") == [{"code": "audio", "message": message}]
-
-    asyncio.run(run())
-
-
-@pytest.mark.parametrize("filtered", [False, True])
 @pytest.mark.parametrize(
-    "source", ["account", "upstream", "busy", "other", "no_status", "old", "no_proof", "in_band", "legacy"]
+    "route,status,notice",
+    [
+        ("direct", 404, "Transcription failed (HTTP 404)."),
+        ("direct", 429, "Transcription failed (HTTP 429)."),
+        ("direct", 503, "Transcription failed (HTTP 503)."),
+        ("hosted", 429, "锐识实时语音请求过多，请稍后重试"),
+        ("hosted", 503, "锐识实时服务暂不可用，请稍后重试。"),
+        ("upstream", 502, "锐识上游语音服务认证失败，请稍后重试。"),
+        ("mismatch", 404, None),
+        ("stream", 429, None),
+        ("untyped", None, None),
+        ("stale", 429, None),
+        ("pending", 503, None),
+        ("direct", 401, "HTTP 401"),
+        ("direct", 402, "HTTP 402"),
+        ("direct", 403, "HTTP 403"),
+    ],
 )
-def test_gateway_speech_status_is_scoped_to_the_current_phrase(session, monkeypatch, filtered, source):
-    from freefall.config import RAIXIS_SEED
+def test_ark_recognition_notice_belongs_to_the_current_phrase(session, monkeypatch, filtered, route, status, notice):
     from freefall.providers.base import ProviderError, UpstreamAuthError
 
     s = session
-    s.cfg.provider = s.cfg.live_provider = RAIXIS_SEED
-    s.platform = "windows"
-    s.owner = True
-    s.owner_proof = None if source == "no_proof" else "a" * 64
-    s.capabilities.add("live")
-    if source == "legacy":
+    live = s.live = ark.ArkConversation(s, ARK_SEED)
+    hosted = route in ("hosted", "upstream")
+    if hosted:
         s.desktop = SimpleNamespace(send=lambda *a, **kw: None)
-    live = s.live = ark.ArkConversation(s, RAIXIS_SEED, verified_logged_in=True)
+    live.backend = SimpleNamespace(name="raixis:fixture" if hosted else ARK_SEED, terminal_error=None)
+    attempts, stops = [], []
 
-    async def reject(*_):
-        if source == "old":
+    async def stop(*, disconnected):
+        stops.append(disconnected)
+
+    async def fail(*_):
+        attempts.append(1)
+        if route == "stale":
             if filtered:
                 live._caption_seq += 1
             else:
                 live.generation += 1
-        if source == "upstream":
-            raise UpstreamAuthError("private sample", status=502, vendor="raixis")
-        vendor = "ark" if source == "other" else "raixis"
-        status = {"no_status": None, "busy": 429}.get(source, 401)
-        error = ProviderError("private sample quoting Raixis HTTP 404", status=status, vendor=vendor)
-        if source == "in_band":
+        if route == "pending":
+            live.confirmation = object()
+        error_type = UpstreamAuthError if route == "upstream" else ProviderError
+        error = error_type(
+            "sample quoting HTTP 418", status=status, vendor="raixis" if hosted or route == "mismatch" else None
+        )
+        if route == "stream":
             error.stream_output = False
         raise error
 
-    monkeypatch.setattr(ark, "recognize", reject)
+    monkeypatch.setattr(ark, "recognize", fail)
+    monkeypatch.setattr(s, "live_stop", stop)
 
     async def run():
         live.scope = live._scope()
@@ -340,20 +313,21 @@ def test_gateway_speech_status_is_scoped_to_the_current_phrase(session, monkeypa
             ready = asyncio.get_running_loop().create_future()
             ready.set_result(None)
             await live._finish(live.generation, ready, WORD)
+        assert attempts == [1]
         assert not s.job and not events(s, "computer.commands") and not events(s, "live.transcript")
-        if source == "old":
-            assert not events(s, "error")
-            return
-        fallback = (
-            "语音核对失败，未提交此句。" if filtered else "Doubao Live could not process that request. Try again."
-        )
-        expected = {
-            "account": "请检查锐识账号登录和实时语音权限",
-            "legacy": "请检查锐识账号登录和实时语音权限",
-            "upstream": "锐识上游语音服务认证失败，请稍后重试。",
-            "busy": "锐识实时请求过于频繁，请稍后重试。",
-        }
-        assert events(s, "error") == [{"code": "audio", "message": expected.get(source, fallback)}]
+        errs = events(s, "error")
+        if status in (401, 402, 403):
+            code = {401: "auth_expired", 402: "insufficient_credits", 403: "audio"}[status]
+            assert stops == [True] and notice in live.backend.terminal_error
+            assert errs == [{"code": code, "message": live.backend.terminal_error}]
+        elif route in ("stale", "pending"):
+            assert not errs and not stops
+        else:
+            fallback = (
+                "语音核对失败，未提交此句。" if filtered else "Doubao Live could not process that request. Try again."
+            )
+            assert not stops
+            assert errs == [{"code": "audio", "message": notice or fallback}]
 
     asyncio.run(run())
 
@@ -1470,5 +1444,45 @@ def test_voice_proposal_needs_current_card_and_client_reply(session, monkeypatch
                 assert not proposals()
             assert s.job is job and bool(events(s, "computer.commands")) == (not withdraw)
             await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "status,expected",
+    [
+        (402, "积分不足"),
+        (401, "登录已过期"),
+        (403, "语音权限"),
+    ],
+)
+@pytest.mark.parametrize("with_mic_filter", [False, True])
+def test_ark_live_stops_listening_with_chinese_reason_on_401_402_403(
+    session, monkeypatch, status, expected, with_mic_filter
+):
+    from freefall.providers.base import ProviderError
+
+    async def run():
+        s = session
+
+        async def fail_recognize(*_args, **_kwargs):
+            raise ProviderError(f"Raixis HTTP {status}", status=status, vendor="raixis")
+
+        monkeypatch.setattr(ark, "recognize", fail_recognize)
+        await s.live_start(ARK_SEED)
+        agent = s.live
+        assert agent is not None
+        if with_mic_filter:
+            agent.microphone = SimpleNamespace(process=lambda pcm: pcm)
+        microphone(s)
+        async with asyncio.timeout(2):
+            while s.live is not None:
+                await asyncio.sleep(0.01)
+        errs = events(s, "error")
+        states = events(s, "live.state")
+        assert errs and expected in errs[-1]["message"]
+        assert states and states[-1]["on"] is False
+        assert expected in (states[-1].get("error") or "")
+        await s.close()
 
     asyncio.run(run())

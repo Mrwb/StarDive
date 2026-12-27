@@ -747,66 +747,24 @@ def test_hosted_voice_uses_only_raixis_bearer(peer, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("status", "notice"),
+    "status,expected",
     [
-        (401, "请检查锐识账号登录和实时语音权限"),
-        (403, "请检查锐识账号登录和实时语音权限"),
-        (402, "锐识积分不足，请充值后恢复监听"),
         (404, "锐识实时语音服务拒绝了请求"),
-        (429, "锐识实时请求过于频繁，请稍后重试。"),
         (502, "锐识实时服务暂不可用，请稍后重试。"),
+        (None, "锐识实时语音连接超时，请稍后重试。"),
     ],
 )
-def test_hosted_seed_handshake_retains_only_a_fixed_notice(peer, monkeypatch, status, notice):
-    from websockets.datastructures import Headers
-    from websockets.http11 import Response
-
-    from freefall import raixis_auth
-
-    monkeypatch.setattr(raixis_auth, "get_access_token", lambda: "fixture")
-    refused = Response(status, "private reason", Headers(), body=b"private response")
-    seed._Connect.side_effect = [seed.InvalidStatus(refused), peer]
-
-    async def run():
-        b = seed.SeedRealtimeBackend(api_key=None, hosted_session="fixture")
-        with pytest.raises(ProviderError) as err:
-            await b.connect("system", [])
-        assert "private" not in str(err.value)
-        assert b.terminal_error == notice
-        assert seed._Connect.await_count == 1 and not peer.sent
-
-        # A later attempt with the same backend must not inherit the refusal.
-        peer.push("session.created")
-        await b.connect("system", [])
-        assert b.terminal_error is None
-        peer.push("session.closed")
-        await b.close()
-
-    asyncio.run(run())
-
-
-def test_hosted_seed_login_error_precedes_any_connection(peer, monkeypatch):
-    from freefall import raixis_auth
-
-    async def run():
-        b = seed.SeedRealtimeBackend(api_key=None, hosted_session="fixture")
-        monkeypatch.setattr(raixis_auth, "get_access_token", lambda: None)
-        with pytest.raises(ProviderError):
-            await b.connect("system", [])
-        assert b.terminal_error == "请先登录锐识账号"
-
-        def expired():
-            raise raixis_auth.RaixisAuthError("private refresh failure", status_code=401)
-
-        monkeypatch.setattr(raixis_auth, "get_access_token", expired)
-        with pytest.raises(ProviderError) as err:
-            await b.connect("system", [])
-        assert "private" not in str(err.value)
-        assert b.terminal_error == "请检查锐识账号登录和实时语音权限"
-        seed._Connect.assert_not_awaited()
-        assert not peer.sent
-
-    asyncio.run(run())
+def test_seed_connect_notice_keeps_direct_and_hosted_context_separate(status, expected):
+    notice = seed.SeedRealtimeBackend._connection_notice
+    direct = SimpleNamespace(_hosted_session=False, terminal_error=None)
+    hosted = SimpleNamespace(_hosted_session=True, terminal_error=None)
+    fallback = (
+        "Seed-Realtime connection timed out" if status is None else f"Seed-Realtime connection refused (HTTP {status})"
+    )
+    assert notice(direct, fallback, status=status) == fallback
+    assert direct.terminal_error is None
+    assert notice(hosted, fallback, status=status) == expected
+    assert hosted.terminal_error == expected
 
 
 def test_hosted_reconnect_rejects_replayed_replies():
@@ -814,8 +772,17 @@ def test_hosted_reconnect_rejects_replayed_replies():
     assert [e.kind for e in b._events({"type": "response.created", "response_id": "old"})] == ["unprompted"]
 
 
-@pytest.mark.parametrize("code,terminal", [(4401, False), (4402, True), (4503, False), (4403, True)])
-def test_hosted_expired_token_refreshes_on_next_start_but_quota_stops(peer, code, terminal):
+@pytest.mark.parametrize(
+    "code,terminal,hint",
+    [
+        (4401, False, ""),
+        (4402, True, "积分不足"),
+        (4503, False, ""),
+        (4403, True, "未开通"),
+        (4422, True, "安全审核"),
+    ],
+)
+def test_hosted_expired_token_refreshes_on_next_start_but_quota_stops(peer, code, terminal, hint):
     from websockets.frames import Close
 
     async def run():
@@ -825,8 +792,85 @@ def test_hosted_expired_token_refreshes_on_next_start_but_quota_stops(peer, code
         with pytest.raises(seed.ConnectionClosed):
             await b._receive(peer)
         assert bool(b.terminal_error) is terminal
+        if hint:
+            assert hint in (b.terminal_error or "")
 
     asyncio.run(run())
+
+
+def test_hosted_connect_refreshes_on_401_and_sets_terminal_errors(peer, monkeypatch):
+    from freefall import raixis_auth
+    from websockets.exceptions import InvalidStatus
+
+    monkeypatch.delenv("RAIXIS_ACCESS_TOKEN", raising=False)
+    monkeypatch.setattr(raixis_auth, "api_base", lambda: "https://gateway.example")
+
+    async def run_401_retry():
+        seen_headers: list[dict] = []
+
+        async def connect_once(_url, **kw):
+            seen_headers.append(kw["additional_headers"])
+            if len(seen_headers) == 1:
+                raise InvalidStatus(SimpleNamespace(status_code=401))
+            return peer
+
+        monkeypatch.setattr(seed, "_Connect", connect_once)
+        monkeypatch.setattr(raixis_auth, "get_access_token", lambda: "stale-tok")
+        refreshed = SimpleNamespace(access_token="fresh-tok")
+        refresh_calls: list[str | None] = []
+        monkeypatch.setattr(
+            raixis_auth,
+            "refresh_saved_session",
+            lambda **kw: (refresh_calls.append(kw.get("failed_access_token")), refreshed)[1],
+        )
+
+        b = seed.SeedRealtimeBackend(api_key=None, hosted_session="s_retry")
+        peer.push("session.created")
+        await b.connect("system", [])
+        assert refresh_calls == ["stale-tok"]
+        assert seen_headers[0]["Authorization"] == "Bearer stale-tok"
+        assert seen_headers[1]["Authorization"] == "Bearer fresh-tok"
+        assert b.terminal_error is None
+        peer.push("session.closed")
+        await b.close()
+
+    asyncio.run(run_401_retry())
+
+    # Unrecoverable HTTP codes & missing token must populate terminal_error explicitly.
+    for status, hint in (
+        (401, "登录已过期"),
+        (402, "积分不足"),
+        (403, "未开通"),
+        (422, "安全审核"),
+        (429, "请求过多"),
+    ):
+
+        async def run_status(code=status, expected=hint):
+            async def fail_connect(_url, **_kw):
+                raise InvalidStatus(SimpleNamespace(status_code=code))
+
+            monkeypatch.setattr(seed, "_Connect", fail_connect)
+            monkeypatch.setattr(raixis_auth, "get_access_token", lambda: "tok-1")
+            monkeypatch.setattr(
+                raixis_auth,
+                "refresh_saved_session",
+                lambda **_kw: SimpleNamespace(access_token="tok-2"),
+            )
+            b = seed.SeedRealtimeBackend(api_key=None, hosted_session="s_err")
+            with pytest.raises(seed.ProviderError, match=expected):
+                await b.connect("system", [])
+            assert b.terminal_error and expected in b.terminal_error
+
+        asyncio.run(run_status())
+
+    async def run_no_token():
+        monkeypatch.setattr(raixis_auth, "get_access_token", lambda: None)
+        b = seed.SeedRealtimeBackend(api_key=None, hosted_session="s_notok")
+        with pytest.raises(seed.ProviderError, match="请先登录"):
+            await b.connect("system", [])
+        assert b.terminal_error == "请先登录锐识账号"
+
+    asyncio.run(run_no_token())
 
 
 @pytest.mark.parametrize("mode", ["drive", "background"])

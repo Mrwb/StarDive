@@ -342,7 +342,13 @@ class ArkConversation:
         try:
             return await recognize(self.backend, pcm, self.rate)
         except ProviderError as exc:
-            if exc.stream_output is not None or type(exc.status) is not int or not 400 <= exc.status < 600:
+            # Keep the established stop/error path for account and billing failures.
+            if (
+                exc.stream_output is not None
+                or type(exc.status) is not int
+                or not 400 <= exc.status < 600
+                or exc.status in (401, 402, 403)
+            ):
                 raise
             # The direct Ark adapter keeps the HTTP status but may omit the vendor.
             # Never infer it from an error body or an in-stream error code.
@@ -474,6 +480,28 @@ class ArkConversation:
         if self._candidate is None and not self._pending_phrases:
             self._listening.set()
 
+    def _terminal_provider_message(self, exc: ProviderError) -> str | None:
+        if exc.status not in (401, 402, 403):
+            return None
+        is_raixis = isinstance(self.backend, RaixisProvider) or getattr(exc, "vendor", None) == "raixis"
+        if exc.status == 402:
+            return (
+                "锐识积分不足，请充值后恢复监听。" if is_raixis else "方舟账户余额不足（HTTP 402），请充值后恢复监听。"
+            )
+        if exc.status == 401:
+            return "锐识登录已过期，请重新登录。" if is_raixis else "方舟鉴权失败（HTTP 401），请检查 API 密钥。"
+        return "锐识账号暂无语音权限，请检查账号状态。" if is_raixis else "方舟拒绝访问（HTTP 403），请检查模型权限。"
+
+    async def _stop_on_terminal_provider_error(self, exc: ProviderError) -> bool:
+        msg = self._terminal_provider_message(exc)
+        if msg is None:
+            return False
+        self.backend.terminal_error = msg
+        code = "insufficient_credits" if exc.status == 402 else ("auth_expired" if exc.status == 401 else "audio")
+        await self.s.emit("error", code=code, message=msg)
+        await self.s.live_stop(disconnected=True)
+        return True
+
     async def _check_phrase(self, origin, pcm, seq):
         # The microphone can fire on noise or the assistant's own playback.
         # Hold new dispatches, leaving any in-flight receipt and Stop alone.
@@ -523,6 +551,8 @@ class ArkConversation:
                         self._stage("understood", text)
                     self.turn = self._spawn(self._finish(self.generation, self.ready, pcm, verified=text))
         except Exception as exc:
+            if current() and isinstance(exc, ProviderError) and await self._stop_on_terminal_provider_error(exc):
+                return
             if current() and seq == self._caption_seq:
                 message = exc.notice if isinstance(exc, SpeechGatewayError) else "语音核对失败，未提交此句。"
                 await self.s.emit("error", code="audio", message=message)
@@ -644,6 +674,12 @@ class ArkConversation:
             self.job, self.task_id = s.job, s.current
             await asyncio.shield(self.job)
         except Exception as exc:
+            if (
+                self._current(generation)
+                and isinstance(exc, ProviderError)
+                and await self._stop_on_terminal_provider_error(exc)
+            ):
+                return
             if self._current(generation) and self.confirmation is None:
                 fallback = "Doubao Live could not process that request. Try again."
                 await s.emit(

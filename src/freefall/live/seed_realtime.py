@@ -479,6 +479,7 @@ class SeedRealtimeBackend:
                     4401: None if self._ws is ws else "锐识登录已过期，请重新登录",
                     4402: "锐识积分不足，请充值后恢复监听",
                     4403: "锐识实时语音未开通",
+                    4422: "本次内容未通过安全审核，请调整后重试",
                     4429: "锐识实时语音连接过多",
                     4510: "锐识实时语音服务拒绝了请求",
                 }.get(exc.rcvd.code)
@@ -495,7 +496,17 @@ class SeedRealtimeBackend:
             raise ValueError("Cannot rebind an active or direct voice connection")
         self._hosted_session = sid
 
+    def _connection_notice(self, direct: str, *, status: int | None = None) -> str:
+        """The lazy wake loop reports terminal_error when a hosted connection ends."""
+        if not self._hosted_session:
+            return direct
+        self.terminal_error = (
+            raixis_voice_notice(status) if status is not None else "锐识实时语音连接超时，请稍后重试。"
+        )
+        return self.terminal_error
+
     async def connect(self, system: str | Callable[[], str], tools: Sequence[ToolSpec]) -> None:
+        self.terminal_error = None
         payload = {
             "type": "session.create",
             "session": {
@@ -516,19 +527,29 @@ class SeedRealtimeBackend:
             # The vendor's Python, Go and Web demos put extension next to session.
             "extension": {"video": {"frame_format": "JPEG", "frame_rate": int(self.max_fps)}},
         }
+        hosted_http_errors = {
+            401: "锐识登录已过期，请重新登录",
+            402: "锐识积分不足，请充值后恢复监听",
+            403: "锐识实时语音未开通",
+            422: "本次内容未通过安全审核，请调整后重试",
+            429: "锐识实时语音请求过多，请稍后重试",
+        }
         url = _URL
         headers = {"X-Api-Key": self._key}
+        token: str | None = None
+        can_refresh = False
         if self._hosted_session:
-            from .. import raixis_auth
+            from freefall import raixis_auth
 
             url = raixis_auth.api_base().replace("http", "ws", 1) + "/api/seeddive/v1/realtime"
-            # The lazy wake loop reports terminal_error when the session ends.
-            self.terminal_error = None
+            can_refresh = not bool(os.environ.get("RAIXIS_ACCESS_TOKEN", "").strip())
             try:
                 token = await asyncio.to_thread(raixis_auth.get_access_token)
             except raixis_auth.RaixisAuthError as exc:
-                self.terminal_error = raixis_voice_notice(exc.status_code)
-                raise ProviderError(self.terminal_error) from None
+                if exc.status_code in hosted_http_errors:
+                    self.terminal_error = hosted_http_errors[exc.status_code]
+                    raise ProviderError(self.terminal_error) from None
+                raise ProviderError("Could not connect to Seed-Realtime") from None
             if not token:
                 self.terminal_error = "请先登录锐识账号"
                 raise ProviderError(self.terminal_error)
@@ -540,14 +561,41 @@ class SeedRealtimeBackend:
         ws = None
         try:
             async with asyncio.timeout(10):
-                ws = await _Connect(
-                    url,
-                    additional_headers=headers,
-                    subprotocols=["raixis.context.v1"] if self.voice_context else None,
-                    ssl=ssl.create_default_context(cafile=certifi.where()) if url.startswith("wss:") else None,
-                    proxy=ws_proxy(url),
-                    close_timeout=2,
-                )
+                while True:
+                    try:
+                        ws = await _Connect(
+                            url,
+                            additional_headers=headers,
+                            subprotocols=["raixis.context.v1"] if self.voice_context else None,
+                            ssl=ssl.create_default_context(cafile=certifi.where()) if url.startswith("wss:") else None,
+                            proxy=ws_proxy(url),
+                            close_timeout=2,
+                        )
+                        break
+                    except InvalidStatus as exc:
+                        if self._hosted_session and exc.response.status_code == 401 and can_refresh:
+                            from freefall import raixis_auth
+
+                            can_refresh = False
+                            try:
+                                refreshed = await asyncio.to_thread(
+                                    raixis_auth.refresh_saved_session,
+                                    failed_access_token=token,
+                                )
+                            except raixis_auth.RaixisAuthError as refresh_exc:
+                                self.terminal_error = hosted_http_errors.get(
+                                    refresh_exc.status_code,
+                                    "锐识登录已过期，请重新登录",
+                                )
+                                raise ProviderError(self.terminal_error) from None
+                            token = refreshed.access_token
+                            headers = {
+                                **raixis_auth.client_headers(),
+                                "Authorization": f"Bearer {token}",
+                                "X-SeedDive-Session-Id": self._hosted_session,
+                            }
+                            continue
+                        raise
                 resume_owner = None
                 context = ""
                 if self.voice_context and getattr(ws, "subprotocol", None) == "raixis.context.v1":
@@ -595,6 +643,8 @@ class SeedRealtimeBackend:
                         break
         except VoiceContextChanged:
             raise
+        except ProviderError:
+            raise
         except InvalidStatus as exc:
             code = exc.response.status_code
             _log.warning(
@@ -602,17 +652,16 @@ class SeedRealtimeBackend:
                 bool(self._hosted_session),
                 code,
             )
-            if self._hosted_session:
-                self.terminal_error = raixis_voice_notice(code)
+            if self._hosted_session and code in hosted_http_errors:
+                self.terminal_error = hosted_http_errors[code]
                 raise ProviderError(self.terminal_error) from None
             if code in (401, 403):
                 raise ProviderError("Check your Doubao Voice API key and Seed-Realtime access") from None
-            raise ProviderError(f"Seed-Realtime connection refused (HTTP {code})") from None
+            direct = f"Seed-Realtime connection refused (HTTP {code})"
+            raise ProviderError(self._connection_notice(direct, status=code)) from None
         except TimeoutError:
             _log.warning("seed_realtime_connect_timeout hosted=%s", bool(self._hosted_session))
-            if self._hosted_session:
-                self.terminal_error = "锐识实时语音连接超时，请稍后重试。"
-            raise ProviderError("Seed-Realtime connection timed out") from None
+            raise ProviderError(self._connection_notice("Seed-Realtime connection timed out")) from None
         except Exception as exc:
             _log.warning(
                 "seed_realtime_connect_error hosted=%s exc_type=%s err=%s",
