@@ -1957,7 +1957,7 @@ function settings(){
     if(!$("obTarget").value||$("obTarget").value!==draftScope.target)return;
     Object.assign(p,draftScope,{label:$("obTarget").selectedOptions[0].text});
     save(p);closeSetup();render();
-    if(p.provider==="raixis")request("funnel",{stage:"share_selected",mode:p.mode}).catch(()=>{});
+    if(signedIn&&p.provider==="raixis")request("funnel",{stage:"share_selected",provider:p.provider,mode:p.mode}).catch(()=>{});
   };
   $("obBack").onclick=()=>setupStep(false);
   $("obClose").onclick=closeSetup;

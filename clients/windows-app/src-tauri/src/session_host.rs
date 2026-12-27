@@ -153,6 +153,7 @@ fn mark_raixis_profile_stale(profile: &Arc<Mutex<Option<RaixisProfile>>>) {
 #[derive(Debug, Clone)]
 pub struct RaixisProfile {
     pub signed: bool,
+    pub funnel_key: String,
     pub expired: bool,
     pub realtime: bool,
     pub qwen_realtime: bool,
@@ -166,6 +167,7 @@ impl Default for RaixisProfile {
     fn default() -> Self {
         Self {
             signed: false,
+            funnel_key: String::new(),
             expired: false,
             realtime: false,
             qwen_realtime: false,
@@ -181,6 +183,7 @@ impl RaixisProfile {
     pub fn from_bridge_value(v: &Value) -> Self {
         Self {
             signed: v["signed"].as_bool().unwrap_or(false),
+            funnel_key: v["funnelKey"].as_str().unwrap_or_default().to_owned(),
             expired: v["expired"].as_bool().unwrap_or(false),
             realtime: v["realtime"].as_bool().unwrap_or(false),
             qwen_realtime: v["qwenRealtime"].as_bool().unwrap_or(false),
@@ -1727,9 +1730,24 @@ fn execute_task(
         json!({"journalId": req["journalId"], "event": "status", "text": format!("正在处理 · {}", scope.description)}),
     );
 
-    if let Err(err) = session.client.capture_once() {
-        *slot = None;
-        return Err(format!("无法继续捕获所选范围：{err}"));
+    let report = |stage| {
+        crate::funnel::report(
+            app,
+            profile.as_ref(),
+            &service.provider,
+            stage,
+            req["mode"].as_str().unwrap_or("drive"),
+        );
+    };
+    report(crate::funnel::Stage::Share);
+    // Windows grants access per capture target. Do not infer permission from the scope picker.
+    match session.client.capture_once() {
+        Ok(true) => report(crate::funnel::Stage::Permissions),
+        Ok(false) => {}
+        Err(err) => {
+            *slot = None;
+            return Err(format!("无法继续捕获所选范围：{err}"));
+        }
     }
     if session.client.stopped() {
         return Err("已连续按两次 Esc 停止。".into());
@@ -1747,9 +1765,7 @@ fn execute_task(
         *slot = None;
         return Err(format!("本机执行连接中断：{err}"));
     }
-    if service.provider == "raixis" {
-        trigger_first_command_funnel(req["mode"].as_str());
-    }
+    report(crate::funnel::Stage::Command);
 
     let started = Instant::now();
     let mut pacer = FramePacer::default();
@@ -2152,9 +2168,24 @@ fn execute_live(
         voice_enabled,
     )?;
 
-    if let Err(err) = session.client.capture_once() {
-        *slot = None;
-        return Err(format!("无法继续捕获所选范围：{err}"));
+    let report = |stage| {
+        crate::funnel::report(
+            app,
+            profile.as_ref(),
+            &service.provider,
+            stage,
+            req["mode"].as_str().unwrap_or("drive"),
+        );
+    };
+    report(crate::funnel::Stage::Share);
+    // Windows grants access per capture target. Do not infer permission from the scope picker.
+    match session.client.capture_once() {
+        Ok(true) => report(crate::funnel::Stage::Permissions),
+        Ok(false) => {}
+        Err(err) => {
+            *slot = None;
+            return Err(format!("无法继续捕获所选范围：{err}"));
+        }
     }
     crate::log_bridge_note("INFO", "live_capture_ok", Some("live"), None, None);
     if session.client.stopped() {
@@ -2311,6 +2342,7 @@ fn execute_live(
                         *slot = None;
                         return Err(format!("实时文本发送失败：{err}"));
                     }
+                    report(crate::funnel::Stage::Command);
                 }
                 Ok(HostCmd::DismissInk { latest }) => {
                     let _ = if latest {
@@ -2506,6 +2538,10 @@ fn execute_live(
                         Speaker::Agent => "agent",
                     };
                     let is_final = tr.is_final == Some(true);
+                    if crate::funnel::final_voice(bridge.active.load(Ordering::Acquire), role, is_final, tr.after_reply)
+                    {
+                        report(crate::funnel::Stage::Command);
+                    }
                     let is_question = role == "agent" && tr.kind.as_deref() == Some("question");
                     let options = if is_question {
                         clean_options(tr.options.as_deref())
@@ -2537,6 +2573,9 @@ fn execute_live(
                     let _ = app.emit_to("island", "live", payload);
                 }
                 BrainEvent::LiveActivity(act) => {
+                    if crate::funnel::voice_end(act.who.as_deref(), act.active, act.manual_input) {
+                        report(crate::funnel::Stage::Command);
+                    }
                     if act.interrupted == Some(true) {
                         let _ = app.emit_to("island", "live", json!({"stream": stream_id, "kind": "interrupted"}));
                     } else if act.who.as_deref() == Some("user") && act.active == Some(false) {
@@ -2544,6 +2583,9 @@ fn execute_live(
                     }
                 }
                 BrainEvent::TaskUpdated(t) => {
+                    if let Some(stage) = crate::funnel::Stage::user_task(&t.state, t.origin.as_deref()) {
+                        report(stage);
+                    }
                     task_active = t.state == "active";
                     let _ = app.emit_to(
                         "island",
@@ -4382,92 +4424,6 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
         assert!(is_auth_or_billing_error("锐识登录已过期，请重新登录。"));
         assert!(!is_auth_or_billing_error("网络超时，请重试。"));
     }
-}
-
-static FIRST_COMMAND_FUNNEL_SENT: AtomicBool = AtomicBool::new(false);
-
-fn should_report_funnel_stage(service_home: &Path, stage: &str) -> bool {
-    let path = service_home.join(".stardive").join("funnel-state.json");
-    let Ok(text) = std::fs::read_to_string(path) else {
-        return true;
-    };
-    let Ok(Value::Array(items)) = serde_json::from_str::<Value>(&text) else {
-        return true;
-    };
-    !items.iter().any(|v| v.as_str() == Some(stage))
-}
-
-/// Non-blocking, locally deduplicated `first_command_sent` activation funnel report
-/// for tasks dispatched natively through `SessionHost`.
-fn trigger_first_command_funnel(mode: Option<&str>) {
-    if FIRST_COMMAND_FUNNEL_SENT.load(Ordering::Acquire) {
-        return;
-    }
-    let Ok(paths) = BrainRuntimePaths::discover_desktop() else {
-        return;
-    };
-    if !should_report_funnel_stage(&paths.service_home, "first_command_sent") {
-        FIRST_COMMAND_FUNNEL_SENT.store(true, Ordering::Release);
-        return;
-    }
-    if !paths.root_dir.join("brain").join("python").join("python.exe").is_file() {
-        return;
-    }
-    if FIRST_COMMAND_FUNNEL_SENT.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let mode_clean = match mode {
-        Some("drive") => Some("drive".to_string()),
-        Some("background") => Some("background".to_string()),
-        _ => None,
-    };
-    let root_dir = paths.root_dir;
-    let _ = std::thread::Builder::new()
-        .name("stardive-funnel-first-cmd".into())
-        .spawn(move || {
-            let Ok(mut cmd) = crate::launch(&root_dir, true) else {
-                return;
-            };
-            cmd.stdout(std::process::Stdio::null());
-            let Ok(mut child) = cmd.spawn() else {
-                return;
-            };
-            let payload = match mode_clean {
-                Some(m) => json!({"op": "funnel", "stage": "first_command_sent", "mode": m}),
-                None => json!({"op": "funnel", "stage": "first_command_sent"}),
-            };
-            if let Some(mut stdin) = child.stdin.take() {
-                use std::io::Write as _;
-                let _ = writeln!(stdin, "{payload}");
-                let _ = stdin.flush();
-            }
-            let _ = child.wait();
-        });
-}
-
-#[test]
-fn funnel_state_deduplicates_reported_stages() {
-    let dir = std::env::temp_dir().join(format!("stardive-funnel-dedup-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let sd = dir.join(".stardive");
-    std::fs::create_dir_all(&sd).unwrap();
-
-    assert!(should_report_funnel_stage(&dir, "first_command_sent"));
-    std::fs::write(sd.join("funnel-state.json"), r#"["share_selected"]"#).unwrap();
-    assert!(should_report_funnel_stage(&dir, "first_command_sent"));
-    assert!(!should_report_funnel_stage(&dir, "share_selected"));
-
-    std::fs::write(
-        sd.join("funnel-state.json"),
-        r#"["first_command_sent","share_selected"]"#,
-    )
-    .unwrap();
-    assert!(!should_report_funnel_stage(&dir, "first_command_sent"));
-
-    std::fs::write(sd.join("funnel-state.json"), "{corrupt").unwrap();
-    assert!(should_report_funnel_stage(&dir, "first_command_sent"));
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

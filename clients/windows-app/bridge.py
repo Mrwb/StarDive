@@ -3,6 +3,7 @@
 import base64
 import asyncio
 from collections import deque
+import hashlib
 import json
 import math
 import os
@@ -390,6 +391,7 @@ def _profile(data):
     unlock = data.get("onboarding_unlock")
     return dict(
         signed=True,
+        funnelKey=_funnel_key(data.get("email"), data.get("user_id")),
         name=data.get("display_name") or data.get("email") or "锐识",
         email=data.get("email") or "",
         realtime=qwen or data.get("realtime_available") is True,
@@ -402,80 +404,50 @@ def _profile(data):
     )
 
 
-_FUNNEL_LOCK = threading.Lock()
-_FUNNEL_REPORTED: set[str] = set()
-_FUNNEL_IN_FLIGHT: set[str] = set()
+def _funnel_key(email, user_id):
+    # Bind async work to the account that generated the event. Never persist a raw identifier.
+    identity = str(user_id or "").strip() or str(email or "").strip().lower()
+    return hashlib.sha256(identity.encode()).hexdigest() if identity else ""
 
 
-def _funnel_state_path():
-    return Path.home() / ".stardive" / "funnel-state.json"
-
-
-def _load_funnel_reported() -> set[str]:
-    path = _funnel_state_path()
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(raw, list):
-            return {s for s in raw if isinstance(s, str)}
-    except (OSError, ValueError):
-        pass
-    return set()
-
-
-def _save_funnel_reported(stages: set[str]) -> None:
-    path = _funnel_state_path()
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(sorted(stages), ensure_ascii=True), encoding="utf-8")
-    except OSError:
-        pass
-
-
-def _report_activation_funnel(
-    stage: str,
-    mode: str | None = None,
-    *,
-    wait: bool = False,
-    timeout: float = 4.0,
-) -> bool:
-    """Locally deduplicated privacy-safe activation funnel report.
-
-    When ``wait=True`` (used by the short-lived ``op == "funnel"`` request),
-    waits up to ``timeout`` seconds for the HTTP report to finish before
-    ``bridge.py`` terminates via ``os._exit(0)``.
-    """
+def _report_activation_funnel(req):
+    """Run in the native host's dedicated one-shot process, never in the task/stop slot."""
     from freefall import raixis_auth
 
-    if stage not in raixis_auth.ACTIVATION_FUNNEL_STAGES:
-        return False
-    clean_mode = mode if mode in raixis_auth.ACTIVATION_FUNNEL_MODES else None
-    with _FUNNEL_LOCK:
-        if not _FUNNEL_REPORTED:
-            _FUNNEL_REPORTED.update(_load_funnel_reported())
-        if stage in _FUNNEL_REPORTED or stage in _FUNNEL_IN_FLIGHT:
-            return stage in _FUNNEL_REPORTED
-        _FUNNEL_IN_FLIGHT.add(stage)
-
-    reported = [False]
-
-    def _worker():
-        try:
-            raixis_auth.report_activation_funnel(stage, mode=clean_mode, timeout=min(max(float(timeout), 0.5), 5.0))
-        except Exception:
-            with _FUNNEL_LOCK:
-                _FUNNEL_IN_FLIGHT.discard(stage)
-            return
-        with _FUNNEL_LOCK:
-            _FUNNEL_IN_FLIGHT.discard(stage)
-            _FUNNEL_REPORTED.add(stage)
-            _save_funnel_reported(_FUNNEL_REPORTED)
-        reported[0] = True
-
-    thread = threading.Thread(target=_worker, name=f"stardive-funnel-{stage}", daemon=True)
-    thread.start()
-    if wait:
-        thread.join(timeout=max(0.1, float(timeout)))
-    return reported[0]
+    stage, mode = req.get("stage"), req.get("mode")
+    if not isinstance(stage, str) or stage not in raixis_auth.ACTIVATION_FUNNEL_STAGES:
+        raise Failure("无效的激活漏斗阶段。")
+    if mode is not None and (not isinstance(mode, str) or mode not in raixis_auth.ACTIVATION_FUNNEL_MODES):
+        raise Failure("无效的操作模式。")
+    try:
+        store = raixis_auth.default_store()
+        session = store.load()
+        if not session:
+            return dict(ok=False)
+        key = _funnel_key(session.email, session.user_id)
+        if not key or key != req.get("accountKey"):
+            return dict(ok=False)
+        # One marker per step avoids lost updates from concurrent short-lived processes.
+        marker = Path.home() / ".stardive" / "funnel" / key / stage
+        if not marker.is_file():
+            token = raixis_auth.get_access_token(store=store, use_env_token=False, timeout=5.0)
+            current = store.load()
+            if (
+                not token
+                or not current
+                or token != current.access_token
+                or key != _funnel_key(current.email, current.user_id)
+            ):
+                return dict(ok=False)
+            result = raixis_auth.report_activation_funnel(stage, mode=mode, access_token=token, timeout=5.0)
+            if not result["ok"] or result["stage"] != stage:
+                return dict(ok=False)
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.touch()
+        return dict(ok=True, stage=stage, reported=True)
+    except Exception:
+        # A later occurrence may retry. Do not expose service or credential errors to the UI.
+        return dict(ok=False)
 
 
 def account(action, extra=b""):
@@ -1658,7 +1630,9 @@ class Task:
                         self.refusal = None
                         self.failure = ""
                         self.problem_code = None
-                        emit("live", stream=self.live_id, kind="user_turn")
+                        emit(
+                            "live", stream=self.live_id, kind="user_turn", manual_input=msg.get("manual_input") is True
+                        )
             elif event == "status" and self.live_id:
                 label = msg.get("label")
                 if label in ("Listening", "Working"):
@@ -1958,6 +1932,7 @@ class Task:
                 raise
             self.record("account_ready")
             if self.live_id:
+                emit("live_account", signed=True, funnelKey=profile.get("funnelKey", ""))
                 text = live_route(req["speech"], profile)
                 hosted = text in ("Raixis-Qwen", "Raixis-Realtime")
                 emit("live", stream=self.live_id, kind="route", hosted=hosted)
@@ -2428,13 +2403,7 @@ def run(req, extra=b""):
     if op == "diagnostic_report":
         return build_diagnostic_report(req)
     if op == "funnel":
-        from freefall import raixis_auth
-
-        stage = req.get("stage")
-        if not isinstance(stage, str) or stage not in raixis_auth.ACTIVATION_FUNNEL_STAGES:
-            raise Failure("无效的激活漏斗阶段。")
-        reported = _report_activation_funnel(stage, mode=req.get("mode"), wait=True, timeout=4.0)
-        return dict(ok=True, stage=stage, reported=reported)
+        return _report_activation_funnel(req)
     if op == "feedback_qr":
         return fetch_feedback_qr(req)
     if op == "screens":
@@ -2442,8 +2411,6 @@ def run(req, extra=b""):
     if op == "apps":
         return apps()
     if op == "task":
-        if req.get("provider", "raixis") == "raixis":
-            _report_activation_funnel("first_command_sent", mode=req.get("mode"))
         started = time.time()
         try:
             res = Task(extra).run(req)
