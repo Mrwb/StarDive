@@ -21,7 +21,7 @@ MAX_LINE_LEN = 400
 DEFAULT_LOG_LIMIT = 300
 DEFAULT_LINE_LIMIT = 400
 
-AGENTS = frozenset({"skydive", "planner", "seed"})
+AGENTS = frozenset({"stardive", "planner", "seed"})
 EVENTS = frozenset({"session_start", "step", "tool", "turn_end", "session_end", "speaker_rejected"})
 SPEAKER_REASONS = frozenset(
     {
@@ -651,9 +651,7 @@ def filter_diagnostic_log_lines(
         if in_traceback:
             if line.startswith((" ", "\t")):
                 kept.append(
-                    _scrub_diagnostic_line(
-                        line, secrets=secrets, home=home, line_limit=line_limit, redactor=redactor
-                    )
+                    _scrub_diagnostic_line(line, secrets=secrets, home=home, line_limit=line_limit, redactor=redactor)
                 )
                 continue
             in_traceback = False
