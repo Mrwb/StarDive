@@ -32,14 +32,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use freefall_client_core::backend::SampleResult;
 use freefall_client_core::backpressure::{BackpressureConfig, PrioritizedSender, PrioritizedWsTransport};
 use freefall_client_core::disclosure;
+use freefall_client_core::final_gate::RunInterrupt;
 use freefall_client_core::pacing::{Decision as PaceDecision, FramePacer, LOCAL_SAMPLE_INTERVAL};
 use freefall_client_core::privacy::{CaptureScope, TargetBinding};
 use freefall_client_core::protocol::brain::Speaker;
 use freefall_client_core::protocol::{BrainEvent, Mode, SessionCreated};
-use freefall_client_core::safety::{ConfirmPolicy, PointerTolerance};
+use freefall_client_core::safety::PointerTolerance;
 use freefall_client_core::session::{Client, ClientConfig};
 use freefall_windows::win::audio::{NativeAudioService, NativeVoicePlayer, SharedVoiceOutput};
 use freefall_windows::win::overlay::NativeOverlayService;
+use freefall_windows::win::{interrupt::InputRun, monitor::Monitor};
 use serde_json::{Value, json};
 use tauri::{AppHandle, Emitter, Manager};
 use windows::Win32::Foundation::{HLOCAL, LocalFree};
@@ -48,6 +50,7 @@ use windows::Win32::Security::Cryptography::{
 };
 
 use crate::brain_manager::{BrainFingerprint, BrainManager, BrainRuntimePaths};
+use crate::confirmation::{self, Card};
 use crate::{desktop_enum, island, journal};
 
 const RAIXIS_SEED: &str = "raixis:doubao-seed-2-2-turbo";
@@ -196,6 +199,14 @@ impl AccountState {
         }
     }
 
+    fn lookup_for_run(&mut self, expected: u64) -> Result<Option<AccountLookup>, String> {
+        self.check(expected)?;
+        if self.profile.as_ref().is_some_and(|p| p.signed) {
+            return Ok(None);
+        }
+        Ok(Some(self.begin()))
+    }
+
     fn check(&self, expected: u64) -> Result<(), String> {
         if self.revision != expected {
             return Err("账号已更改，请重新开始。".into());
@@ -231,6 +242,7 @@ impl AccountState {
 /// cloning `HostCmd`'s `cmd_tx`, so dropping `SessionHost.cmd_tx` on shutdown always closes
 /// the worker command channel cleanly without deadlocking.
 struct LiveAudioBridge {
+    run: RunInterrupt,
     stream_id: String,
     sender: PrioritizedSender,
     started: Instant,
@@ -241,7 +253,8 @@ struct LiveAudioBridge {
 
 impl LiveAudioBridge {
     fn send_20ms(&self, stream_id: &str, pcm: &[u8]) {
-        if stream_id != self.stream_id
+        if self.run.stopped()
+            || stream_id != self.stream_id
             || !self.active.load(Ordering::Acquire)
             || pcm.len() != freefall_windows::audio::LIVE_PACKET_BYTES
         {
@@ -256,18 +269,153 @@ impl LiveAudioBridge {
     }
 }
 
+type Active = Arc<Mutex<Option<Arc<Run>>>>;
+
+struct Run {
+    input: InputRun,
+    monitor: Mutex<Option<Monitor>>,
+    sender: Mutex<Option<PrioritizedSender>>,
+    wake: mpsc::Sender<Instant>,
+}
+
+impl Run {
+    fn interrupt(&self) {
+        // No window calls, socket writes or OS input on the low-level hook.
+        if self.input.token.stop() {
+            let _ = self.wake.send(Instant::now());
+        }
+    }
+
+    fn check(&self) -> Result<(), String> {
+        self.input
+            .token
+            .check()
+            .map_err(|_| "已停止。已派发的操作结果待核对。".into())
+    }
+
+    fn finish(&self, slot: &mut Option<PersistentSession>, result: Result<Value, String>) -> Result<Value, String> {
+        if self.input.token.stopped() || result.is_err() {
+            self.input.scoped(|| {
+                if self.input.token.stopped()
+                    && let Some(s) = slot.as_mut()
+                {
+                    let _ = s.client.send_user_stop();
+                }
+                slot.take();
+            });
+        }
+        self.check()?;
+        result
+    }
+
+    fn bind(self: &Arc<Self>, session: &mut PersistentSession) -> Result<(), String> {
+        let client = &mut session.client;
+        client.final_gate().bind_run(self.input.token.clone());
+        freefall_windows::win::monitor::attach_final_gate(client.final_gate(), client.started_at());
+        let weak = Arc::downgrade(self);
+        client.set_user_monitor(Box::new(move || {
+            weak.upgrade()
+                .and_then(|r| r.monitor.lock().ok()?.as_ref().map(Monitor::drain))
+                .unwrap_or_default()
+        }));
+        let mut sender = self.sender.lock().unwrap_or_else(|e| e.into_inner());
+        self.check()?;
+        session
+            .sender
+            .bind_emergency(self.input.token.clone(), client.emergency_notice())?;
+        *sender = Some(session.sender.clone());
+        Ok(())
+    }
+}
+/// Both workers exist before the task can post input. Creating a thread
+/// after revocation can delay key-up delivery, even with an idle session.
+/// Neither a blocked native release nor a blocked notification stalls the other.
+fn prepare_cleanup(
+    rx: mpsc::Receiver<Instant>,
+    token: RunInterrupt,
+    release: impl FnOnce() -> bool + Send + 'static,
+    cancel: impl FnOnce() + Send + 'static,
+) -> Result<JoinHandle<()>, String> {
+    let (notify, pending) = mpsc::channel();
+    let notifications = thread::Builder::new()
+        .name("stardive-stop-notify".into())
+        .spawn(move || {
+            if pending.recv().is_ok() {
+                cancel();
+            }
+        })
+        .map_err(|_| "无法启动停止通知线程")?;
+    thread::Builder::new()
+        .name("stardive-release".into())
+        .spawn(move || {
+            let Ok(start) = rx.recv() else { return };
+            let stopped = token.stopped();
+            if stopped {
+                let _ = notify.send(());
+            }
+            drop(notify);
+            // A normal return can also leave a partially posted chord.
+            let released = release();
+            if stopped {
+                eprintln!(
+                    "emergency release ok={released} elapsed_us={}",
+                    start.elapsed().as_micros()
+                );
+            } else if !released {
+                eprintln!("input release unverified");
+            }
+            let _ = notifications.join();
+        })
+        .map_err(|_| "无法启动安全释放线程".into())
+}
+
+/// Reserved at IPC entry, before account lookup or connecting to the brain.
+/// Keep the next run out until the previous release thread has finished.
+pub(super) struct Reservation {
+    pub(super) account_revision: Option<u64>,
+    active: Active,
+    run: Arc<Run>,
+    cleanup: Option<JoinHandle<()>>,
+}
+
+impl Reservation {
+    pub(super) fn monitor(&self, background: bool) -> Result<(), String> {
+        self.run.check()?;
+        let weak = Arc::downgrade(&self.run);
+        let monitor = Monitor::start_for_run(background, move || {
+            if let Some(run) = weak.upgrade() {
+                run.interrupt();
+            }
+        })?;
+        *self.run.monitor.lock().unwrap_or_else(|e| e.into_inner()) = Some(monitor);
+        self.run.check()
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.run.monitor.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let _ = self.run.wake.send(Instant::now());
+        if let Some(handle) = self.cleanup.take() {
+            let _ = handle.join();
+        }
+        self.active.lock().unwrap_or_else(|e| e.into_inner()).take();
+    }
+}
+
 enum HostCmd {
     RunTask {
+        run: Arc<Run>,
         app: AppHandle,
         req: Value,
         reply: mpsc::SyncSender<Result<Value, String>>,
     },
     RunLive {
+        run: Arc<Run>,
         app: AppHandle,
         req: Value,
         reply: mpsc::SyncSender<Result<Value, String>>,
     },
-    Stop,
     LiveAudio {
         stream_id: String,
         active: bool,
@@ -324,8 +472,8 @@ pub struct SessionHost {
     cmd_tx: Mutex<Option<mpsc::Sender<HostCmd>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
     worker_done: Arc<(Mutex<bool>, Condvar)>,
-    busy: Arc<AtomicBool>,
     shutdown_flag: Arc<AtomicBool>,
+    active: Active,
     live_audio: Arc<Mutex<Option<Arc<LiveAudioBridge>>>>,
     voice_player: Arc<NativeVoicePlayer>,
     voice_enabled: Arc<AtomicBool>,
@@ -334,7 +482,6 @@ pub struct SessionHost {
 
 impl SessionHost {
     pub fn new(official: bool, overlay: NativeOverlayService) -> Self {
-        let busy = Arc::new(AtomicBool::new(false));
         let shutdown_flag = Arc::new(AtomicBool::new(false));
         let worker_done = Arc::new((Mutex::new(false), Condvar::new()));
         let live_audio = Arc::new(Mutex::new(None));
@@ -343,7 +490,6 @@ impl SessionHost {
         let raixis_profile = Arc::new(Mutex::new(AccountState::default()));
 
         let (tx, rx) = mpsc::channel::<HostCmd>();
-        let busy_w = Arc::clone(&busy);
         let shutdown_w = Arc::clone(&shutdown_flag);
         let done_w = Arc::clone(&worker_done);
         let live_w = Arc::clone(&live_audio);
@@ -354,7 +500,7 @@ impl SessionHost {
         let handle = thread::Builder::new()
             .name("stardive-session-host".into())
             .spawn(move || {
-                run_session_worker(official, overlay, rx, busy_w, shutdown_w, live_w, vp_w, ve_w, prof_w);
+                run_session_worker(official, overlay, rx, shutdown_w, live_w, vp_w, ve_w, prof_w);
                 let (lock, cv) = &*done_w;
                 if let Ok(mut done) = lock.lock() {
                     *done = true;
@@ -368,8 +514,8 @@ impl SessionHost {
             cmd_tx: Mutex::new(Some(tx)),
             worker: Mutex::new(Some(handle)),
             worker_done,
-            busy,
             shutdown_flag,
+            active: Active::default(),
             live_audio,
             voice_player,
             voice_enabled,
@@ -378,7 +524,7 @@ impl SessionHost {
     }
 
     pub fn is_busy(&self) -> bool {
-        self.busy.load(Ordering::Acquire)
+        self.active.lock().map_or(true, |g| g.is_some())
     }
 
     pub fn has_live_stream(&self, stream_id: &str) -> bool {
@@ -409,9 +555,11 @@ impl SessionHost {
             .finish(lookup, profile)
     }
 
-    pub fn account_status(&self) -> Result<(u64, bool), String> {
-        let account = self.raixis_profile.lock().map_err(|_| "账号状态暂时无法确认")?;
-        Ok((account.revision, account.profile.as_ref().is_some_and(|p| p.signed)))
+    pub fn lookup_for_run(&self, expected: u64) -> Result<Option<AccountLookup>, String> {
+        self.raixis_profile
+            .lock()
+            .map_err(|_| "账号状态暂时无法确认")?
+            .lookup_for_run(expected)
     }
 
     pub fn check_account(&self, expected: u64) -> Result<(), String> {
@@ -421,69 +569,70 @@ impl SessionHost {
             .check(expected)
     }
 
-    fn try_reserve(&self, app: &AppHandle, account: Option<u64>) -> Result<bool, String> {
-        // Check and reserve under the same short admission lock used by login/logout.
-        let running = app.state::<crate::Running>();
-        let guard = running.0.lock().map_err(|_| "任务状态异常")?;
-        if guard.is_some() {
-            return Ok(false);
-        }
-        if let Some(expected) = account {
-            self.check_account(expected)?;
-        }
-        Ok(!self.busy.swap(true, Ordering::AcqRel))
-    }
-
-    /// Execute a desktop `task` request over the persistent WS session.
-    pub fn run_task(&self, app: AppHandle, req: Value, account: Option<u64>) -> Result<Value, String> {
+    pub(super) fn reserve(&self, app: AppHandle, raixis: bool) -> Result<Reservation, String> {
+        let mut active = self.active.lock().map_err(|_| "会话状态异常")?;
         if self.shutdown_flag.load(Ordering::Acquire) {
             return Err("本机桌面会话已关闭。".into());
         }
-        if !self.try_reserve(&app, account)? {
+        if active.is_some() {
             return Err("请先停止当前任务".into());
         }
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let sent = self.send_cmd(HostCmd::RunTask {
-            app,
-            req,
-            reply: reply_tx,
-        });
-        if sent.is_err() {
-            self.busy.store(false, Ordering::Release);
-            return Err("本机桌面会话不可用，请重试。".into());
-        }
-        let outcome = reply_rx.recv().unwrap_or_else(|_| Err("本机桌面会话已中断。".into()));
-        self.busy.store(false, Ordering::Release);
-        outcome
-    }
-
-    /// Execute a desktop `live` voice call over the persistent WS session.
-    pub fn run_live(&self, app: AppHandle, req: Value, account: Option<u64>) -> Result<Value, String> {
-        if self.shutdown_flag.load(Ordering::Acquire) {
-            return Err("本机桌面会话已关闭。".into());
-        }
-        let speech = match req.get("speech") {
-            None | Some(Value::Null) => "raixis-live",
-            Some(Value::String(s)) => s.as_str(),
-            Some(_) => "",
+        // A login already in progress can finish before the blocking worker starts.
+        let account_revision = if raixis {
+            Some(self.raixis_profile.lock().map_err(|_| "账号状态暂时无法确认")?.revision)
+        } else {
+            None
         };
-        validate_live_speech_mode(speech)?;
-        if !self.try_reserve(&app, account)? {
-            return Err("请先停止当前任务".into());
-        }
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let sent = self.send_cmd(HostCmd::RunLive {
-            app,
-            req,
-            reply: reply_tx,
+        let (wake, rx) = mpsc::channel();
+        let run = Arc::new(Run {
+            input: InputRun::default(),
+            monitor: Mutex::new(None),
+            sender: Mutex::new(None),
+            wake,
         });
-        if sent.is_err() {
-            self.busy.store(false, Ordering::Release);
-            return Err("本机桌面会话不可用，请重试。".into());
-        }
-        let outcome = reply_rx.recv().unwrap_or_else(|_| Err("本机桌面会话已中断。".into()));
-        self.busy.store(false, Ordering::Release);
-        outcome
+        let r = run.clone();
+        let voice = self.voice_player.clone();
+        let input = run.input.clone();
+        let cleanup = prepare_cleanup(
+            rx,
+            input.token.clone(),
+            move || input.release(),
+            move || {
+                if let Some(sender) = r.sender.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    sender.interrupt();
+                }
+                voice.flush();
+                super::cancel_local(&app);
+            },
+        )?;
+        *active = Some(run.clone());
+        Ok(Reservation {
+            account_revision,
+            active: self.active.clone(),
+            run,
+            cleanup: Some(cleanup),
+        })
+    }
+
+    pub(super) fn run(&self, reservation: &Reservation, app: AppHandle, req: Value) -> Result<Value, String> {
+        let run = reservation.run.clone();
+        run.check()?;
+        let (reply, rx) = mpsc::sync_channel(1);
+        let cmd = if req["op"] == "task" {
+            HostCmd::RunTask { app, req, reply, run }
+        } else {
+            let speech = match req.get("speech") {
+                None | Some(Value::Null) => "raixis-live",
+                Some(Value::String(s)) => s.as_str(),
+                Some(_) => "",
+            };
+            validate_live_speech_mode(speech)?;
+            HostCmd::RunLive { app, req, reply, run }
+        };
+        self.send_cmd(cmd)?;
+        let result = rx.recv().unwrap_or_else(|_| Err("本机桌面会话已中断。".into()));
+        reservation.run.check()?;
+        result
     }
 
     /// Forward one raw 20 ms (960 B) PCM16LE mic frame straight to the WS audio lane.
@@ -499,28 +648,26 @@ impl SessionHost {
         false
     }
 
-    /// Stop any active task or live call immediately (flushes WASAPI playback and
-    /// enqueues high-priority `input.nack(escape)` / `live.stop`).
-    pub fn stop_active(&self) {
-        self.voice_player.flush();
-        if let Ok(guard) = self.live_audio.lock()
-            && let Some(b) = guard.as_ref()
-        {
-            b.active.store(false, Ordering::Release);
-            b.sender.clear_pending_media();
+    /// Revoke input and any pending confirmation before the worker can process replies.
+    pub fn stop_active(&self) -> bool {
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(run) = active.as_ref() {
+            run.interrupt();
+            true
+        } else {
+            false
         }
-        let _ = self.send_cmd(HostCmd::Stop);
     }
 
     /// Mute or unmute the live microphone over the persistent WS control lane.
     pub fn set_live_audio(&self, stream_id: String, active: bool) -> Result<(), String> {
         if !active {
-            self.voice_player.flush();
             if let Ok(guard) = self.live_audio.lock()
                 && let Some(b) = guard.as_ref()
                 && b.stream_id == stream_id
             {
                 b.active.store(false, Ordering::Release);
+                self.voice_player.flush();
                 b.sender.clear_pending_media();
             }
         }
@@ -561,6 +708,7 @@ impl SessionHost {
 
     /// Close the active persistent WS session (e.g. after logout, API key update, or hotfix).
     pub fn disconnect(&self) {
+        self.stop_active();
         self.voice_player.flush();
         if let Ok(mut guard) = self.live_audio.lock() {
             *guard = None;
@@ -618,7 +766,6 @@ fn run_session_worker(
     official: bool,
     overlay: NativeOverlayService,
     rx: mpsc::Receiver<HostCmd>,
-    _busy: Arc<AtomicBool>,
     shutdown_flag: Arc<AtomicBool>,
     live_audio: Arc<Mutex<Option<Arc<LiveAudioBridge>>>>,
     voice_player: Arc<NativeVoicePlayer>,
@@ -670,16 +817,6 @@ fn run_session_worker(
                     };
                 }
             }
-            Ok(HostCmd::Stop) => {
-                if let Some(ref mut s) = session {
-                    let _ = s.client.release_input();
-                    s.client.stop_capture();
-                    if s.client.send_user_stop().is_err() {
-                        session = None;
-                    }
-                }
-                overlay.clear();
-            }
             Ok(HostCmd::MemorySync { text, enabled, clear }) => {
                 if let Some(ref mut s) = session
                     && s.client.send_memory_set(&text, enabled, clear).is_err()
@@ -704,20 +841,24 @@ fn run_session_worker(
             Ok(HostCmd::LiveAudio { .. }) | Ok(HostCmd::LiveText { .. }) | Ok(HostCmd::ConfirmDecision { .. }) => {
                 // Late control messages arriving after a run already exited are safely ignored.
             }
-            Ok(HostCmd::RunTask { app, req, reply }) => {
+            Ok(HostCmd::RunTask { run, app, req, reply }) => {
                 let started = SystemTime::now();
-                let res = execute_task(
-                    &mut session,
-                    official,
-                    &overlay,
-                    &app,
-                    &req,
-                    &rx,
-                    &shutdown_flag,
-                    &voice_player,
-                    &voice_enabled,
-                    &raixis_profile,
-                );
+                let res = run.input.scoped(|| {
+                    execute_task(
+                        &run,
+                        &mut session,
+                        official,
+                        &overlay,
+                        &app,
+                        &req,
+                        &rx,
+                        &shutdown_flag,
+                        &voice_player,
+                        &voice_enabled,
+                        &raixis_profile,
+                    )
+                });
+                let res = run.finish(&mut session, res);
                 if let Some(ref mut s) = session {
                     s.client.stop_capture();
                 }
@@ -752,20 +893,24 @@ fn run_session_worker(
                     break;
                 }
             }
-            Ok(HostCmd::RunLive { app, req, reply }) => {
-                let res = execute_live(
-                    &mut session,
-                    official,
-                    &overlay,
-                    &app,
-                    &req,
-                    &rx,
-                    &shutdown_flag,
-                    &live_audio,
-                    &voice_player,
-                    &voice_enabled,
-                    &raixis_profile,
-                );
+            Ok(HostCmd::RunLive { run, app, req, reply }) => {
+                let res = run.input.scoped(|| {
+                    execute_live(
+                        &run,
+                        &mut session,
+                        official,
+                        &overlay,
+                        &app,
+                        &req,
+                        &rx,
+                        &shutdown_flag,
+                        &live_audio,
+                        &voice_player,
+                        &voice_enabled,
+                        &raixis_profile,
+                    )
+                });
+                let res = run.finish(&mut session, res);
                 if let Some(ref mut s) = session {
                     s.client.stop_capture();
                 }
@@ -773,7 +918,7 @@ fn run_session_worker(
                 if let Ok(mut g) = live_audio.lock() {
                     *g = None;
                 }
-                app.state::<NativeAudioService>().stop(None);
+                app.state::<NativeAudioService>().interrupt();
                 voice_player.flush();
                 let _ = app.emit_to("main", "memory-changed", ());
                 let _ = reply.send(res);
@@ -786,7 +931,9 @@ fn run_session_worker(
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 // Idle keepalive: drain pings or detect disconnected resident Brain cleanly.
                 if session.as_mut().is_some_and(|s| {
-                    s.sender.is_closed() || s.sender.fatal_error().is_some() || s.client.pump(Duration::ZERO).is_err()
+                    // There is no active generation. Never execute a late
+                    // command or replay voice while keeping the socket warm.
+                    s.sender.is_closed() || s.sender.fatal_error().is_some() || s.client.discard_idle().is_err()
                 }) {
                     session = None;
                 }
@@ -815,6 +962,7 @@ struct ResolvedScope {
 
 #[allow(clippy::too_many_arguments)]
 fn ensure_connected_session<'a>(
+    run: &Arc<Run>,
     slot: &'a mut Option<PersistentSession>,
     official: bool,
     overlay: &NativeOverlayService,
@@ -825,16 +973,18 @@ fn ensure_connected_session<'a>(
     voice_player: &Arc<NativeVoicePlayer>,
     voice_enabled: &Arc<AtomicBool>,
 ) -> Result<(&'a mut PersistentSession, ResolvedScope), String> {
+    run.check()?;
     if shutdown_flag.load(Ordering::Acquire) {
         return Err("已停止。".into());
     }
     let mode_str = req["mode"].as_str().unwrap_or("drive");
     let mode = Mode::parse(mode_str).ok_or_else(|| "请检查操作模式。".to_string())?;
-    let confirm_risky = req["confirmRisky"].as_bool().unwrap_or(true);
+    let confirm_risky = confirmation::enabled(req);
     let tolerance_str = req["tolerance"].as_str().unwrap_or("standard").to_string();
     let pointer_visual = req["pointer"].as_bool().unwrap_or(true);
 
     let scope = resolve_scope(req, mode)?;
+    run.check()?;
     if mode == Mode::Drive {
         // Dispatch window style update onto the UI thread instead of calling
         // synchronous cross-thread `SetWindowPos` from the worker thread (avoids AB-BA deadlock).
@@ -845,6 +995,7 @@ fn ensure_connected_session<'a>(
             }
         });
         if let Some(required_pid) = island::restore_target_pid(req) {
+            run.check()?;
             app.state::<island::FocusTracker>().restore_external_focus(required_pid);
         }
     }
@@ -870,7 +1021,10 @@ fn ensure_connected_session<'a>(
         }
     }
 
-    let _ = app.emit("progress", json!({"event": "status", "text": "正在连接本机服务"}));
+    let _ = app.emit(
+        "progress",
+        json!({"journalId": req["journalId"], "event": "status", "text": "正在连接本机服务"}),
+    );
     let endpoint = app
         .state::<BrainManager>()
         .ensure_running_with_keys(fp, &service.keys)?;
@@ -886,6 +1040,7 @@ fn ensure_connected_session<'a>(
         return Err("已停止。".into());
     }
 
+    run.check()?;
     let desired_key = SessionKey {
         brain_pid: endpoint.pid,
         ws_url: endpoint.ws_url.clone(),
@@ -924,17 +1079,16 @@ fn ensure_connected_session<'a>(
             freefall_windows::win::catalog::prewarm_async();
         }
 
-        let monitor = freefall_windows::win::monitor::Monitor::start()?;
+        run.check()?;
         let transport =
             PrioritizedWsTransport::connect(&endpoint.ws_url, CONNECT_TIMEOUT, BackpressureConfig::default())?;
+        run.check()?;
         let sender = transport.sender();
 
         let mut cfg = ClientConfig::new(freefall_windows::CLIENT_NAME);
         cfg.mode = mode;
         cfg.scope = scope.capture_scope(backends.capture.selected_display())?;
-        cfg.confirm = ConfirmPolicy::Defer;
-        cfg.confirm_risky = confirm_risky;
-        cfg.confirmations = Some(confirm_risky);
+        confirmation::configure(&mut cfg, confirm_risky);
         cfg.advertise_live = true;
         cfg.advertise_ui_surface = true;
         cfg.advertise_ui_pinned = true;
@@ -942,6 +1096,7 @@ fn ensure_connected_session<'a>(
         cfg.owner_token = Some(endpoint.owner_token.clone());
 
         let mut client = Client::new(cfg, transport, backends);
+        client.final_gate().bind_run(run.input.token.clone());
         client.set_voice_output(Box::new(SharedVoiceOutput::new(
             Arc::clone(voice_player),
             Arc::clone(voice_enabled),
@@ -953,11 +1108,11 @@ fn ensure_connected_session<'a>(
                 _ => PointerTolerance::Standard,
             });
         }
-        client.set_user_monitor(Box::new(move || monitor.drain_with_status().0));
 
         // Bidirectional owner_nonce / owner_proof HMAC-SHA256 handshake (cancels probe EXE).
         crate::log_bridge_note("INFO", "session_ws_connected", None, None, None);
         let created = client.start(CONNECT_TIMEOUT)?;
+        run.check()?;
         crate::log_bridge_note("INFO", "session_created", None, None, None);
         verify_disclosure(&created, service)?;
 
@@ -966,6 +1121,7 @@ fn ensure_connected_session<'a>(
             && matches!(service.provider.as_str(), "raixis" | "ark")
             && let Ok(mem) = load_dpapi_memory(&paths.service_home, &service.provider)
         {
+            run.check()?;
             if mem.enabled {
                 let _ = client.send_memory_set(&mem.format_context(), Some(true), None);
             } else {
@@ -983,11 +1139,15 @@ fn ensure_connected_session<'a>(
         });
     }
 
-    Ok((slot.as_mut().expect("session just initialized"), scope))
+    let session = slot.as_mut().expect("session just initialized");
+    session.client.reset_stopped_for_new_run();
+    run.bind(session)?;
+    Ok((session, scope))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn execute_task(
+    run: &Arc<Run>,
     slot: &mut Option<PersistentSession>,
     official: bool,
     overlay: &NativeOverlayService,
@@ -1020,6 +1180,7 @@ fn execute_task(
     };
 
     let (session, scope) = ensure_connected_session(
+        run,
         slot,
         official,
         overlay,
@@ -1030,11 +1191,10 @@ fn execute_task(
         voice_player,
         voice_enabled,
     )?;
-    session.client.reset_stopped_for_new_run();
 
     let _ = app.emit(
         "progress",
-        json!({"event": "status", "text": format!("正在处理 · {}", scope.description)}),
+        json!({"journalId": req["journalId"], "event": "status", "text": format!("正在处理 · {}", scope.description)}),
     );
 
     if let Err(err) = session.client.capture_once() {
@@ -1052,6 +1212,7 @@ fn execute_task(
     };
     let live_text = live_provider.is_some();
 
+    run.check()?;
     if let Err(err) = session.client.send_text_with_live_provider(&text, live_provider) {
         *slot = None;
         return Err(format!("本机执行连接中断：{err}"));
@@ -1071,9 +1232,10 @@ fn execute_task(
     let mut busy_seen = false;
     let mut last_error: Option<String> = None;
     let mut drop_session = false;
-    let mut pending_confirm: Option<(String, Instant)> = None;
+    let mut pending_confirm: Option<Card> = None;
 
     let outcome: Result<(), String> = loop {
+        run.check()?;
         if shutdown_flag.load(Ordering::Acquire) {
             fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
             let _ = session.client.send_user_stop();
@@ -1086,30 +1248,12 @@ fn execute_task(
             break Err("任务超时，操作结果待核对。".into());
         }
 
-        // Enforce strict Rust-side fail-closed confirmation timeout.
-        if let Some((ref cid, deadline)) = pending_confirm
-            && (Instant::now() >= deadline || (cid.starts_with("local-") && !session.client.review_active(cid)))
-        {
-            let expired_id = cid.clone();
-            pending_confirm = None;
-            freefall_windows::win::monitor::set_confirm_window(0);
-            let _ = app.emit_to("island", "confirm_dismiss", json!({"confirmId": expired_id}));
-            if let Err(err) = session.client.send_confirm_reply(&expired_id, false) {
-                drop_session = true;
-                break Err(format!("确认超时回传失败：{err}"));
-            }
-        }
-
+        let mut decision = None;
         // Drain urgent host commands without blocking.
         let mut stop_err: Option<String> = None;
         loop {
+            run.check()?;
             match rx.try_recv() {
-                Ok(HostCmd::Stop) => {
-                    fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
-                    let _ = session.client.send_user_stop();
-                    stop_err = Some("已停止。".into());
-                    break;
-                }
                 Ok(HostCmd::DismissInk { latest }) => {
                     let _ = if latest {
                         session.client.dismiss_latest()
@@ -1118,18 +1262,8 @@ fn execute_task(
                     };
                 }
                 Ok(HostCmd::ConfirmDecision { confirm_id, approved }) => {
-                    let valid = pending_confirm
-                        .as_ref()
-                        .is_some_and(|(cid, dl)| cid == &confirm_id && Instant::now() < *dl);
-                    if valid {
-                        pending_confirm = None;
-                        freefall_windows::win::monitor::set_confirm_window(0);
-                        let _ = app.emit_to("island", "confirm_dismiss", json!({"confirmId": confirm_id}));
-                        if let Err(err) = session.client.send_confirm_reply(&confirm_id, approved) {
-                            drop_session = true;
-                            stop_err = Some(format!("确认回传失败：{err}"));
-                            break;
-                        }
+                    if pending_confirm.as_ref().is_some_and(|c| c.id == confirm_id) {
+                        decision.get_or_insert((confirm_id, approved));
                     }
                 }
                 Ok(HostCmd::MemorySync {
@@ -1181,6 +1315,12 @@ fn execute_task(
             break Err("已连续按两次 Esc 停止。".into());
         }
 
+        // Process Stop and physical takeover before acting on a queued click.
+        if let Err(err) = poll_confirmation(app, &mut session.client, &mut pending_confirm, decision) {
+            let _ = session.client.release_input();
+            *slot = None;
+            return Err(format!("确认回传失败：{err}"));
+        }
         let now = Instant::now();
         let mut wait = LOCAL_SAMPLE_INTERVAL
             .saturating_sub(now.saturating_duration_since(last_sample))
@@ -1189,6 +1329,9 @@ fn execute_task(
             wait = wait.min(due);
         }
 
+        if let Some(card) = &pending_confirm {
+            wait = wait.min(card.deadline.saturating_duration_since(now));
+        }
         let prev_results = session.client.results.len();
         let ev = match session.client.pump(wait) {
             Ok(ev) => ev,
@@ -1205,6 +1348,9 @@ fn execute_task(
         }
 
         if let Some(ref event) = ev {
+            if confirmation::invalidates_card(event) {
+                fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+            }
             match event {
                 BrainEvent::UiSurface(surface) => {
                     let target = if surface.lifecycle == "pinned" || surface.placement == "corner_pill" {
@@ -1229,7 +1375,7 @@ fn execute_task(
                     answers.push(s.text.clone());
                     let _ = app.emit(
                         "progress",
-                        json!({"event": "answer", "text": s.text, "question": is_q, "options": question_options}),
+                        json!({"journalId": req["journalId"], "event": "answer", "text": s.text, "question": is_q, "options": question_options}),
                     );
                 }
                 BrainEvent::LiveTranscript(tr) if tr.role == Speaker::Agent && tr.is_final == Some(true) => {
@@ -1240,7 +1386,10 @@ fn execute_task(
                     }
                     if !tr.text.trim().is_empty() {
                         answers.push(tr.text.clone());
-                        let _ = app.emit("progress", json!({"event": "answer", "text": tr.text}));
+                        let _ = app.emit(
+                            "progress",
+                            json!({"journalId": req["journalId"], "event": "answer", "text": tr.text}),
+                        );
                     }
                 }
                 BrainEvent::ConfirmRequest(r) => {
@@ -1248,10 +1397,10 @@ fn execute_task(
                         app,
                         &mut session.client,
                         &mut pending_confirm,
+                        &req["journalId"],
                         &scope.description,
-                        &r.confirm_id,
-                        &r.summary,
-                        r.countdown_s,
+                        r,
+                        confirmation::task_limit(req),
                     );
                 }
                 BrainEvent::Error(e) => {
@@ -1261,7 +1410,10 @@ fn execute_task(
                     }
                 }
                 BrainEvent::Label(l) => {
-                    let _ = app.emit("progress", json!({"event": "status", "text": label_cn(&l.label)}));
+                    let _ = app.emit(
+                        "progress",
+                        json!({"journalId": req["journalId"], "event": "status", "text": label_cn(&l.label)}),
+                    );
                     if l.label == "Paused" {
                         let was_busy = std::mem::take(&mut busy_seen);
                         if live_text && task_state.is_none() {
@@ -1339,9 +1491,8 @@ fn execute_task(
     if let Some(ref mut s) = *slot {
         fail_closed_confirm(app, &mut s.client, &mut pending_confirm);
         let _ = s.client.release_input();
-    } else if let Some((cid, _)) = pending_confirm.take() {
-        freefall_windows::win::monitor::set_confirm_window(0);
-        let _ = app.emit_to("island", "confirm_dismiss", json!({"confirmId": cid}));
+    } else if let Some(card) = pending_confirm.take() {
+        dismiss_card(app, &card, false);
     }
     if drop_session {
         *slot = None;
@@ -1381,6 +1532,7 @@ fn execute_task(
 
 #[allow(clippy::too_many_arguments)]
 fn execute_live(
+    run: &Arc<Run>,
     slot: &mut Option<PersistentSession>,
     official: bool,
     overlay: &NativeOverlayService,
@@ -1440,6 +1592,7 @@ fn execute_live(
 
     let service = resolve_service(req, official)?;
     let (session, scope) = ensure_connected_session(
+        run,
         slot,
         official,
         overlay,
@@ -1450,7 +1603,6 @@ fn execute_live(
         voice_player,
         voice_enabled,
     )?;
-    session.client.reset_stopped_for_new_run();
 
     if let Err(err) = session.client.capture_once() {
         *slot = None;
@@ -1465,6 +1617,7 @@ fn execute_live(
     // with a dedicated per-run error channel decoupled from `HostCmd`.
     let (audio_err_tx, audio_err_rx) = mpsc::sync_channel::<String>(1);
     let bridge = Arc::new(LiveAudioBridge {
+        run: run.input.token.clone(),
         stream_id: stream_id.clone(),
         sender: session.sender.clone(),
         started: session.client.started_at(),
@@ -1476,9 +1629,11 @@ fn execute_live(
         *g = Some(Arc::clone(&bridge));
     }
 
-    let _ = app.emit("progress", json!({"event": "status", "text": "正在启动语音"}));
-    // Drain any stray idle events before starting a new live turn.
-    while let Ok(Some(_)) = session.client.pump(Duration::ZERO) {}
+    run.check()?;
+    let _ = app.emit(
+        "progress",
+        json!({"journalId": req["journalId"], "event": "status", "text": "正在启动语音"}),
+    );
     if let Err(err) = session.client.start_live(Some(live_provider), speak_voice) {
         *slot = None;
         return Err(format!("实时语音启动失败：{err}"));
@@ -1500,10 +1655,12 @@ fn execute_live(
     let mut ended_muted = false;
     let live_max = freefall_client_core::runner::live_max_duration();
     let mut hit_limit = false;
-    let mut pending_confirm: Option<(String, Instant)> = None;
+    let mut pending_confirm: Option<Card> = None;
     let mut card_audio_floor = u32::MAX;
+    let mut spoken_answer = None;
 
     loop {
+        run.check()?;
         if shutdown_flag.load(Ordering::Acquire) {
             bridge.active.store(false, Ordering::Release);
             fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
@@ -1536,34 +1693,12 @@ fn execute_live(
             break;
         }
 
-        // Enforce strict Rust-side fail-closed confirmation timeout.
-        if let Some((ref cid, deadline)) = pending_confirm
-            && (Instant::now() >= deadline || (cid.starts_with("local-") && !session.client.review_active(cid)))
-        {
-            let expired_id = cid.clone();
-            pending_confirm = None;
-            freefall_windows::win::monitor::set_confirm_window(0);
-            let _ = app.emit_to("island", "confirm_dismiss", json!({"confirmId": expired_id}));
-            if let Err(err) = session.client.send_confirm_reply(&expired_id, false) {
-                let _ = session.client.release_input();
-                *slot = None;
-                return Err(format!("确认超时回传失败：{err}"));
-            }
-        }
-
-        // Process urgent host commands (`Stop`, `LiveAudio`, `LiveText`, `ConfirmDecision`, `MemorySync`).
+        let mut decision = spoken_answer.take();
+        // Process urgent host commands (`LiveAudio`, `LiveText`, `ConfirmDecision`, `MemorySync`).
         let mut stop_now = false;
         loop {
+            run.check()?;
             match rx.try_recv() {
-                Ok(HostCmd::Stop) => {
-                    bridge.active.store(false, Ordering::Release);
-                    fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
-                    let _ = session.client.stop_live(false);
-                    let _ = session.client.send_user_stop();
-                    need_stop_drain = true;
-                    stop_now = true;
-                    break;
-                }
                 Ok(HostCmd::LiveAudio { stream_id: sid, active }) if sid == stream_id => {
                     if !active {
                         muted = true;
@@ -1617,8 +1752,8 @@ fn execute_live(
                     }
                 }
                 Ok(HostCmd::LiveText { stream_id: sid, text }) if sid == stream_id => {
+                    fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
                     if let Err(err) = session.client.send_text(&text) {
-                        fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
                         let _ = session.client.release_input();
                         *slot = None;
                         return Err(format!("实时文本发送失败：{err}"));
@@ -1632,18 +1767,8 @@ fn execute_live(
                     };
                 }
                 Ok(HostCmd::ConfirmDecision { confirm_id, approved }) => {
-                    let valid = pending_confirm
-                        .as_ref()
-                        .is_some_and(|(cid, dl)| cid == &confirm_id && Instant::now() < *dl);
-                    if valid {
-                        pending_confirm = None;
-                        freefall_windows::win::monitor::set_confirm_window(0);
-                        let _ = app.emit_to("island", "confirm_dismiss", json!({"confirmId": confirm_id}));
-                        if let Err(err) = session.client.send_confirm_reply(&confirm_id, approved) {
-                            let _ = session.client.release_input();
-                            *slot = None;
-                            return Err(format!("确认回传失败：{err}"));
-                        }
+                    if pending_confirm.as_ref().is_some_and(|c| c.id == confirm_id) {
+                        decision.get_or_insert((confirm_id, approved));
                     }
                 }
                 Ok(HostCmd::MemorySync {
@@ -1703,6 +1828,12 @@ fn execute_live(
             return Err("已连续按两次 Esc 停止。".into());
         }
 
+        // Process Stop and physical takeover before acting on a queued click.
+        if let Err(err) = poll_confirmation(app, &mut session.client, &mut pending_confirm, decision) {
+            let _ = session.client.release_input();
+            *slot = None;
+            return Err(format!("确认回传失败：{err}"));
+        }
         let now = Instant::now();
         let mut wait = LOCAL_SAMPLE_INTERVAL
             .saturating_sub(now.saturating_duration_since(last_sample))
@@ -1711,13 +1842,15 @@ fn execute_live(
             wait = wait.min(due);
         }
 
+        if let Some(card) = &pending_confirm {
+            wait = wait.min(card.deadline.saturating_duration_since(now));
+        }
         let prev_results = session.client.results.len();
         let ev = match session.client.pump(wait) {
             Ok(ev) => ev,
             Err(err) => {
-                if let Some((cid, _)) = pending_confirm.take() {
-                    freefall_windows::win::monitor::set_confirm_window(0);
-                    let _ = app.emit_to("island", "confirm_dismiss", json!({"confirmId": cid}));
+                if let Some(card) = pending_confirm.take() {
+                    dismiss_card(app, &card, false);
                 }
                 let _ = session.client.release_input();
                 *slot = None;
@@ -1737,6 +1870,9 @@ fn execute_live(
         }
 
         if let Some(ref event) = ev {
+            if confirmation::invalidates_card(event) {
+                fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+            }
             match event {
                 BrainEvent::UiSurface(surface) => {
                     let target = if surface.lifecycle == "pinned" || surface.placement == "corner_pill" {
@@ -1798,22 +1934,15 @@ fn execute_live(
                     }
                 }
                 BrainEvent::LiveTranscript(tr) if tr.confirm_id.is_some() => {
-                    if let Some((id, deadline)) = &pending_confirm
-                        && Instant::now() < *deadline
-                        && session.client.review_active(id)
+                    if let Some(card) = &pending_confirm
+                        && Instant::now() < card.deadline
+                        && session.client.review_active(&card.wire_id)
                         && bridge.active.load(Ordering::Acquire)
                         && let Some(approved) =
-                            spoken_decision(tr, id, card_audio_floor, bridge.seq.load(Ordering::Acquire))
+                            spoken_decision(tr, &card.wire_id, card_audio_floor, bridge.seq.load(Ordering::Acquire))
                     {
-                        let id = id.clone();
-                        pending_confirm = None;
-                        freefall_windows::win::monitor::set_confirm_window(0);
-                        let _ = app.emit_to("island", "confirm_dismiss", json!({"confirmId":id}));
-                        if let Err(err) = session.client.send_confirm_reply(&id, approved) {
-                            let _ = session.client.release_input();
-                            *slot = None;
-                            return Err(format!("确认回传失败：{err}"));
-                        }
+                        // Drain Stop, disconnect and physical takeover before a spoken answer, too.
+                        spoken_answer = Some((card.id.clone(), approved));
                     }
                 }
                 BrainEvent::LiveTranscript(tr) => {
@@ -1909,10 +2038,10 @@ fn execute_live(
                         app,
                         &mut session.client,
                         &mut pending_confirm,
+                        &req["journalId"],
                         &scope.description,
-                        &r.confirm_id,
-                        &r.summary,
-                        r.countdown_s,
+                        r,
+                        confirmation::LIVE_LIMIT,
                     );
                 }
                 BrainEvent::Error(e) => {
@@ -1935,6 +2064,7 @@ fn execute_live(
             prev_results,
             ev.as_ref(),
         ) {
+            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
             *slot = None;
             return Err(format!("画面捕获中断：{err}"));
         }
@@ -2663,6 +2793,21 @@ fn save_dpapi_memory(service_home: &Path, provider: &str, mem: &LocalMemory) -> 
 // Island overlay confirmation (non-blocking, fail-closed) + history + errors
 // ---------------------------------------------------------------------------
 
+fn wait_for_island(rx: &mpsc::Receiver<bool>, deadline: Instant, run: &RunInterrupt) -> bool {
+    while !run.stopped() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        match rx.recv_timeout(remaining.min(LOCAL_SAMPLE_INTERVAL)) {
+            Ok(visible) => return visible && Instant::now() < deadline && !run.stopped(),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+        }
+    }
+    false
+}
+
 fn spoken_decision(
     tr: &freefall_client_core::protocol::brain::LiveTranscript,
     id: &str,
@@ -2686,64 +2831,135 @@ fn spoken_decision(
 fn begin_island_confirm(
     app: &AppHandle,
     client: &mut Client<PrioritizedWsTransport>,
-    pending: &mut Option<(String, Instant)>,
+    pending: &mut Option<Card>,
+    journal_id: &Value,
     scope_note: &str,
-    confirm_id: &str,
-    summary: &str,
-    countdown_s: f64,
+    request: &freefall_client_core::protocol::ConfirmRequest,
+    limit: Duration,
 ) {
-    fail_closed_confirm(app, client, pending);
-    if confirm_id.starts_with("local-") && !client.review_active(confirm_id) {
-        let _ = client.send_confirm_reply(confirm_id, false);
+    let Some(run) = client.final_gate().run() else { return };
+    if run.stopped() {
         return;
     }
-    let secs = countdown_s.clamp(1.0, 60.0);
-    let deadline = Instant::now() + Duration::from_secs_f64(secs);
-    *pending = Some((confirm_id.to_string(), deadline));
-    if confirm_id.starts_with("local-")
-        && let Some(w) = app.get_webview_window("island")
-        && let Ok(hwnd) = w.hwnd()
+    let now = Instant::now();
+    if pending.as_ref().is_some_and(|c| c.wire_id == request.confirm_id) {
+        return; // A duplicate cannot extend the original deadline.
+    }
+    fail_closed_confirm(app, client, pending);
+    let local = request.confirm_id.starts_with("local-");
+    if local && !client.review_active(&request.confirm_id) {
+        let _ = client.send_confirm_reply(&request.confirm_id, false);
+        return;
+    }
+    let Some(card) = Card::new(&request.confirm_id, request.countdown_s, limit, now) else {
+        let _ = client.send_confirm_reply(&request.confirm_id, false);
+        return;
+    };
+    // Window operations belong to the UI thread. Only the session worker waits
+    // for visibility, and dispatch latency counts against the original deadline.
+    let deadline = card.deadline;
+    let app_ui = app.clone();
+    let (tx, rx) = mpsc::sync_channel(1);
+    let ui_run = run.clone();
+    let shown = app
+        .run_on_main_thread(move || {
+            let visible = Instant::now() < deadline
+                && !ui_run.stopped()
+                && app_ui.get_webview_window("island").is_some_and(|win| {
+                    use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
+                    crate::island::set_no_activate(&win, true);
+                    let Ok(hwnd) = win.hwnd() else { return false };
+                    // SAFETY: the owned island is shown without activating it.
+                    unsafe {
+                        let _ = ShowWindow(windows::Win32::Foundation::HWND(hwnd.0 as _), SW_SHOWNOACTIVATE);
+                    }
+                    win.is_visible().unwrap_or(false)
+                });
+            let _ = tx.send(visible);
+        })
+        .is_ok()
+        && wait_for_island(&rx, deadline, &run);
+    let remaining = card.deadline.saturating_duration_since(Instant::now()).as_millis();
+    let expires = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        + remaining;
+    if local
+        && shown
+        && let Some(window) = app.get_webview_window("island")
+        && let Ok(hwnd) = window.hwnd()
     {
         freefall_windows::win::monitor::set_confirm_window(hwnd.0 as isize);
     }
-    let app_ui = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        if let Some(island_win) = app_ui.get_webview_window("island") {
-            crate::island::set_no_activate(&island_win, true);
-            if let Ok(hwnd) = island_win.hwnd() {
-                // SAFETY: the owned island is shown without activating it.
-                use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
-                unsafe {
-                    let _ = ShowWindow(windows::Win32::Foundation::HWND(hwnd.0 as _), SW_SHOWNOACTIVATE);
-                }
-            }
-        }
-    });
+    if !shown
+        || remaining == 0
+        || request.summary.trim().is_empty()
+        || run.stopped()
+        || app
+            .emit_to(
+                "island",
+                "confirm_request",
+                json!({
+                    "journalId": journal_id, "confirmId": card.id, "scope": scope_note, "summary": request.summary,
+                    "expiresAtMs": expires, "remainingMs": remaining,
+                }),
+            )
+            .is_err()
+    {
+        freefall_windows::win::monitor::set_confirm_window(0);
+        let _ = client.send_confirm_reply(&card.wire_id, false);
+        return;
+    }
+    *pending = Some(card);
+    if run.stopped() {
+        fail_closed_confirm(app, client, pending);
+        return;
+    }
     let _ = app.emit(
         "progress",
-        json!({"event": "status", "text": "等待操作确认 · 请核对目标"}),
-    );
-    let _ = app.emit_to(
-        "island",
-        "confirm_request",
-        json!({
-            "confirmId": confirm_id,
-            "scope": scope_note,
-            "summary": summary,
-            "countdownS": secs.round() as u32,
-        }),
+        json!({"journalId": journal_id, "event": "status", "text": "等待操作确认 · 请核对目标"}),
     );
 }
 
-fn fail_closed_confirm(
+fn poll_confirmation(
     app: &AppHandle,
     client: &mut Client<PrioritizedWsTransport>,
-    pending: &mut Option<(String, Instant)>,
-) {
-    if let Some((cid, _)) = pending.take() {
-        freefall_windows::win::monitor::set_confirm_window(0);
-        let _ = app.emit_to("island", "confirm_dismiss", json!({"confirmId": cid}));
-        let _ = client.send_confirm_reply(&cid, false);
+    pending: &mut Option<Card>,
+    decision: Option<(String, bool)>,
+) -> Result<(), String> {
+    let Some(card) = pending.as_ref() else {
+        return Ok(());
+    };
+    let visible = app
+        .get_webview_window("island")
+        .is_some_and(|w| w.is_visible().unwrap_or(false));
+    let cancelled = !visible
+        || (card.wire_id.starts_with("local-") && !client.review_active(&card.wire_id))
+        || client.stopped()
+        || client.interrupted();
+    let answer = decision.as_ref().map(|(id, ok)| (id.as_str(), *ok));
+    let now = Instant::now();
+    if let Some((card, approved)) = Card::decide(pending, answer, now, cancelled) {
+        dismiss_card(app, &card, now >= card.deadline);
+        client.send_confirm_reply(&card.wire_id, approved)?;
+    }
+    Ok(())
+}
+
+fn dismiss_card(app: &AppHandle, card: &Card, expired: bool) {
+    freefall_windows::win::monitor::set_confirm_window(0);
+    let _ = app.emit_to(
+        "island",
+        "confirm_dismiss",
+        json!({"confirmId": card.id, "expired": expired}),
+    );
+}
+
+fn fail_closed_confirm(app: &AppHandle, client: &mut Client<PrioritizedWsTransport>, pending: &mut Option<Card>) {
+    if let Some(card) = pending.take() {
+        dismiss_card(app, &card, false);
+        let _ = client.send_confirm_reply(&card.wire_id, false);
     }
 }
 
@@ -2841,6 +3057,163 @@ fn friendly_problem(message: &str, provider: &str) -> String {
 mod tests {
     use super::*;
 
+    fn fake_run() -> (Arc<Run>, mpsc::Receiver<Instant>) {
+        let (wake, rx) = mpsc::channel();
+        (
+            Arc::new(Run {
+                input: InputRun::default(),
+                monitor: Mutex::new(None),
+                sender: Mutex::new(None),
+                wake,
+            }),
+            rx,
+        )
+    }
+
+    #[test]
+    fn release_uses_the_prepared_thread_and_does_not_wait_for_notification() {
+        for stopped in [false, true] {
+            let token = RunInterrupt::default();
+            let (wake, rx) = mpsc::channel();
+            let (released, posted) = mpsc::channel();
+            let (notify, notified) = mpsc::channel();
+            let (resume, blocked) = mpsc::channel();
+            let timeout = Duration::from_secs(3);
+            let worker = prepare_cleanup(
+                rx,
+                token.clone(),
+                move || {
+                    released.send(thread::current().id()).unwrap();
+                    true
+                },
+                move || {
+                    notify.send(()).unwrap();
+                    blocked.recv_timeout(timeout).unwrap();
+                },
+            )
+            .unwrap();
+            let expected = worker.thread().id();
+            if stopped {
+                token.stop();
+            }
+            wake.send(Instant::now()).unwrap();
+            assert_eq!(posted.recv_timeout(timeout).unwrap(), expected);
+            if stopped {
+                notified.recv_timeout(timeout).unwrap();
+                resume.send(()).unwrap();
+            }
+            worker.join().unwrap();
+            assert!(notified.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn stop_while_worker_is_typing() {
+        use freefall_client_core::plan::{Held, PlannedEvent};
+        use freefall_windows::keys;
+        let host = SessionHost {
+            official: false,
+            cmd_tx: Mutex::new(None),
+            worker: Mutex::new(None),
+            worker_done: Default::default(),
+            shutdown_flag: Default::default(),
+            active: Active::default(),
+            live_audio: Default::default(),
+            voice_player: Arc::new(NativeVoicePlayer::new()),
+            voice_enabled: Default::default(),
+            raixis_profile: Default::default(),
+        };
+        let mut samples = Vec::new();
+        thread::scope(|scope| {
+            let (entered, wait) = mpsc::sync_channel(0);
+            let (resume, resumed) = mpsc::sync_channel(0);
+            let host = &host;
+            scope.spawn(move || {
+                while wait.recv().is_ok() {
+                    let start = Instant::now();
+                    assert!(host.stop_active());
+                    resume.send(start).unwrap();
+                }
+            });
+            for _ in 0..100 {
+                let (run, wake) = fake_run();
+                *host.active.lock().unwrap() = Some(run.clone());
+                let mut count = 0;
+                let mut start = None;
+                let result = keys::drive_checked(
+                    &[PlannedEvent::Unicode {
+                        text: "字".repeat(1000),
+                    }],
+                    [0, 0, 1920, 1080],
+                    &|_| None,
+                    &mut Held::default(),
+                    &mut |records| {
+                        count += 1;
+                        if count == 10 {
+                            entered.send(()).unwrap();
+                            start = Some(resumed.recv_timeout(Duration::from_secs(3)).unwrap());
+                            assert!(run.input.token.stopped());
+                        }
+                        records.len()
+                    },
+                    &mut |_| {},
+                    &mut |_, _| Ok(()),
+                    &|| run.input.token.check(),
+                );
+                assert_eq!(count, 10, "new business input after stop");
+                assert!(result.is_err());
+                samples.push(start.unwrap().elapsed());
+                host.stop_active();
+                wake.try_recv().unwrap();
+                assert!(wake.try_recv().is_err());
+            }
+        });
+        samples.sort();
+        eprintln!("100 synthetic stops: P95={:?} max={:?}", samples[94], samples[99]);
+        assert!(samples[94] <= Duration::from_millis(100));
+    }
+
+    #[test]
+    fn interrupted_approval_cannot_cross_runs_even_if_wire_ids_repeat() {
+        let (old, _) = fake_run();
+        let (next, _) = fake_run();
+        let now = Instant::now();
+        let limit = Duration::from_secs(10);
+        let mut first = Card::new("id", 10.0, limit, now);
+        let old_id = first.as_ref().unwrap().id.clone();
+        let mut second = Card::new("id", 10.0, limit, now);
+        let decision = Some((old_id.as_str(), true));
+        let later = now + Duration::from_secs(1);
+        old.interrupt();
+        assert!(
+            !Card::decide(&mut first, decision, later, old.input.token.stopped())
+                .unwrap()
+                .1
+        );
+        assert!(Card::decide(&mut second, decision, later, next.input.token.stopped()).is_none());
+        assert!(second.is_some());
+        assert!(next.check().is_ok());
+    }
+
+    #[test]
+    fn island_visibility_cannot_override_cancellation_or_expiry() {
+        let cancelled = RunInterrupt::default();
+        let (tx, rx) = mpsc::sync_channel(1);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        tx.send(true).unwrap();
+        assert!(wait_for_island(&rx, deadline, &cancelled));
+        tx.send(false).unwrap();
+        assert!(!wait_for_island(&rx, deadline, &cancelled));
+        tx.send(true).unwrap();
+        assert!(!wait_for_island(&rx, Instant::now(), &cancelled));
+        cancelled.stop();
+        assert!(!wait_for_island(&rx, deadline, &cancelled));
+        drop(rx);
+        let (tx, rx) = mpsc::channel();
+        drop(tx);
+        assert!(!wait_for_island(&rx, deadline, &RunInterrupt::default()));
+    }
+
     #[test]
     fn full_screen_requires_the_display_pinned_by_capture() {
         let scope = ResolvedScope {
@@ -2853,6 +3226,23 @@ mod tests {
             Ok(CaptureScope::FullScreen { display: 2 })
         ));
         assert!(scope.capture_scope(None).is_err());
+    }
+
+    #[test]
+    fn a_reserved_run_must_not_follow_a_login_while_waiting_for_the_worker() {
+        let mut account = AccountState::default();
+        let reserved = account.revision;
+        account.replace(Some(RaixisProfile {
+            signed: true,
+            credits: 7,
+            ..Default::default()
+        }));
+        assert!(account.lookup_for_run(reserved).is_err());
+        assert!(account.lookup_for_run(account.revision).unwrap().is_none());
+        let signed_in = account.revision;
+        account.replace(None);
+        assert!(account.lookup_for_run(signed_in).is_err());
+        assert!(account.lookup_for_run(account.revision).unwrap().is_some());
     }
 
     #[test]
@@ -2932,6 +3322,7 @@ mod tests {
         let transport = PrioritizedWsTransport::from_transport(client, BackpressureConfig::default());
         let (error_tx, errors) = mpsc::sync_channel(1);
         let bridge = LiveAudioBridge {
+            run: RunInterrupt::default(),
             stream_id: "current".into(),
             sender: transport.sender(),
             started: Instant::now(),
@@ -2954,6 +3345,9 @@ mod tests {
         assert_eq!(bytes, pcm);
         assert_eq!(bridge.seq.load(Ordering::Relaxed), 1);
         assert!(errors.try_recv().is_err());
+        bridge.run.stop();
+        bridge.send_20ms("current", &pcm);
+        assert_eq!(bridge.seq.load(Ordering::Relaxed), 1);
     }
 
     #[test]
