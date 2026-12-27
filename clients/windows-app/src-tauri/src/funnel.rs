@@ -93,6 +93,14 @@ fn payload(profile: Option<&RaixisProfile>, provider: &str, stage: Stage, mode: 
     Some(request)
 }
 
+fn already_reported(home: &std::path::Path, key: &str, stage: Stage) -> bool {
+    home.join(".stardive")
+        .join("funnel")
+        .join(key)
+        .join(stage.name())
+        .is_file()
+}
+
 pub(crate) fn report(app: &AppHandle, profile: Option<&RaixisProfile>, provider: &str, stage: Stage, mode: &str) {
     let Some(request) = payload(profile, provider, stage, mode) else {
         return;
@@ -103,6 +111,10 @@ pub(crate) fn report(app: &AppHandle, profile: Option<&RaixisProfile>, provider:
     }
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        // Keep the native fast path across restarts, off the session worker.
+        if crate::service_home_dir().is_some_and(|home| already_reported(&home, &key, stage)) {
+            return;
+        }
         if !execute(app.clone(), request, None).is_ok_and(|v| v["ok"] == true) {
             app.state::<Funnel>().retry(key, stage);
         }
@@ -187,6 +199,21 @@ mod tests {
             Stage::local_live(&json!({"kind":"user_turn"}), true),
             Some(Stage::Command)
         );
+    }
+
+    #[test]
+    fn funnel_state_deduplicates_reported_stages() {
+        let dir = std::env::temp_dir().join(format!("stardive-funnel-dedup-{}", std::process::id()));
+        let sd = dir.join(".stardive");
+        std::fs::create_dir_all(sd.join("funnel/a")).unwrap();
+        // Unscoped state from older versions cannot establish who sent the event.
+        std::fs::write(sd.join("funnel-state.json"), r#"["first_command_sent"]"#).unwrap();
+        assert!(!already_reported(&dir, "a", Stage::Command));
+        std::fs::write(sd.join("funnel/a/first_command_sent"), b"").unwrap();
+        assert!(already_reported(&dir, "a", Stage::Command));
+        assert!(!already_reported(&dir, "a", Stage::Share));
+        assert!(!already_reported(&dir, "b", Stage::Command));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
