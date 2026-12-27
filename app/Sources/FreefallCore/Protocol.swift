@@ -322,6 +322,7 @@ public struct LiveTranscript: Codable, Equatable, Sendable {
     public var final: Bool?
     public var confirm_id: String?
     public var audio_seq: UInt32?
+    public var recording_seq: UInt32?
     public var kind: String?
     public var options: [String]?
     public var after_reply: Bool?
