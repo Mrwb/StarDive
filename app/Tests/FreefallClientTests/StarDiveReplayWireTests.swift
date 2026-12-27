@@ -3,14 +3,14 @@ import Testing
 import FreefallCore
 
 extension BrainProofTests {
-    @Test func onlyExplicitOwnedSkydiveStartRecords() throws {
+    @Test func onlyExplicitOwnedStarDiveStartRecords() throws {
         let (s, sent) = session(owner: true)
         let provider = LiveProviders.qwenDirect
         s.opened()
         s.startLive(provider: provider, recordReplay: true)
         #expect(!sent.value.contains { $0.type == EventType.liveStart })
         s.handle(created(proof: try #require(s.expectedBrainProof)))
-        s.startLive(provider: LiveProviders.raixisSkydive, recordReplay: true)
+        s.startLive(provider: LiveProviders.raixisStarDive, recordReplay: true)
         #expect(!sent.value.contains { $0.type == EventType.liveStart })
         s.startLive(provider: provider)
         s.stopLive()
@@ -42,7 +42,7 @@ extension BrainProofTests {
         #expect(sent.value.filter { $0.type == EventType.liveStart }.count == 3)
     }
 
-    @Test func externalServiceCannotRecordSkydive() {
+    @Test func externalServiceCannotRecordStarDive() {
         let (s, sent) = session(owner: false)
         s.opened()
         s.handle(created(proof: nil))

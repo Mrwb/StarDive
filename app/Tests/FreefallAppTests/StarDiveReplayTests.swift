@@ -4,16 +4,16 @@ import SwiftUI
 import Testing
 @testable import FreefallApp
 
-struct SkydiveReplayTests {
+struct StarDiveReplayTests {
     let id = "ep-20261223T043615Z-0123456789abcdef0123456789abcdef"
 
     @Test func onlyCurrentRequestAcceptsAnExactEpisodeID() {
         for invalid in [nil, id + "\n", id.uppercased(), "../" + id, id + "/index.html", String(id.dropLast())] {
-            var replay = SkydiveReplay.requested
+            var replay = StarDiveReplay.requested
             replay.acknowledge(invalid)
             #expect(replay == .unconfirmed)
         }
-        var replay = SkydiveReplay.requested
+        var replay = StarDiveReplay.requested
         replay.disconnected()
         replay.acknowledge(id)
         #expect(replay == .unconfirmed)
@@ -25,20 +25,20 @@ struct SkydiveReplayTests {
     @Test func openOnlyAfterStopReplyAndNeverFollowLinks() throws {
         let fm = FileManager.default
         let base = fm.temporaryDirectory.appending(path: UUID().uuidString)
-        let root = base.appending(path: "Skydive Replays")
+        let root = base.appending(path: "StarDive Replays")
         let episode = root.appending(path: id)
         let index = episode.appending(path: "index.html")
         try fm.createDirectory(at: episode, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: base) }
         try Data().write(to: index)
-        var replay = SkydiveReplay.requested
+        var replay = StarDiveReplay.requested
         replay.acknowledge(id)
         #expect(replay.destination(folder: false, root: root) == nil)
         replay.stop(waitForReply: true)
         #expect(replay.destination(folder: false, root: root) == nil)
         replay.stop(waitForReply: false)
         #expect(replay.destination(folder: false, root: root)?.path == index.path)
-        #expect(SkydiveReplay.idle.destination(folder: true, root: root)?.path == root.path)
+        #expect(StarDiveReplay.idle.destination(folder: true, root: root)?.path == root.path)
         let outside = base.appending(path: "other.html")
         try fm.moveItem(at: index, to: outside)
         #expect(replay.destination(folder: false, root: root) == nil)
@@ -48,7 +48,7 @@ struct SkydiveReplayTests {
 }
 
 @MainActor
-@Test func skydiveReplayIsOnlyInOpenSourceDeveloperTools() throws {
+@Test func stardiveReplayIsOnlyInOpenSourceDeveloperTools() throws {
     let tools = tr("开发者工具", "Developer tools")
     let record = tr("录制本次实测", "Record this session")
     for edition in [AppEdition.openSource, .official] {
@@ -100,33 +100,33 @@ struct SkydiveReplayTests {
             #expect(expanded.contains(record))
             #expect(!state.live && !state.reviewingReplay && state.replay == .idle)
         } else {
-            state.recordSkydive()
+            state.recordStarDive()
             #expect(!state.reviewingReplay && !state.live && state.replay == .idle)
         }
 
         state.provider = RaixisAccount.providerName
         state.model = RaixisAccount.defaultModel
-        state.raixisStatus = .signedIn(.init(email: "", displayName: "", credits: 2, skydiveAvailable: true))
+        state.raixisStatus = .signedIn(.init(email: "", displayName: "", credits: 2, stardiveAvailable: true))
         state.keyIsSaved = { _ in Issue.record("Hosted voice checked a local key"); return false }
         let hosted = labels(settings.voice)
         #expect(hosted.contains(tr("千问实时语音", "Qwen Live")))
         #expect(hosted.contains(state.liveAudioNote))
         #expect(hosted.contains(settings.cloudSpeechNote) == (edition == .openSource))
         state.wantsLive = true
-        #expect(state.shownRecipients.contains(Disclosure.raixisSkydiveRecipient))
+        #expect(state.shownRecipients.contains(Disclosure.raixisStarDiveRecipient))
         #expect(state.disclosureText.contains(tr("阿里云千问", "Alibaba Cloud Qwen")))
         #expect(state.shownRecipients.contains("Raixis"))
         #expect(state.recipientNames == tr("星图锐识、阿里云千问", "Raixis and Alibaba Cloud Qwen"))
         let disclosure = labels(DisclosureView(state: state))
         state.wantsLive = false
         for label in voice.union(about).union(hosted).union(disclosure) {
-            #expect(!label.localizedCaseInsensitiveContains("Skydive"))
+            #expect(!label.localizedCaseInsensitiveContains("Sky" + "dive"))
             #expect(!label.localizedCaseInsensitiveContains("SeedDive"))
         }
         #expect(!hosted.contains(tr("千问 API 密钥", "Qwen API key")))
         #expect(!hosted.contains(tr("开始监听", "Start listening")))
         #expect(!labels(settings.about).contains(tools))
-        state.recordSkydive()
+        state.recordStarDive()
         #expect(!state.reviewingReplay && !state.live && state.replay == .idle)
     }
 }

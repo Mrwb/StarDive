@@ -32,7 +32,7 @@ struct DecoupleVoicePauseFromTaskTests {
         state.onboarded = true
         state.raixisStatus = .signedIn(RaixisAccount.Profile(
             email: "u@example.com", displayName: "User", credits: 100,
-            realtimeAvailable: true, skydiveAvailable: true
+            realtimeAvailable: true, stardiveAvailable: true
         ))
         state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
         state.readPermissions = { .init(screenRecording: true, accessibility: true, microphone: .allowed) }
@@ -67,7 +67,7 @@ struct DecoupleVoicePauseFromTaskTests {
 
         island.send(.invoke)
         client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
-            "on": true, "provider": .string(LiveProviders.raixisSkydive)]))
+            "on": true, "provider": .string(LiveProviders.raixisStarDive)]))
         client.handle(Envelope(type: EventType.labelUpdated, ts: 2, data: ["label": "Working"]))
         island.refresh()
         sent.removeAll()
@@ -95,7 +95,7 @@ struct DecoupleVoicePauseFromTaskTests {
 
         island.send(.invoke)
         client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
-            "on": true, "provider": .string(LiveProviders.raixisSkydive)]))
+            "on": true, "provider": .string(LiveProviders.raixisStarDive)]))
         client.handle(Envelope(type: EventType.labelUpdated, ts: 2, data: ["label": "Working"]))
         island.refresh()
         sent.removeAll()
@@ -148,7 +148,7 @@ struct DecoupleVoicePauseFromTaskTests {
 
         island.send(.invoke)
         client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
-            "on": true, "provider": .string(LiveProviders.raixisSkydive)]))
+            "on": true, "provider": .string(LiveProviders.raixisStarDive)]))
         client.handle(Envelope(type: EventType.labelUpdated, ts: 2, data: ["label": "Working"]))
         island.refresh()
         sent.removeAll()
@@ -229,7 +229,7 @@ struct DecoupleVoicePauseFromTaskTests {
 
         island.send(.invoke)
         client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
-            "on": true, "provider": .string(LiveProviders.raixisSkydive)]))
+            "on": true, "provider": .string(LiveProviders.raixisStarDive)]))
         client.handle(Envelope(type: EventType.labelUpdated, ts: 2, data: ["label": "Working"]))
         island.refresh()
         sent.removeAll()
@@ -257,7 +257,7 @@ struct DecoupleVoicePauseFromTaskTests {
             kind: .flagsChanged, keyCode: nil, userData: 0, time: 2.0, flags: shiftBit, rawFlags: shiftBit | Shortcut.deviceLeftShiftMask))
         client.handle(Envelope(type: EventType.labelUpdated, ts: 2.01, data: ["label": "Listening"]))
         client.handle(Envelope(type: EventType.liveState, ts: 2.02, data: [
-            "on": false, "audio_on": false, "task_active": false, "provider": .string(LiveProviders.raixisSkydive)]))
+            "on": false, "audio_on": false, "task_active": false, "provider": .string(LiveProviders.raixisStarDive)]))
         try await Task.sleep(for: .milliseconds(100))
         #expect(!sent.contains { $0.type == EventType.inputNack })
         #expect(!state.hasActiveTask)
@@ -270,14 +270,14 @@ struct DecoupleVoicePauseFromTaskTests {
 
         island.wakeOrToggleVoice()
         client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
-            "on": true, "provider": .string(LiveProviders.raixisSkydive)]))
+            "on": true, "provider": .string(LiveProviders.raixisStarDive)]))
         island.refresh()
 
         // User was silent and manually mutes -> server emits live.state(on=false, task_active=false)
         // with NO draft transcript, which ClientSession consumes via pendingAudioPauses.
         island.wakeOrToggleVoice()
         client.handle(Envelope(type: EventType.liveState, ts: 2, data: [
-            "on": false, "audio_on": false, "task_active": false, "provider": .string(LiveProviders.raixisSkydive)]))
+            "on": false, "audio_on": false, "task_active": false, "provider": .string(LiveProviders.raixisStarDive)]))
         island.refresh()
         #expect(state.draft.isEmpty)
 
@@ -299,7 +299,7 @@ struct DecoupleVoicePauseFromTaskTests {
         #expect(island.phase == .hidden)
         island.wakeOrToggleVoice()
         client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
-            "on": true, "provider": .string(LiveProviders.raixisSkydive)]))
+            "on": true, "provider": .string(LiveProviders.raixisStarDive)]))
         island.refresh()
         #expect(state.live && island.phase == .listening)
         sent.removeAll()
@@ -313,7 +313,7 @@ struct DecoupleVoicePauseFromTaskTests {
         client.handle(Envelope(type: EventType.liveTranscript, ts: 2, data: [
             "role": "user", "text": "不应转成草稿", "final": false]))
         client.handle(Envelope(type: EventType.liveState, ts: 3, data: [
-            "on": false, "audio_on": false, "task_active": false, "provider": .string(LiveProviders.raixisSkydive)]))
+            "on": false, "audio_on": false, "task_active": false, "provider": .string(LiveProviders.raixisStarDive)]))
         island.refresh()
 
         #expect(state.draft.isEmpty)
@@ -330,7 +330,7 @@ struct DecoupleVoicePauseFromTaskTests {
 
         island.wakeOrToggleVoice()
         client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
-            "on": true, "provider": .string(LiveProviders.raixisSkydive)]))
+            "on": true, "provider": .string(LiveProviders.raixisStarDive)]))
         island.refresh()
         sent.removeAll()
 
@@ -437,7 +437,7 @@ struct DecoupleVoicePauseFromTaskTests {
 
         island.send(.invoke)
         client.handle(Envelope(type: EventType.liveState, ts: 1, data: [
-            "on": true, "provider": .string(LiveProviders.raixisSkydive)]))
+            "on": true, "provider": .string(LiveProviders.raixisStarDive)]))
         client.handle(Envelope(type: EventType.labelUpdated, ts: 2, data: ["label": "Working"]))
         sent.removeAll()
 

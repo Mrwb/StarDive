@@ -6,11 +6,11 @@ import Testing
 @testable import FreefallClient
 @testable import FreefallCore
 
-/// Behavioral contrast, trace proofs, and lifecycle regressions for Skydive
-/// 30 fps local sampling with event-driven throttling (`capture/skydive-sampling`).
-@Suite struct SkydiveSamplingTests {
-    static func buffer(fill bgra: UInt32, skydive: Bool = true) throws -> CVPixelBuffer {
-        let pb = try skydive ? SecureFieldMaskTests.white(width: 256, height: 192) : SecureFieldMaskTests.white()
+/// Behavioral contrast, trace proofs, and lifecycle regressions for StarDive
+/// 30 fps local sampling with event-driven throttling (`capture/stardive-sampling`).
+@Suite struct StarDiveSamplingTests {
+    static func buffer(fill bgra: UInt32, stardive: Bool = true) throws -> CVPixelBuffer {
+        let pb = try stardive ? SecureFieldMaskTests.white(width: 256, height: 192) : SecureFieldMaskTests.white()
         CVPixelBufferLockBaseAddress(pb, [])
         let base = CVPixelBufferGetBaseAddress(pb)!
         let bpr = CVPixelBufferGetBytesPerRow(pb)
@@ -76,7 +76,7 @@ import Testing
         c.stream(stream, didOutputSampleBuffer: sb, of: .screen)
     }
 
-    static func makeCapturer(maxFPS: Double = 4, heartbeat: Double = 1.0, skydive: Bool,
+    static func makeCapturer(maxFPS: Double = 4, heartbeat: Double = 1.0, stardive: Bool,
                              clockNow: @escaping () -> Double,
                              box: TraceBox,
                              snapshot: (@Sendable () -> CVPixelBuffer?)? = nil) -> ScreenCapturer {
@@ -92,23 +92,23 @@ import Testing
         if let snapshot {
             c.snapshot = { _, done in done(snapshot()) }
         }
-        if skydive {
-            c.setSkydiveSampling(true)
+        if stardive {
+            c.setStarDiveSampling(true)
             c.queue.sync {}
         }
         return c
     }
 
-    @Test func onlySkydiveCruiseUsesAlignedJPEGsEvenAtSameFPS() throws {
+    @Test func onlyStarDiveCruiseUsesAlignedJPEGsEvenAtSameFPS() throws {
         let box = TraceBox()
-        let c = Self.makeCapturer(maxFPS: 30, skydive: false, clockNow: { 1 }, box: box)
+        let c = Self.makeCapturer(maxFPS: 30, stardive: false, clockNow: { 1 }, box: box)
         defer { c.stop() }
         let area = DisplayGeometry(id: 1, x: -1512, y: 0, widthPt: 1512, heightPt: 982, scale: 2)
         c.display = area
         c.fullDisplay = area
         var widths: [Int] = []
         c.updateStreamConfiguration = { cfg, done in widths.append(cfg.width); done(nil) }
-        c.setSkydiveSampling(true)
+        c.setStarDiveSampling(true)
         try c.queue.sync {
             let cfg = c.configuration(for: area)
             #expect(cfg.width == 1088 && cfg.height == 704 && !cfg.preservesAspectRatio)
@@ -123,7 +123,7 @@ import Testing
             let shot = frame.mapping.toShot(point.x, point.y)
             #expect(shot?.x == 1087 && shot?.y == 703)
         }
-        c.setSkydiveSampling(false)
+        c.setStarDiveSampling(false)
         c.queue.sync {
             let cfg = c.configuration(for: area)
             #expect(cfg.width == 1280 && cfg.height == 831)
@@ -176,18 +176,18 @@ import Testing
         #expect(staticSkips == 29)
     }
 
-    // MARK: - Behavioral contrast: naive 30 fps vs Skydive throttled 30 fps
+    // MARK: - Behavioral contrast: naive 30 fps vs StarDive throttled 30 fps
 
     @Test func continuousRapid30FPSChangesEncodeOnlyNecessaryFramesAndDeliverFinalFrame() async throws {
         // 1) Baseline contrast: naive maxFPS = 30 encodes and sends every single frame (30/30).
         let naiveBox = TraceBox()
         var naiveTime = 0.0
-        let naive = Self.makeCapturer(maxFPS: 30, heartbeat: 1.0, skydive: false, clockNow: { naiveTime }, box: naiveBox)
+        let naive = Self.makeCapturer(maxFPS: 30, heartbeat: 1.0, stardive: false, clockNow: { naiveTime }, box: naiveBox)
         defer { naive.stop() }
         naive.queue.sync {
             for i in 0..<30 {
                 naiveTime = Double(i) / 30.0
-                let pb = try! Self.buffer(fill: Self.grayBGRA(UInt8(i * 8)), skydive: false)
+                let pb = try! Self.buffer(fill: Self.grayBGRA(UInt8(i * 8)), stardive: false)
                 naive.process(pb, status: .complete, displayTime: nil, captured: naiveTime)
             }
         }
@@ -195,14 +195,14 @@ import Testing
         #expect(naive.framesEncoded == 30)
         #expect(naive.framesSent == 30)
 
-        // 2) Skydive sampling: 30 fps local inspection with 4 fps encode/upload pacing.
+        // 2) StarDive sampling: 30 fps local inspection with 4 fps encode/upload pacing.
         //    Fast-running synthetic clock over 1.0s; real trailing timer triggers a fresh snapshot.
         let skyBox = TraceBox()
         var skyTime = 0.0
         let finalShade: UInt8 = 232
         let finalScreen = try Self.buffer(fill: Self.grayBGRA(finalShade))
         var snapshotCalls = 0
-        let sky = Self.makeCapturer(maxFPS: 4, heartbeat: 1.0, skydive: true, clockNow: { skyTime }, box: skyBox)
+        let sky = Self.makeCapturer(maxFPS: 4, heartbeat: 1.0, stardive: true, clockNow: { skyTime }, box: skyBox)
         sky.snapshot = { cfg, done in
             snapshotCalls += 1
             #expect(cfg.width == 256 && cfg.height == 192)
@@ -245,7 +245,7 @@ import Testing
         let p1Box = TraceBox()
         var p1Time = 0.0
         var p1Snapshots = 0
-        let p1 = Self.makeCapturer(maxFPS: 4, heartbeat: 1.0, skydive: true, clockNow: { p1Time }, box: p1Box)
+        let p1 = Self.makeCapturer(maxFPS: 4, heartbeat: 1.0, stardive: true, clockNow: { p1Time }, box: p1Box)
         p1.snapshot = { _, done in p1Snapshots += 1; done(finalScreen) }
         defer { p1.stop() }
         p1.queue.sync {
@@ -266,7 +266,7 @@ import Testing
     @Test func staticScreenAt30FPSDoesNotInflateEncodesAndKeepsHeartbeat() throws {
         let box = TraceBox()
         var now = 0.0
-        let c = Self.makeCapturer(maxFPS: 4, heartbeat: 1.0, skydive: true, clockNow: { now }, box: box)
+        let c = Self.makeCapturer(maxFPS: 4, heartbeat: 1.0, stardive: true, clockNow: { now }, box: box)
         defer { c.stop() }
         let staticPB = try Self.buffer(fill: Self.grayBGRA(120))
 
@@ -313,7 +313,7 @@ import Testing
     @Test func transientFlashBackToBaselineDropsStalePendingFrame() async throws {
         let box = TraceBox()
         var now = 0.0
-        let c = Self.makeCapturer(maxFPS: 10, heartbeat: 1.0, skydive: true, clockNow: { now }, box: box)
+        let c = Self.makeCapturer(maxFPS: 10, heartbeat: 1.0, stardive: true, clockNow: { now }, box: box)
         defer { c.stop() }
         let basePB = try Self.buffer(fill: Self.grayBGRA(200))
         let flashPB = try Self.buffer(fill: Self.grayBGRA(20))
@@ -339,7 +339,7 @@ import Testing
         do {
             let box = TraceBox()
             var now = 0.0
-            let c = Self.makeCapturer(maxFPS: 10, heartbeat: 1.0, skydive: true, clockNow: { now }, box: box)
+            let c = Self.makeCapturer(maxFPS: 10, heartbeat: 1.0, stardive: true, clockNow: { now }, box: box)
             c.queue.sync {
                 c.process(try! Self.buffer(fill: Self.grayBGRA(40)), status: .complete, displayTime: nil, captured: 0.0)
                 now = 0.03
@@ -352,11 +352,11 @@ import Testing
             #expect(!c.queue.sync { c.hasPending })
         }
 
-        // 2) Disabling Skydive sampling cancels pending trailing frame.
+        // 2) Disabling StarDive sampling cancels pending trailing frame.
         do {
             let box = TraceBox()
             var now = 0.0
-            let c = Self.makeCapturer(maxFPS: 10, heartbeat: 1.0, skydive: true, clockNow: { now }, box: box)
+            let c = Self.makeCapturer(maxFPS: 10, heartbeat: 1.0, stardive: true, clockNow: { now }, box: box)
             defer { c.stop() }
             c.queue.sync {
                 c.process(try! Self.buffer(fill: Self.grayBGRA(40)), status: .complete, displayTime: nil, captured: 0.0)
@@ -364,7 +364,7 @@ import Testing
                 c.process(try! Self.buffer(fill: Self.grayBGRA(200)), status: .complete, displayTime: nil, captured: 0.03)
                 #expect(c.hasPending)
             }
-            c.setSkydiveSampling(false)
+            c.setStarDiveSampling(false)
             try await Task.sleep(nanoseconds: 150_000_000)
             #expect(c.framesSent == 1 && c.framesEncoded == 1)
             #expect(!c.queue.sync { c.hasPending })
@@ -374,7 +374,7 @@ import Testing
         do {
             let box = TraceBox()
             var now = 0.0
-            let c = Self.makeCapturer(maxFPS: 10, heartbeat: 1.0, skydive: true, clockNow: { now }, box: box)
+            let c = Self.makeCapturer(maxFPS: 10, heartbeat: 1.0, stardive: true, clockNow: { now }, box: box)
             defer { c.stop() }
             c.queue.sync {
                 c.process(try! Self.buffer(fill: Self.grayBGRA(40)), status: .complete, displayTime: nil, captured: 0.0)
@@ -420,7 +420,7 @@ import Testing
             snapshotCalls += 1
             done(changedScreen)
         }
-        c.setSkydiveSampling(true)
+        c.setStarDiveSampling(true)
         c.queue.sync {}
 
         // Initial frame sent and masked to the target app window.
@@ -480,7 +480,7 @@ import Testing
         c.appWindows = { _ in windows }
         c.displays = { [DisplayMoveTests.first, DisplayMoveTests.second] }
         c.retarget = { _, _, _ in }  // move stays in flight
-        c.setSkydiveSampling(true)
+        c.setStarDiveSampling(true)
         c.queue.sync {}
 
         c.queue.sync {
@@ -498,11 +498,11 @@ import Testing
         #expect(c.framesSent == 1)
     }
 
-    // MARK: - Both Skydive voice entrypoints + action/voice boundaries + non-Skydive isolation
+    // MARK: - Both StarDive voice entrypoints + action/voice boundaries + non-StarDive isolation
 
     @MainActor
-    @Test(arguments: [LiveProviders.qwenDirect, LiveProviders.raixisSkydive])
-    func skydiveVoiceOpenCloseLifecycleBothProviders(provider: String) {
+    @Test(arguments: [LiveProviders.qwenDirect, LiveProviders.raixisStarDive])
+    func stardiveVoiceOpenCloseLifecycleBothProviders(provider: String) {
         var config = SessionConfig()
         config.captureEnabled = false
         config.inputTap = false
@@ -517,7 +517,7 @@ import Testing
         }
 
         // Baseline: 4 fps, queueDepth 3.
-        #expect(!capturer.skydiveSampling)
+        #expect(!capturer.stardiveSampling)
         let before = capturer.configuration(for: SecureFieldMaskTests.area)
         #expect(before.minimumFrameInterval == CMTime(value: 1, timescale: 4))
         #expect(before.queueDepth == 3)
@@ -525,29 +525,29 @@ import Testing
         // startLive alone does not prematurely flip to 30 fps before live.state(on: true).
         session.startLive(provider: provider)
         capturer.queue.sync {}
-        #expect(!capturer.skydiveSampling && appliedIntervals.isEmpty)
+        #expect(!capturer.stardiveSampling && appliedIntervals.isEmpty)
 
         // Confirmed on -> 30 fps, queueDepth 4.
         session.handle(Envelope(type: EventType.liveState, ts: 0, data: [
             "on": true, "provider": .string(provider),
         ]))
         capturer.queue.sync {}
-        #expect(capturer.skydiveSampling)
+        #expect(capturer.stardiveSampling)
         let active = capturer.configuration(for: SecureFieldMaskTests.area)
         #expect(active.minimumFrameInterval == CMTime(value: 1, timescale: 30))
         #expect(active.queueDepth == 4)
         #expect(appliedIntervals == [CMTime(value: 1, timescale: 30)])
 
-        // A capture restart while Skydive is active starts directly at 30 fps.
+        // A capture restart while StarDive is active starts directly at 30 fps.
         let restarted = session.newCapturer()
-        #expect(restarted.skydiveSampling)
+        #expect(restarted.stardiveSampling)
         #expect(restarted.configuration(for: SecureFieldMaskTests.area).minimumFrameInterval == CMTime(value: 1, timescale: 30))
         restarted.stop()
 
         // Client stopLive() -> immediately returns to 4 fps.
         session.stopLive()
         capturer.queue.sync {}
-        #expect(!capturer.skydiveSampling)
+        #expect(!capturer.stardiveSampling)
         #expect(capturer.configuration(for: SecureFieldMaskTests.area).minimumFrameInterval == CMTime(value: 1, timescale: 4))
         #expect(appliedIntervals == [CMTime(value: 1, timescale: 30), CMTime(value: 1, timescale: 4)])
 
@@ -555,16 +555,16 @@ import Testing
         session.handle(Envelope(type: EventType.liveState, ts: 1, data: ["on": true, "provider": .string(provider)]))
         session.handle(Envelope(type: EventType.liveState, ts: 2, data: ["on": false, "provider": .string(provider)]))
         capturer.queue.sync {}
-        #expect(!capturer.skydiveSampling)
+        #expect(!capturer.stardiveSampling)
 
         // Re-enable then remote stop (live.state on: false) -> returns to 4 fps.
         session.startLive(provider: provider)
         session.handle(Envelope(type: EventType.liveState, ts: 3, data: ["on": true, "provider": .string(provider)]))
         capturer.queue.sync {}
-        #expect(capturer.skydiveSampling)
+        #expect(capturer.stardiveSampling)
         session.handle(Envelope(type: EventType.liveState, ts: 4, data: ["on": false, "provider": .string(provider)]))
         capturer.queue.sync {}
-        #expect(!capturer.skydiveSampling)
+        #expect(!capturer.stardiveSampling)
         #expect(appliedIntervals.last == CMTime(value: 1, timescale: 4))
     }
 
@@ -580,7 +580,7 @@ import Testing
         var now = 0.0
         var currentScreen = try Self.buffer(fill: Self.grayBGRA(30))
         var snapshotCalls = 0
-        let capturer = Self.makeCapturer(maxFPS: 4, heartbeat: 1.0, skydive: false, clockNow: { now }, box: box)
+        let capturer = Self.makeCapturer(maxFPS: 4, heartbeat: 1.0, stardive: false, clockNow: { now }, box: box)
         capturer.snapshot = { _, done in
             snapshotCalls += 1
             done(currentScreen)
@@ -591,7 +591,7 @@ import Testing
             "on": true, "provider": .string(LiveProviders.qwenDirect),
         ]))
         capturer.queue.sync {}
-        #expect(capturer.skydiveSampling)
+        #expect(capturer.stardiveSampling)
 
         // Frame 0 sent at t = 0.00; Frame 1 changed at t = 0.03 (deferred inside 250ms cooldown).
         capturer.queue.sync {
@@ -678,8 +678,8 @@ import Testing
     }
 
     @MainActor
-    @Test func nonSkydiveMultiDisplayAndStandaloneCapturersKeepOriginalOverhead() {
-        // 1) Non-Skydive live providers keep 4 fps baseline.
+    @Test func nonStarDiveMultiDisplayAndStandaloneCapturersKeepOriginalOverhead() {
+        // 1) Non-StarDive live providers keep 4 fps baseline.
         for provider in [LiveProviders.appDefault, LiveProviders.doubao, LiveProviders.seedRealtime, LiveProviders.raixisRealtime] {
             var config = SessionConfig()
             config.captureEnabled = false
@@ -691,11 +691,11 @@ import Testing
             session.startLive(provider: provider)
             session.handle(Envelope(type: EventType.liveState, ts: 0, data: ["on": true, "provider": .string(provider)]))
             capturer.queue.sync {}
-            #expect(!capturer.skydiveSampling)
+            #expect(!capturer.stardiveSampling)
             #expect(capturer.configuration(for: SecureFieldMaskTests.area).minimumFrameInterval == CMTime(value: 1, timescale: 4))
         }
 
-        // 2) Multi-display linked session never enables 30 fps Skydive sampling.
+        // 2) Multi-display linked session never enables 30 fps StarDive sampling.
         do {
             var config = SessionConfig()
             config.captureEnabled = false
@@ -711,7 +711,7 @@ import Testing
                 "on": true, "provider": .string(LiveProviders.qwenDirect),
             ]))
             capturer.queue.sync {}
-            #expect(!capturer.skydiveSampling)
+            #expect(!capturer.stardiveSampling)
             #expect(capturer.configuration(for: SecureFieldMaskTests.area).minimumFrameInterval == CMTime(value: 1, timescale: 4))
             capturer.stop()
         }
@@ -719,7 +719,7 @@ import Testing
         // 3) Standalone ScreenCapturer (e.g. LocalTestCapture / probe) defaults to 4 fps.
         let standalone = ScreenCapturer(options: CaptureOptions(), clock: SessionClock()) { _ in }
         defer { standalone.stop() }
-        #expect(!standalone.skydiveSampling)
+        #expect(!standalone.stardiveSampling)
         #expect(standalone.configuration(for: SecureFieldMaskTests.area).minimumFrameInterval == CMTime(value: 1, timescale: 4))
         #expect(standalone.configuration(for: SecureFieldMaskTests.area).queueDepth == 3)
     }
@@ -732,7 +732,7 @@ import Testing
         do {
             let box = TraceBox()
             var now = 0.0
-            let c = Self.makeCapturer(maxFPS: 4, heartbeat: 1.0, skydive: true, clockNow: { now }, box: box)
+            let c = Self.makeCapturer(maxFPS: 4, heartbeat: 1.0, stardive: true, clockNow: { now }, box: box)
             defer { c.stop() }
             var verdict: SecureFieldMask.Verdict = .mask([])
             c.secureFields = { _ in verdict }
@@ -760,7 +760,7 @@ import Testing
             // Password field disappears before boundary flush -> fresh snapshot at 0.05 has cleared screen.
             verdict = .mask([])
             now = 0.05
-            c.noteSkydiveBoundary()
+            c.noteStarDiveBoundary()
             await box.waitForCount(2)
             let sent = try #require(box.frames.last)
             #expect(sent.captured == 0.05)
@@ -771,7 +771,7 @@ import Testing
         do {
             let box = TraceBox()
             var now = 0.0
-            let c = Self.makeCapturer(maxFPS: 4, heartbeat: 1.0, skydive: true, clockNow: { now }, box: box)
+            let c = Self.makeCapturer(maxFPS: 4, heartbeat: 1.0, stardive: true, clockNow: { now }, box: box)
             defer { c.stop() }
             var verdict: SecureFieldMask.Verdict = .mask([])
             c.secureFields = { _ in verdict }
@@ -787,7 +787,7 @@ import Testing
                 c.process(passwordScreen, status: .complete, displayTime: nil, captured: 0.02)
             }
             now = 0.05
-            c.noteSkydiveBoundary()
+            c.noteStarDiveBoundary()
             await box.waitForCount(2)
             let sent = try #require(box.frames.last)
             #expect(sent.captured == 0.05)
@@ -798,7 +798,7 @@ import Testing
         do {
             let box = TraceBox()
             var now = 0.0
-            let c = Self.makeCapturer(maxFPS: 4, heartbeat: 1.0, skydive: true, clockNow: { now }, box: box)
+            let c = Self.makeCapturer(maxFPS: 4, heartbeat: 1.0, stardive: true, clockNow: { now }, box: box)
             defer { c.stop() }
             var verdict: SecureFieldMask.Verdict = .mask([])
             c.secureFields = { _ in verdict }
@@ -813,7 +813,7 @@ import Testing
             }
             verdict = .mask([])
             now = 0.05
-            c.noteSkydiveBoundary()
+            c.noteStarDiveBoundary()
             c.queue.sync {}
             c.queue.sync {}
             #expect(box.frames.count == 1)
@@ -822,16 +822,16 @@ import Testing
     }
 
     @Test(arguments: [false, true])
-    func heartbeatPreservesGradualDriftBaseline(skydive: Bool) throws {
+    func heartbeatPreservesGradualDriftBaseline(stardive: Bool) throws {
         // CE2: +4 drift at heartbeat (<= threshold 6) must not advance gate baseline;
         // another +4 drift (+8 total) must trigger a changed frame.
         let box = TraceBox()
         var now = 0.0
-        let c = Self.makeCapturer(maxFPS: 4, heartbeat: 1.0, skydive: skydive, clockNow: { now }, box: box)
+        let c = Self.makeCapturer(maxFPS: 4, heartbeat: 1.0, stardive: stardive, clockNow: { now }, box: box)
         defer { c.stop() }
 
         func uniformBlock(_ shade: UInt8) throws -> CVPixelBuffer {
-            let pb = try Self.buffer(fill: Self.grayBGRA(shade), skydive: skydive)
+            let pb = try Self.buffer(fill: Self.grayBGRA(shade), stardive: stardive)
             CVPixelBufferLockBaseAddress(pb, [])
             let base = CVPixelBufferGetBaseAddress(pb)!
             let bpr = CVPixelBufferGetBytesPerRow(pb)
@@ -863,7 +863,7 @@ import Testing
         // lumaGrid, commits B to gate, and detects revert B -> A.
         let box = TraceBox()
         var now = 0.0
-        let c = Self.makeCapturer(maxFPS: 4, heartbeat: 1.0, skydive: true, clockNow: { now }, box: box)
+        let c = Self.makeCapturer(maxFPS: 4, heartbeat: 1.0, stardive: true, clockNow: { now }, box: box)
         defer { c.stop() }
         let bufA = try Self.buffer(fill: Self.grayBGRA(40))
         let bufB = try Self.buffer(fill: Self.grayBGRA(200))
@@ -874,7 +874,7 @@ import Testing
             now = 0.03
             c.process(bufB, status: .complete, displayTime: nil, captured: 0.03)
         }
-        c.noteSkydiveBoundary(after: 0.05, allowUnchanged: true)
+        c.noteStarDiveBoundary(after: 0.05, allowUnchanged: true)
         c.queue.sync {}
         #expect(c.queue.sync { c.hasPending })
 
@@ -936,7 +936,7 @@ import Testing
         c.appWindows = { _ in windows }
         var snapCallbacks: [(CVPixelBuffer?) -> Void] = []
         c.snapshot = { _, done in snapCallbacks.append(done) }
-        c.setSkydiveSampling(true)
+        c.setStarDiveSampling(true)
         c.queue.sync {}
 
         c.queue.sync {
@@ -970,7 +970,7 @@ import Testing
 
         // Boundary flush requests fresh snapshot #2 -> delivers fresh shade 220 without time regression.
         now = 1.05
-        c.noteSkydiveBoundary()
+        c.noteStarDiveBoundary()
         c.queue.sync {}
         #expect(snapCallbacks.count == 2)
         snapCallbacks[1](try Self.buffer(fill: Self.grayBGRA(220)))
@@ -985,7 +985,7 @@ import Testing
         // CE5: while held >= heartbeat at 30 fps, AX checks stay capped at maxFPS (<= 4/s).
         let box = TraceBox()
         var now = 0.0
-        let c = Self.makeCapturer(maxFPS: 4, heartbeat: 1.0, skydive: true, clockNow: { now }, box: box)
+        let c = Self.makeCapturer(maxFPS: 4, heartbeat: 1.0, stardive: true, clockNow: { now }, box: box)
         defer { c.stop() }
         var verdict: SecureFieldMask.Verdict = .mask([])
         var checks = 0
@@ -1021,14 +1021,14 @@ import Testing
     @Test func failedRateIncreaseKeepsOrdinaryStreamFrames() throws {
         var now = 0.0
         let box = TraceBox()
-        let c = Self.makeCapturer(skydive: false, clockNow: { now }, box: box)
+        let c = Self.makeCapturer(stardive: false, clockNow: { now }, box: box)
         defer { c.stop() }
         c.updateStreamConfiguration = { _, done in done(NSError(domain: "test", code: 1)) }
-        c.setSkydiveSampling(true)
+        c.setStarDiveSampling(true)
         c.queue.sync {}
         try c.queue.sync {
             for shade: UInt8 in [40, 220, 40, 220] {
-                let pb = try Self.buffer(fill: Self.grayBGRA(shade), skydive: false)
+                let pb = try Self.buffer(fill: Self.grayBGRA(shade), stardive: false)
                 c.process(pb, status: .complete, displayTime: nil, captured: now)
                 now += 0.25
             }
@@ -1042,13 +1042,13 @@ import Testing
     }
 
     @Test func streamAcceptsBothSizesOnlyUntilConfigurationAck() throws {
-        let c = Self.makeCapturer(skydive: false, clockNow: { 1 }, box: TraceBox())
+        let c = Self.makeCapturer(stardive: false, clockNow: { 1 }, box: TraceBox())
         defer { c.stop() }
-        let ordinary = try Self.buffer(fill: Self.grayBGRA(40), skydive: false)
+        let ordinary = try Self.buffer(fill: Self.grayBGRA(40), stardive: false)
         let aligned = try Self.buffer(fill: Self.grayBGRA(220))
         var ack: ((Error?) -> Void)?
         c.updateStreamConfiguration = { _, done in ack = done }
-        c.setSkydiveSampling(true)
+        c.setStarDiveSampling(true)
         try c.queue.sync {
             #expect(c.geometry(of: ordinary, displayTime: nil) != nil)
             #expect(c.geometry(of: aligned, displayTime: nil) != nil)
@@ -1065,7 +1065,7 @@ import Testing
     @Test func failedRateDecreaseCannotFloodOrdinaryCapture() throws {
         var now = 0.0
         let box = TraceBox()
-        let c = Self.makeCapturer(skydive: false, clockNow: { now }, box: box)
+        let c = Self.makeCapturer(stardive: false, clockNow: { now }, box: box)
         defer { c.stop() }
         var rates: [CMTimeScale] = []
         c.updateStreamConfiguration = { cfg, done in
@@ -1073,14 +1073,14 @@ import Testing
             rates.append(fps)
             done(fps == 4 ? NSError(domain: "test", code: 1) : nil)
         }
-        c.setSkydiveSampling(true)
+        c.setStarDiveSampling(true)
         c.queue.sync {}
         c.queue.sync {}
-        c.setSkydiveSampling(false)
+        c.setStarDiveSampling(false)
         c.queue.sync {}
         c.queue.sync {}
-        let bright = try Self.buffer(fill: Self.grayBGRA(220), skydive: true)
-        let dark = try Self.buffer(fill: Self.grayBGRA(40), skydive: true)
+        let bright = try Self.buffer(fill: Self.grayBGRA(220), stardive: true)
+        let dark = try Self.buffer(fill: Self.grayBGRA(40), stardive: true)
         c.queue.sync {
             for i in 0..<30 {
                 now = Double(i) / 30
@@ -1101,7 +1101,7 @@ import Testing
     }
 
     @Test func streamRateUpdatesSerializeWithAckAndReconcileAfterDisplayMoveAndStop() {
-        // CE6a: followDisplay TOCTOU — Skydive toggles ON during retarget then OFF before completion.
+        // CE6a: followDisplay TOCTOU — StarDive toggles ON during retarget then OFF before completion.
         do {
             var now = 0.0
             var opts = CaptureOptions()
@@ -1131,10 +1131,10 @@ import Testing
                 now = 1.5
                 c.refreshRegionIfDue()
             }
-            c.setSkydiveSampling(true)
+            c.setStarDiveSampling(true)
             let retargetApplied = c.configuration(for: d2, full: d2).minimumFrameInterval
             #expect(retargetApplied == CMTime(value: 1, timescale: 30))
-            c.setSkydiveSampling(false)
+            c.setStarDiveSampling(false)
             c.queue.sync {}
             applied.removeAll()
 
@@ -1142,17 +1142,17 @@ import Testing
             retargetDone?(ScreenCapturer.DisplayMove(full: d2, area: d2, filter: nil))
             c.queue.sync {}
             c.queue.sync {}
-            #expect(!c.skydiveSampling)
+            #expect(!c.stardiveSampling)
             #expect(applied == [CMTime(value: 1, timescale: 4)])
 
-            // Retarget completes with Skydive active while skydiveSampling == false -> must reconcile to 4 fps.
+            // Retarget completes with StarDive active while stardiveSampling == false -> must reconcile to 4 fps.
             applied.removeAll()
             c.appWindows = { _ in [DisplayMoveTests.onFirst] }
             c.queue.sync {
                 now = 3.0
                 c.refreshRegionIfDue()
             }
-            retargetDone?(ScreenCapturer.DisplayMove(full: d1, area: d1, filter: nil, appliedSkydive: true))
+            retargetDone?(ScreenCapturer.DisplayMove(full: d1, area: d1, filter: nil, appliedStarDive: true))
             c.queue.sync {}
             c.queue.sync {}
             #expect(applied == [CMTime(value: 1, timescale: 4)])
@@ -1167,11 +1167,11 @@ import Testing
             }
 
             // Rapid ON -> OFF while first update is still in flight: strictly serialized.
-            c.setSkydiveSampling(true)
+            c.setStarDiveSampling(true)
             c.queue.sync {}
             #expect(pendingUpdates.count == 1 && pendingUpdates[0].fps == 30)
 
-            c.setSkydiveSampling(false)
+            c.setStarDiveSampling(false)
             c.queue.sync {}
             #expect(pendingUpdates.count == 1)  // must wait for first ack
 
@@ -1188,7 +1188,7 @@ import Testing
             #expect(pendingUpdates.count == 2)
 
             // Failed update does not falsely claim applied; toggling while stopped emits nothing.
-            c.setSkydiveSampling(true)
+            c.setStarDiveSampling(true)
             c.queue.sync {}
             #expect(pendingUpdates.count == 3 && pendingUpdates[2].fps == 30)
             c.stop()
@@ -1214,7 +1214,7 @@ import Testing
         var now = 1.60486
         var snapshotCalls = 0
         let staticPB = try Self.buffer(fill: Self.grayBGRA(120))
-        let c = Self.makeCapturer(maxFPS: 4, heartbeat: 1.0, skydive: false, clockNow: { now }, box: box)
+        let c = Self.makeCapturer(maxFPS: 4, heartbeat: 1.0, stardive: false, clockNow: { now }, box: box)
         c.actionQuietDelay = 0.01
         c.snapshot = { cfg, done in
             snapshotCalls += 1
@@ -1259,7 +1259,7 @@ import Testing
         let box = TraceBox()
         var now = 0.50
         var snaps: [(CVPixelBuffer?) -> Void] = []
-        let c = Self.makeCapturer(skydive: true, clockNow: { now }, box: box)
+        let c = Self.makeCapturer(stardive: true, clockNow: { now }, box: box)
         defer { c.stop() }
         c.actionQuietDelay = 10
         c.snapshot = { _, done in snaps.append(done) }
@@ -1270,7 +1270,7 @@ import Testing
         }
         try #require(snaps.count == 1 && c.queue.sync { c.snapshotPending && !c.hasPending })
         let posted = 1.62739
-        c.noteSkydiveBoundary(after: posted, allowUnchanged: true)
+        c.noteStarDiveBoundary(after: posted, allowUnchanged: true)
         try Self.emptyCallback(c)
         c.queue.sync {
             now = 1.80
@@ -1300,7 +1300,7 @@ import Testing
         let box = TraceBox()
         var snaps: [(CVPixelBuffer?) -> Void] = []
         var now = 0.50
-        let c = Self.makeCapturer(skydive: true, clockNow: { now }, box: box)
+        let c = Self.makeCapturer(stardive: true, clockNow: { now }, box: box)
         defer { c.stop() }
         c.actionQuietDelay = 10
         c.snapshot = { _, done in snaps.append(done) }
@@ -1310,7 +1310,7 @@ import Testing
             c.quietTick()
         }
         try #require(snaps.count == 1)
-        c.noteSkydiveBoundary(after: 1.62739, allowUnchanged: true)
+        c.noteStarDiveBoundary(after: 1.62739, allowUnchanged: true)
         c.queue.sync { now = 1.64 }
         snaps[0](base)
         c.queue.sync {
@@ -1331,13 +1331,13 @@ import Testing
             let box = TraceBox()
             var now = 1.60
             var snapshots = 0
-            let c = Self.makeCapturer(skydive: true, clockNow: { now }, box: box)
+            let c = Self.makeCapturer(stardive: true, clockNow: { now }, box: box)
             c.actionQuietDelay = 10
             c.snapshot = { _, done in snapshots += 1; done(basePB) }
             defer { c.stop() }
 
             c.queue.sync { c.process(basePB, status: .complete, displayTime: nil, captured: 1.60) }
-            c.noteSkydiveBoundary(after: 1.62739, allowUnchanged: true)
+            c.noteStarDiveBoundary(after: 1.62739, allowUnchanged: true)
             c.queue.sync {
                 #expect(c.hasActionFallback)
                 now = 1.65
@@ -1360,13 +1360,13 @@ import Testing
             let box = TraceBox()
             var snaps: [(CVPixelBuffer?) -> Void] = []
             var now = 1.60
-            let c = Self.makeCapturer(skydive: true, clockNow: { now }, box: box)
+            let c = Self.makeCapturer(stardive: true, clockNow: { now }, box: box)
             c.actionQuietDelay = 10
             c.snapshot = { _, done in snaps.append(done) }
             defer { c.stop() }
 
             c.queue.sync { c.process(basePB, status: .complete, displayTime: nil, captured: 1.60) }
-            c.noteSkydiveBoundary(after: 1.62739, allowUnchanged: true)
+            c.noteStarDiveBoundary(after: 1.62739, allowUnchanged: true)
             c.queue.sync {
                 now = 1.620
                 c.flushActionBoundary()
@@ -1380,7 +1380,7 @@ import Testing
             }
             #expect(box.frames.count == 2 && box.frames[1].captured == 1.82)
             // The next action was posted before 1.82, but finished its readback later.
-            c.noteSkydiveBoundary(after: 1.79, allowUnchanged: true)
+            c.noteStarDiveBoundary(after: 1.79, allowUnchanged: true)
             c.queue.sync { #expect(!c.hasActionFallback) }
             snaps[0](basePB)
             c.queue.sync {}
@@ -1392,13 +1392,13 @@ import Testing
             let box = TraceBox()
             var snaps: [(CVPixelBuffer?) -> Void] = []
             var now = 1.60
-            let c = Self.makeCapturer(skydive: true, clockNow: { now }, box: box)
+            let c = Self.makeCapturer(stardive: true, clockNow: { now }, box: box)
             c.actionQuietDelay = 10
             c.snapshot = { _, done in snaps.append(done) }
             defer { c.stop() }
 
             c.queue.sync { c.process(basePB, status: .complete, displayTime: nil, captured: 1.60) }
-            c.noteSkydiveBoundary(after: 1.62739, allowUnchanged: true)
+            c.noteStarDiveBoundary(after: 1.62739, allowUnchanged: true)
             c.queue.sync {
                 now = 1.80
                 c.flushActionBoundary()
@@ -1406,7 +1406,7 @@ import Testing
             }
             switch teardown {
             case "stop": c.stop()
-            case "disable": c.setSkydiveSampling(false)
+            case "disable": c.setStarDiveSampling(false)
             default: c.streamStopped(NSError(domain: "SCStreamErrorDomain", code: -3815))
             }
             c.queue.sync {}
@@ -1440,9 +1440,9 @@ import Testing
             c.retarget = { _, _, _ in }
             c.actionQuietDelay = 10
             c.snapshot = { _, done in snaps.append(done) }
-            c.setSkydiveSampling(true)
+            c.setStarDiveSampling(true)
             c.queue.sync { c.process(basePB, status: .complete, displayTime: nil, captured: 0.0) }
-            c.noteSkydiveBoundary(after: 0.10, allowUnchanged: true)
+            c.noteStarDiveBoundary(after: 0.10, allowUnchanged: true)
             c.queue.sync {
                 now = 0.20
                 c.flushActionBoundary()
@@ -1462,7 +1462,7 @@ import Testing
             let box = TraceBox()
             var now = 1.60
             var verdict: SecureFieldMask.Verdict = .mask([])
-            let c = Self.makeCapturer(skydive: true, clockNow: { now }, box: box)
+            let c = Self.makeCapturer(stardive: true, clockNow: { now }, box: box)
             c.actionQuietDelay = 10
             c.secureFields = { _ in verdict }
             c.snapshot = { _, done in done(postPB) }
@@ -1470,7 +1470,7 @@ import Testing
 
             c.queue.sync { c.process(basePB, status: .complete, displayTime: nil, captured: 1.60) }
             verdict = .mask([SecureFieldMaskTests.field])
-            c.noteSkydiveBoundary(after: 1.62739, allowUnchanged: true)
+            c.noteStarDiveBoundary(after: 1.62739, allowUnchanged: true)
             c.queue.sync {
                 now = 1.80
                 c.flushActionBoundary()
@@ -1480,7 +1480,7 @@ import Testing
             #expect(MaskTests.luma(try #require(box.frames.last?.jpeg)).px[32 * 256 + 96] < 10)
 
             verdict = .hold(.noBounds)
-            c.noteSkydiveBoundary(after: 1.90, allowUnchanged: true)
+            c.noteStarDiveBoundary(after: 1.90, allowUnchanged: true)
             c.queue.sync {
                 now = 2.05
                 c.flushActionBoundary()
@@ -1490,7 +1490,7 @@ import Testing
 
             var askedWhileHeld = 0
             c.snapshot = { _, done in askedWhileHeld += 1; done(postPB) }
-            c.noteSkydiveBoundary(after: 2.10, allowUnchanged: true)
+            c.noteStarDiveBoundary(after: 2.10, allowUnchanged: true)
             c.queue.sync {
                 now = 2.15
                 c.process(postPB, status: .complete, displayTime: nil, captured: 2.15)
@@ -1508,12 +1508,12 @@ import Testing
         let box = TraceBox()
         var now = 1.60
         var finish: ((CVPixelBuffer?) -> Void)?
-        let c = Self.makeCapturer(skydive: true, clockNow: { now }, box: box)
+        let c = Self.makeCapturer(stardive: true, clockNow: { now }, box: box)
         defer { c.stop() }
         c.actionQuietDelay = 10
         c.snapshot = { _, done in finish = done }
         c.queue.sync { c.process(base, status: .complete, displayTime: nil, captured: now) }
-        c.noteSkydiveBoundary(after: 1.63, allowUnchanged: true)
+        c.noteStarDiveBoundary(after: 1.63, allowUnchanged: true)
         c.queue.sync {
             now = 1.80
             c.flushActionBoundary()
@@ -1543,12 +1543,12 @@ import Testing
         let box = TraceBox()
         var now = 1.60
         var respond: ((CVPixelBuffer?) -> Void)?
-        let c = Self.makeCapturer(skydive: true, clockNow: { now }, box: box)
+        let c = Self.makeCapturer(stardive: true, clockNow: { now }, box: box)
         defer { c.stop() }
         c.actionQuietDelay = 10
         c.snapshot = { _, done in respond = done }
         c.queue.sync { c.process(base, status: .complete, displayTime: nil, captured: now) }
-        c.noteSkydiveBoundary(after: 1.63, allowUnchanged: true)
+        c.noteStarDiveBoundary(after: 1.63, allowUnchanged: true)
         c.queue.sync {
             now = 1.80
             c.flushActionBoundary()
@@ -1574,7 +1574,7 @@ import Testing
         let flash = try Self.buffer(fill: Self.grayBGRA(155))
         let box = TraceBox()
         var now = 1.60
-        let c = Self.makeCapturer(skydive: true, clockNow: { now }, box: box)
+        let c = Self.makeCapturer(stardive: true, clockNow: { now }, box: box)
         defer { c.stop() }
         c.actionQuietDelay = 10
         c.snapshot = { _, done in done(base) }
@@ -1583,7 +1583,7 @@ import Testing
             now = 1.68
             c.process(flash, status: .complete, displayTime: nil, captured: now)
             #expect(c.hasPending)
-            c.noteSkydiveBoundary(after: 1.63, allowUnchanged: true)
+            c.noteStarDiveBoundary(after: 1.63, allowUnchanged: true)
         }
         c.queue.sync {}
         c.queue.sync {}

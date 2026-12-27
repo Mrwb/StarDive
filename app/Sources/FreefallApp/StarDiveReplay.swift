@@ -1,6 +1,6 @@
 import Foundation
 
-enum SkydiveReplay: Equatable {
+enum StarDiveReplay: Equatable {
     case idle, connecting, requested, unconfirmed
     case recording(Episode), closing(Episode), ready(Episode)
 
@@ -38,7 +38,7 @@ enum SkydiveReplay: Equatable {
         }
     }
 
-    static let root = URL.applicationSupportDirectory.appending(path: "StarDive/Skydive Replays")
+    static let root = URL.applicationSupportDirectory.appending(path: "StarDive/StarDive Replays")
 
     // Recheck on click. The service replaces index.html when the stream closes.
     func destination(folder: Bool, root: URL = Self.root, saved: URL? = nil) -> URL? {

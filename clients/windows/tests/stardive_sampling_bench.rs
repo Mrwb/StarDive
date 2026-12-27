@@ -5,7 +5,7 @@
 //!
 //! Run with:
 //!   cargo test --manifest-path clients/Cargo.toml --locked -p freefall-windows \
-//!     --test skydive_sampling_bench -- --ignored --nocapture
+//!     --test stardive_sampling_bench -- --ignored --nocapture
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -133,7 +133,7 @@ fn live_wgc_30fps_sampling_and_4fps_video_cap() {
     let scope = CaptureScope::Private {
         display: 1,
         binding,
-        name: "skydive_sampling_bench".into(),
+        name: "stardive_sampling_bench".into(),
     };
     let mut cap = WinCapture::new(Some(binding)).expect("WinCapture::new");
     cap.refresh();

@@ -5,10 +5,10 @@ import Testing
 @testable import FreefallApp
 
 @MainActor
-struct SkydiveModeTests {
+struct StarDiveModeTests {
     @Test(arguments: ["Local", Bailian.name])
-    func missingSharedTargetEndsSkydive(provider: String) throws {
-        let suite = "SkydiveModeTests.\(UUID().uuidString)"
+    func missingSharedTargetEndsStarDive(provider: String) throws {
+        let suite = "StarDiveModeTests.\(UUID().uuidString)"
         let store = try #require(UserDefaults(suiteName: suite))
         defer { store.removePersistentDomain(forName: suite) }
         store.set(provider, forKey: "provider")
@@ -18,7 +18,7 @@ struct SkydiveModeTests {
         state.keyIsSaved = { $0 == Bailian.key }
         state.captureMode = .screen
         state.privateApp = ""
-        #expect(state.usesSkydive)
+        #expect(state.usesStarDive)
         state.live = true
         state.captureMode = .app
         #expect(state.needsTarget)
@@ -28,8 +28,8 @@ struct SkydiveModeTests {
     }
 
     @Test(arguments: [true, false])
-    func skydiveKeepsTheDoubaoPlannerAndItsVoicePreferences(realtime: Bool) throws {
-        let suite = "SkydiveModeTests.\(UUID().uuidString)"
+    func stardiveKeepsTheDoubaoPlannerAndItsVoicePreferences(realtime: Bool) throws {
+        let suite = "StarDiveModeTests.\(UUID().uuidString)"
         let store = try #require(UserDefaults(suiteName: suite))
         defer { store.removePersistentDomain(forName: suite) }
         store.set(Doubao.name, forKey: "provider")
@@ -72,14 +72,14 @@ struct SkydiveModeTests {
 }
 
 @MainActor @Test(arguments: [AppEdition.openSource, .official])
-func raixisSkydiveFollowsAccountAndRequiresSeparateConsent(edition: AppEdition) throws {
-    let suite = "RaixisSkydive.\(UUID().uuidString)"
+func raixisStarDiveFollowsAccountAndRequiresSeparateConsent(edition: AppEdition) throws {
+    let suite = "RaixisStarDive.\(UUID().uuidString)"
     let store = try #require(UserDefaults(suiteName: suite))
     defer { store.removePersistentDomain(forName: suite) }
     store.set(RaixisAccount.providerName, forKey: "provider")
     store.set(RaixisAccount.defaultModel, forKey: "model")
     store.set(true, forKey: "seedRealtime")
-    store.set(true, forKey: "skydiveForArk")
+    store.set(true, forKey: "stardiveForArk")
     store.set(LiveProviders.qwenDirect, forKey: "liveProvider")
     struct EmptyAudioInputs: AudioInputListing {
         func inputDevices() -> [AudioInputDevice] { [] }
@@ -116,12 +116,12 @@ func raixisSkydiveFollowsAccountAndRequiresSeparateConsent(edition: AppEdition) 
     #expect(state.brainEnvironment.isEmpty)
     SettingsView(state: state).liveEnginePicker.selection = LiveProviders.appDefault
     #expect(state.selectedLiveProvider == "raixis-realtime:qwen3.8-omni-flash-realtime")
-    #expect(state.usesSkydive && state.automaticIslandVoice)
+    #expect(state.usesStarDive && state.automaticIslandVoice)
     #expect(!state.usesSeedRealtime && !state.usesJev)
-    #expect(!state.canChooseSkydive && !state.localSkydive && !state.canAccessSkydiveReplay)
+    #expect(!state.canChooseStarDive && !state.localStarDive && !state.canAccessStarDiveReplay)
     #expect(state.keyAccountsForBrain.isEmpty)
     #expect(!state.consent.covers(state.recipients(includeLive: true)))
     state.raixisStatus = .signedOut
-    #expect(!state.usesSkydive && state.selectedLiveProvider == state.providerSpec)
+    #expect(!state.usesStarDive && state.selectedLiveProvider == state.providerSpec)
     #expect(!capabilities().contains("seed.direct"))
 }
