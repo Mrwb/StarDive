@@ -2607,6 +2607,7 @@ function island(){
       if(current()){
         if(e?.name==="OverconstrainedError"&&p.micDevice&&!mic)
           say("所选麦克风不可用","请重新连接设备，或在设置 → 模型与语音 → 语音中选择系统默认。","failure_visible");
+        else if(String(e).startsWith("已停止："))say("已停止",String(e).slice(4),"failure_visible");
         else say(gateway?"连续语音中断":"实时音视频中断",String(e),"failure_visible");
       }
     }
@@ -2687,7 +2688,8 @@ function island(){
         if(clearInput)input.value="";
         say("待核对",note);return true;
       }
-      if(gen===generation)say(/^(已取消|未授权)/.test(note)?"未授权":/^(已连续|键鼠安全|控制通道)/.test(note)?"已停止":"未完成",note);
+      if(gen===generation && note.startsWith("已停止："))say("已停止",note.slice(4),"failure_visible");
+      else if(gen===generation)say(/^(已取消|未授权)/.test(note)?"未授权":/^(已连续|键鼠安全|控制通道)/.test(note)?"已停止":"未完成",note);
       return false;
     }
     finally{state(false);}
@@ -2748,13 +2750,14 @@ function island(){
   listen("ui_surface",({payload:m})=>{islandSurfaceStore?.apply(m);});
   listen("ui_surface_close",({payload:m})=>{islandSurfaceStore?.close(m);});
   listen("ui_surface_escape",()=>{islandSurfaceStore?.handleEscapeStop();});
-  listen("cancel",()=>{
+  listen("cancel",event=>{
     resetEscape();cancelledGeneration=++generation;clearChoices();clearConfirm();islandSurfaceStore?.handleEscapeStop();stopSpeech();
     clearTimeout(collapse);delete pill.dataset.reply;
     live?.close();
     recording?.cancel();
     panel("clear");edit(false);
-    say("已停止","已执行的操作不会撤销，请核对结果");
+    if(typeof event?.payload==="string"&&event.payload.startsWith("已停止："))say("已停止",event.payload.slice(4),"failure_visible");
+    else say("已停止","已执行的操作不会撤销，请核对结果");
   });
   addEventListener("storage",e=>{
     if(e.key!==prefKey())return;

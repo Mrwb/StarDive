@@ -131,8 +131,11 @@ def locked(path):
                     raise TimeoutError("storage busy") from exc
                 time.sleep(0.02)
         prepare(path.parent)
-        metadata(path)
-        yield  # Closing the handle releases the lock, also on exceptions.
+        present = metadata(path) is not None
+        snapshot = read_existing(path)
+        if present != (snapshot is not None):
+            raise Changed("storage changed during read")
+        yield snapshot  # Closing the handle releases the lock, also on exceptions.
 
 
 def read_existing(path):
@@ -143,7 +146,34 @@ def read_existing(path):
         return f.read()
 
 
-def replace(path, data):
+class Changed(OSError):
+    """The file read under the advisory lock is no longer current."""
+
+
+@contextmanager
+def _verify(path, expected):
+    # Keep a read handle denying in-place writes until publication. Allow
+    # delete sharing for the same-directory rename. Compare the actual bytes,
+    # since legacy writers may keep both size and timestamp unchanged.
+    handle = None
+    if os.name == "nt":
+        import pywintypes
+        import win32file as wf
+
+        try:
+            handle = wf.CreateFile(str(path), wf.GENERIC_READ, 5, None, wf.OPEN_EXISTING, 0x00200000, None)
+        except pywintypes.error as exc:
+            raise Changed("cannot verify original file") from exc
+    try:
+        if read_existing(path) != expected:
+            raise Changed("storage changed before replacement")
+        yield
+    finally:
+        if handle is not None:
+            handle.Close()
+
+
+def replace(path, data, expected=None):
     prepare(path.parent)
     tmp = path.with_name(f".{path.name}-{uuid.uuid4().hex}.tmp")
     f = _create(tmp)
@@ -152,7 +182,50 @@ def replace(path, data):
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
-        metadata(path)
-        os.replace(tmp, path)
+        if expected is None:
+            # Atomic create-only. Never replace a file that appeared after read.
+            if os.name == "nt":
+                os.rename(tmp, path)
+            else:
+                os.link(tmp, path)
+        else:
+            with _verify(path, expected):
+                _publish(tmp, path)
     finally:
         tmp.unlink(missing_ok=True)
+
+
+def _publish(tmp, path):
+    if os.name != "nt":
+        os.replace(tmp, path)
+        return
+
+    # FileRenameInfoEx permits the read guard to remain open through the
+    # rename. MoveFileEx (os.replace) fails while that guard is live.
+    import ctypes as c
+
+    import pywintypes
+    import win32file as wf
+
+    size = len(str(path).encode("utf-16le"))
+
+    class RenameInfo(c.Structure):
+        _fields_ = [
+            ("flags", c.c_uint32),
+            ("root", c.c_void_p),
+            ("size", c.c_uint32),
+            ("name", c.c_wchar * (size // 2 + 1)),
+        ]
+
+    set_info = c.WinDLL("kernel32", use_last_error=True).SetFileInformationByHandle
+    set_info.argtypes = [c.c_void_p, c.c_int, c.c_void_p, c.c_uint32]
+    info = RenameInfo(3, None, size, str(path))  # REPLACE_IF_EXISTS | POSIX_SEMANTICS
+    try:
+        h = wf.CreateFile(str(tmp), 0x10000, 0, None, wf.OPEN_EXISTING, 0x00200000, None)
+    except pywintypes.error as exc:
+        raise PermissionError("cannot publish private file") from exc
+    try:
+        if not set_info(int(h), 22, c.byref(info), c.sizeof(info)):
+            raise c.WinError(c.get_last_error())
+    finally:
+        h.Close()

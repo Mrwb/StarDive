@@ -2,8 +2,9 @@
 //! Both runtimes lock <stem>.lock from the first read through the replacement.
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-use std::os::windows::io::FromRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -150,7 +151,7 @@ impl Private {
     }
 }
 
-pub(super) fn lock(path: &Path) -> io::Result<File> {
+pub(super) fn lock(path: &Path) -> io::Result<(File, Option<Vec<u8>>)> {
     let dir = path.parent().ok_or_else(denied)?;
     let security = Private::prepare(dir)?;
     let lock = path.with_extension("lock");
@@ -166,8 +167,12 @@ pub(super) fn lock(path: &Path) -> io::Result<File> {
             Err(e) => return Err(e.into()),
         }
     }
-    exists(path, false)?;
-    Ok(file)
+    let present = exists(path, false)?;
+    let snapshot = read(path)?;
+    if present != snapshot.is_some() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok((file, snapshot))
 }
 
 pub(super) fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
@@ -190,7 +195,7 @@ pub(super) fn read(path: &Path) -> io::Result<Option<Vec<u8>>> {
     }
 }
 
-pub(super) fn replace(path: &Path, data: &[u8]) -> io::Result<()> {
+pub(super) fn replace(path: &Path, data: &[u8], expected: Option<&[u8]>) -> io::Result<()> {
     let dir = path.parent().ok_or_else(denied)?;
     let security = Private::prepare(dir)?;
     let tmp = dir.join(format!(".storage-{:?}.tmp", windows::core::GUID::new()?));
@@ -198,11 +203,57 @@ pub(super) fn replace(path: &Path, data: &[u8]) -> io::Result<()> {
     let written = file.write_all(data).and_then(|_| file.sync_all());
     drop(file);
     let result = written.and_then(|_| {
-        exists(path, false)?;
-        fs::rename(&tmp, path)
+        let Some(expected) = expected else {
+            // Publish a new file atomically without replacing a racing creator.
+            return fs::hard_link(&tmp, path);
+        };
+        // Deny in-place writes while checking and publishing. Delete sharing
+        // is required for same-directory rename on Windows.
+        let _guard = File::options()
+            .read(true)
+            .share_mode(5)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(path)?;
+        if read(path)?.as_deref() != Some(expected) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        publish(&tmp, path)
     });
-    if result.is_err() {
+    if expected.is_none() || result.is_err() {
         let _ = fs::remove_file(tmp);
     }
     result
+}
+
+// FileRenameInfoEx lets us hold the read guard while replacing an existing
+// target. Ordinary MoveFileEx would fail with access denied in this case.
+fn publish(tmp: &Path, path: &Path) -> io::Result<()> {
+    let source = File::options()
+        .access_mode(0x10000)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(tmp)?;
+    let name: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let len = size_of_val(name.as_slice());
+    let bytes = size_of::<FILE_RENAME_INFO>() + len;
+    let mut buf = vec![0usize; bytes.div_ceil(size_of::<usize>())];
+    let info = buf.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    // SAFETY: the aligned, zeroed buffer includes the variable-length UTF-16
+    // filename. Both it and the owned source handle outlive the Win32 call.
+    unsafe {
+        (*info).Anonymous.Flags = 3; // REPLACE_IF_EXISTS | POSIX_SEMANTICS
+        (*info).FileNameLength = len as u32;
+        std::ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            std::ptr::addr_of_mut!((*info).FileName).cast(),
+            name.len(),
+        );
+        SetFileInformationByHandle(
+            HANDLE(source.as_raw_handle()),
+            FileRenameInfoEx,
+            info.cast(),
+            bytes as u32,
+        )?;
+    }
+    Ok(())
 }

@@ -650,7 +650,7 @@ static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 fn stop(app: &AppHandle) {
     let active = app.state::<session_host::SessionHost>().stop_active();
     if !active {
-        cancel_local(app);
+        cancel_local(app, None);
         let bg = app.clone();
         let _ = std::thread::Builder::new()
             .name("stardive-stop".into())
@@ -658,7 +658,7 @@ fn stop(app: &AppHandle) {
     }
 }
 
-fn cancel_local(app: &AppHandle) {
+fn cancel_local(app: &AppHandle, reason: Option<&str>) {
     let gate = app.state::<NativeMicGate>();
     let mut stream = gate.stream.lock().unwrap_or_else(|e| e.into_inner());
     gate.open.store(false, Ordering::Release);
@@ -670,7 +670,7 @@ fn cancel_local(app: &AppHandle) {
     let _ = app.emit_to("island", "confirm_dismiss", json!({}));
     let _ = app.emit_to("island", "ui_surface_escape", json!({}));
     let _ = app.emit_to("pinned", "ui_surface_escape", json!({}));
-    let _ = app.emit("cancel", ());
+    let _ = app.emit("cancel", reason);
     clear_overlay(app);
 }
 
