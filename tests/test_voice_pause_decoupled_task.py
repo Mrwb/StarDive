@@ -9,6 +9,7 @@ import math
 import struct
 from typing import AsyncIterator
 
+import pytest
 from PIL import Image
 
 from freefall.config import Config
@@ -428,6 +429,46 @@ def test_idle_manual_keep_task_pause_while_silent_or_discarded_closes_immediatel
             assert not any(s.get("task_active") is True for s in client_b.states)
         finally:
             await agent_b.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("discard", [False, True])
+def test_manual_pause_after_input_takeover_ignores_dormant_followup(monkeypatch, discard):
+    from types import SimpleNamespace
+
+    from freefall.live.qwen_duplex import PendingSpeech
+    from freefall.stardive.mailbox import TemporalAnchor
+
+    async def run():
+        agent, client, dial, _ = _make_duplex_live(monkeypatch, [])
+        await agent.start()
+        try:
+            duplex = agent.duplex
+            assert duplex is not None
+            # A finished follow-up has both saved content and an execution-queue item.
+            item = PendingSpeech(
+                TemporalAnchor(0.0, 0.0, duplex.epoch, 1),
+                "随后显示第二页",
+                b"",
+                None,
+                "follow_up",
+                speech=SimpleNamespace(replay_id=None),
+            )
+            duplex.mailbox.enqueue(item)
+            agent._queue.put_nowait(("mailbox", None))
+            await client.session.receive(json.dumps({"type": "computer.input.nack", "data": {"scope": "input"}}))
+            assert duplex.rebind and item.anchor.epoch < duplex.epoch
+            assert agent._queue.empty() and not agent.is_running_task()
+
+            if discard:
+                await client.session.receive(json.dumps({"type": "input.audio.end", "data": {"discard": True}}))
+            await client.session.receive(json.dumps({"type": "live.stop", "data": {"keep_task": True}}))
+            assert client.session.live is None
+            assert not any(state.get("task_active") for state in client.states)
+            assert not dial.called and not client.commands
+        finally:
+            await agent.close()
 
     asyncio.run(run())
 

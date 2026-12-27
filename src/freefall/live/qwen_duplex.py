@@ -489,7 +489,9 @@ class QwenDuplex:
     def has_pending_speech(self) -> bool:
         with self._gate_lock:
             gate_open = self.gate.state == "open"
-        if gate_open or self.current is not None or self.finishing is not None or bool(self.mailbox._pending):
+        # Runnable follow-ups have a mailbox item on the agent queue. A saved
+        # follow-up after input takeover has no such item and cannot drain itself.
+        if gate_open or self.current is not None or self.finishing is not None:
             return True
         return any(kind in _SPEECH_EVENT_KINDS for kind, _ in getattr(self.events, "_queue", ()))
 
@@ -523,9 +525,7 @@ class QwenDuplex:
         ):
             self.put("flush", ("flush", close_metrics))
             return True
-        return bool(
-            has_speech_events or self.current is not None or self.finishing is not None or self.mailbox._pending
-        )
+        return has_speech_events or self.current is not None or self.finishing is not None
 
     def flush(self):
         if self.gate.state == "open":
