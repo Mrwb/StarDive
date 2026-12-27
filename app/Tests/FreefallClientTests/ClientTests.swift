@@ -2,6 +2,7 @@ import ApplicationServices
 import AVFoundation
 import CoreGraphics
 import Foundation
+import os
 import Security
 import Testing
 @testable import FreefallClient
@@ -182,9 +183,9 @@ import Testing
         return c
     }
 
-    func executor(_ mode: InputMode) -> (Executor, RecordingPoster) {
+    func executor(_ mode: InputMode, clock: SessionClock = SessionClock()) -> (Executor, RecordingPoster) {
         let poster = RecordingPoster()
-        let e = Executor(mode: mode, targetApp: "FixtureApp", poster: poster)
+        let e = Executor(mode: mode, targetApp: "FixtureApp", poster: poster, clock: clock)
         e.frontmostPID = { 42 }
         e.frontmostWait = 0
         e.boundTarget = { ProcessIdentity(pid: 42, startSec: 1, startUsec: 0) }
@@ -1321,14 +1322,28 @@ extension ClientTests {
         .standard(.init(pid: pid, element: AXUIElementCreateApplication(pid)))
     }
 
+    // The first exit check follows the inter-tap wait. Model that instant
+    // independently of how long the test runner was descheduled.
+    private struct QuitTestClock {
+        private let nanos = OSAllocatedUnfairLock(initialState: UInt64(0))
+        var clock: SessionClock { SessionClock(uptimeNanos: { nanos.withLock { $0 } }) }
+        func afterFirstTap(milliseconds: UInt64 = 120) {
+            nanos.withLock { $0 = milliseconds * 1_000_000 }
+        }
+    }
+
     @Test(arguments: [true, false])
     func quitDoubleTapStaysOnTheSameProcess(_ shared: Bool) {
-        let (e, poster) = executor(.drive)
+        let time = QuitTestClock()
+        let (e, poster) = executor(.drive, clock: time.clock)
         e.quitWindow = Self.quitWindow
         e.restrictClicksToTarget = shared
         let target = e.boundTarget()
         if !shared { e.targetApp = nil }
-        e.hasExited = { $0 == target && poster.log.count == 6 }
+        e.hasExited = { process in
+            time.afterFirstTap()
+            return process == target && poster.log.count == 6
+        }
         e.quitSettleTimeout = 0
         let out = e.execute(line(shared ? "press cmd+q" : "press rightcmd+q"), mapping: nil,
                             frameRecipient: target)
@@ -1341,21 +1356,31 @@ extension ClientTests {
         #expect(poster.log.allSatisfy { $0.1 == .process(42) } && e.held.isEmpty)
     }
 
-    @Test func quitOnStableWindowWithoutExitProofStopsAfterTwoTaps() {
-        let (e, poster) = executor(.drive)
+    @Test(arguments: [120, 599])
+    func quitOnStableWindowWithoutExitProofStopsAfterTwoTaps(_ elapsedMs: UInt64) {
+        let time = QuitTestClock()
+        let (e, poster) = executor(.drive, clock: time.clock)
         e.quitWindow = Self.quitWindow
         e.quitSettleTimeout = 0
-        e.hasExited = { _ in false }
+        e.hasExited = { _ in
+            time.afterFirstTap(milliseconds: elapsedMs)
+            return false
+        }
         let out = e.execute(line("press cmd+q"), mapping: nil)
         #expect(out.error == "effect_unknown" && out.observed["posted"] == "6")
         #expect(poster.log.filter { $0.0.key == "q" && $0.0.kind == .keyDown }.count == 2)
+        #expect(e.held.isEmpty)
     }
 
-    @Test(arguments: ["exit", "dialog", "timeout", "window", "cancel", "reused", "focus", "veto", "betweenKeys"])
+    @Test(arguments: ["exit", "dialog", "timeout", "expired", "window", "cancel", "reused", "focus", "veto", "betweenKeys"])
     func quitStopsBeforeSecondQ(_ reason: String) {
-        let (e, poster) = executor(.drive)
+        let time = QuitTestClock()
+        let (e, poster) = executor(.drive, clock: time.clock)
         e.quitSettleTimeout = 0
-        e.hasExited = { _ in reason == "exit" && poster.log.count >= 3 }
+        e.hasExited = { _ in
+            time.afterFirstTap(milliseconds: reason == "expired" ? 600 : 120)
+            return reason == "exit" && poster.log.count >= 3
+        }
         e.targetAlive = { _ in reason != "reused" || poster.log.count < 3 }
         var front: pid_t = 42
         e.frontmostPID = { reason == "focus" && poster.log.count >= 3 ? 43 : front }
@@ -1395,11 +1420,15 @@ extension ClientTests {
             }
         }
         let poster = Intercepted()
-        let e = Executor(mode: .drive, poster: poster)
+        let time = QuitTestClock()
+        let e = Executor(mode: .drive, poster: poster, clock: time.clock)
         let target = ProcessIdentity(pid: 42, startSec: 1, startUsec: 0)
         e.frontmostPID = { 42 }
         e.targetAlive = { $0 == target }
-        e.hasExited = { _ in false }
+        e.hasExited = { _ in
+            time.afterFirstTap()
+            return false
+        }
         e.quitSettleTimeout = 0
         e.quitWindow = Self.quitWindow
         let out = e.execute(line("press cmd+q"), mapping: nil, frameRecipient: target)

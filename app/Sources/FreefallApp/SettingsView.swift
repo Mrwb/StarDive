@@ -394,9 +394,11 @@ struct SettingsView: View {
         PreferenceGroup(tr("屏幕标注", "Screen annotations"), icon: "pencil.tip") {
             PreferenceSwitch(tr("允许屏幕标注", "Draw on screen"),
                              tr("按 Esc 清除，点击单个标注可关闭。", "Esc clears all. Click a mark to dismiss."), $state.drawingOn)
-            PreferenceSwitch(tr("让模型看到自己的标注", "Include annotations in captures"),
-                             tr("单应用共享时自动排除标注。", "Automatically excluded in one-app sharing."),
-                             $state.drawingsVisible)
+            if !RaixisAccount.isRaixisOnly(edition: state.edition) {
+                PreferenceSwitch(tr("让模型看到自己的标注", "Include annotations in captures"),
+                                 tr("单应用共享时自动排除标注。", "Automatically excluded in one-app sharing."),
+                                 $state.drawingsVisible)
+            }
         }
         startupSection
     }
