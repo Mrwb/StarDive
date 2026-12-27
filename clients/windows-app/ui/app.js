@@ -242,6 +242,7 @@ function voiceProfile(hooks={}){
   let status={loaded:false,enrolled:false,enabled:false,broken:false,migrated:false};
   let deleting=false,active=null,pending=false,wizardCtx=null;
   const isEnrolled=()=>Boolean(status.enrolled);
+  const profileUse=official?"连续语音将用这份声纹核对说话人。":"单次录音与连续语音共用这份声纹。";
   const modal=$("voiceWizardModal");
   const isEnabled=()=>Boolean(status.enabled&&isEnrolled());
   listen("voice-model-progress",({payload})=>wizardCtx?.progress(payload));
@@ -282,7 +283,7 @@ function voiceProfile(hooks={}){
         if(status.enabled)hooks.onEnabled?.();
         else hooks.onDisabled?.();
       }
-      render(action==="enroll"?"已完成 "+VOICE_ENROLL_SECONDS+" 秒声纹录制，单次录音与连续语音已共用。":undefined);
+      render(action==="enroll"?"已完成 "+VOICE_ENROLL_SECONDS+" 秒声纹录制。"+profileUse:undefined);
     }catch(e){
       failed=true;
       if(action==="status")status.loaded=false;
@@ -396,7 +397,7 @@ function voiceProfile(hooks={}){
       cancelBtn.textContent=stage==="recording"?"取消录制":opts.skipLabel||"取消";
       const startLabel=opts.repair?"重新录制（10 秒）":"开始录制（10 秒）";
       $("vwHeading").textContent=stage==="done"?"个人声纹已开启":opts.repair?"当前声纹不可用，请重新录制":"录制个人声纹";
-      $("vwIntro").textContent=stage==="done"?"单次录音与连续语音现在共用这份声纹。":
+      $("vwIntro").textContent=stage==="done"?profileUse:
         opts.repair?"已保存的声纹无法用于当前版本。重新录制后，将替换原有声纹并开启「仅响应我的声音」。":
         opts.replacing?"保存后将替换这台电脑上的旧声纹，并开启「仅响应我的声音」。跳过会保留原有声纹。":
         "录制后将开启「仅响应我的声音」，减少周围交谈和电视声音的干扰。你也可以稍后再录。";
