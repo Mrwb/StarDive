@@ -122,6 +122,7 @@ struct HighRiskKeyboardAndTimeoutTests {
             "sensitive_return_voice_bypass_blocked",
             "dialog_click_timeout_deny",
             "headless_sensitive_timeout",
+            "island_sensitive_click_timeout",
         ] {
             var config = SessionConfig()
             config.mode = .drive
@@ -129,6 +130,7 @@ struct HighRiskKeyboardAndTimeoutTests {
             config.inputTap = false
             let poster = RecordingPoster()
             let overlay = kind == "headless_sensitive_timeout" ? nil : OverlayController()
+            overlay?.islandMode = kind == "island_sensitive_click_timeout"
             var now = 0.0
             overlay?.model.clock = { now }
             overlay?.model.injectedReason = { nil }
@@ -160,6 +162,8 @@ struct HighRiskKeyboardAndTimeoutTests {
             var shownSummary = ""
             var outcome: ExecOutcome?
             session.events.commandDone = { _, out in outcome = out }
+            var unavailable = false
+            session.events.confirmationUnavailable = { unavailable = true }
             session.events.confirmationShown = { req in
                 shown += 1
                 shownSummary = req.summary
@@ -203,6 +207,9 @@ struct HighRiskKeyboardAndTimeoutTests {
                 #expect(shown == 0, "Ordinary non-sensitive \(kind) must not block on AX timeout")
                 #expect(outcome?.ok == true)
                 #expect(!poster.log.isEmpty)
+            } else if kind == "island_sensitive_click_timeout" {
+                #expect(unavailable && shown == 0 && overlay?.model.confirm == nil)
+                #expect(outcome?.ok == false && poster.log.isEmpty)
             } else if kind == "headless_sensitive_timeout" {
                 #expect(shown == 0)
                 #expect(outcome?.ok == false && outcome?.error == "local_ax_guard_timeout")

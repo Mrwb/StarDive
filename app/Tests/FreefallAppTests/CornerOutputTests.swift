@@ -122,7 +122,7 @@ import Testing
     state.overlay.model.requestConfirm(id: "one", summary: "Approve?", countdown: 10)
     island.refresh()
     panel.sync(visible: display, pill: .zero)
-    #expect(panel.isVisible && panel.canBecomeKey && !panel.isKeyWindow)
+    #expect(panel.isVisible && !panel.canBecomeKey && !panel.isKeyWindow)
     #expect(store.readingCovered && store.items.last?.id == card.id)
     #expect(store.visibleItems.isEmpty)
     let pinned = PinnedSurfaceController.topRightFrame(size: CGSize(width: 304, height: 80), visible: display)

@@ -780,19 +780,19 @@ func islandTalkKeyStillSendsOneUtteranceWithoutStartingLive() {
     model.injectedReason = { nil }
     model.clock = { BuddyModel.now - 1 }
     session.handle(Envelope(type: EventType.confirmRequest, ts: 1, data: [
-        "confirm_id": "c", "summary": "Send?", "countdown_s": 60, "voice": true,
+        "confirm_id": "c", "summary": "确定删除这个文件吗？", "countdown_s": 60, "voice": true,
     ]))
     model.clock = { BuddyModel.now }
     island.refresh()
     let card = try #require(state.pendingDecision)
     #expect(card.voice && card.total == 30 && island.phase == .approval)
-    state.approve(card, source: .voice)
+    island.send(.edit)
     #expect(replies.isEmpty)
     mic.emit(Data(repeating: 32, count: 1920))
     await withCheckedContinuation { c in DispatchQueue.main.async { c.resume() } }
     session.handle(Envelope(type: EventType.liveTranscript, ts: 2, data: [
         "confirm_id": "c", "audio_seq": .number(Double(state.audioSeq)),
-        "text": "允许本次", "final": true, "role": "user",
+        "text": "确定，删掉吧", "final": true, "role": "user",
     ]))
     island.refresh()
     #expect(replies == [ConfirmReply(confirmID: "c", approved: true)])

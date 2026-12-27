@@ -1278,15 +1278,6 @@ final class AppState: ObservableObject {
         overlay.model.answerConfirm(false)
     }
 
-    /// Resolve only the request the person actually saw, using the original
-    /// executor guard for synthetic input and the half-second settling period.
-    func approve(_ displayed: BuddyModel.Confirm, source: BuddyModel.ConfirmSource) {
-        guard source != .program, source != .voice, let current = overlay.model.confirm,
-              current.id == displayed.id, current.start == displayed.start,
-              current.remaining(at: BuddyModel.now) > 0 else { return }
-        overlay.model.answerConfirm(true, source: source)
-    }
-
     var canStop: Bool {
         current != nil || pendingDecision != nil || menuBarActivity.isActive || awaitingLiveStart || live || listening || wantsLive || !pendingText.isEmpty
     }
@@ -1298,7 +1289,7 @@ final class AppState: ObservableObject {
 
     // A task label alone never authorizes an action.
     var decisionHint: String {
-        tr("请在右上角核对操作", "Review the request in the top right")
+        tr("等你回答", "Waiting for your answer")
     }
 
     func useReplyAsDraft() {
@@ -2905,6 +2896,11 @@ final class AppState: ObservableObject {
             guard let self, let s, self.session === s else { return }
             self.taskUpdated(t)
         }
+        s.events.confirmationUnavailable = { [weak self, weak s] in
+            guard let self, let s, self.session === s else { return }
+            self.showAnswer(tr("当前无法通过语音确认，这一步没有执行。请在原应用中手动完成。",
+                               "Voice confirmation is unavailable. This step was skipped. Please complete it in the app."))
+        }
         var pending: HistoryDecision?
         s.events.confirmationShown = { [weak self, weak s] request in
             guard let self, let s, self.session === s else { return }
@@ -3987,9 +3983,15 @@ final class AppState: ObservableObject {
     }
 
     func showAnswer(_ text: String, question: Bool = false, options: [String] = []) {
-        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Older local brains sent authorization as a pair of clickable choices.
+        let legacyConfirmation = question && options == ["允许本次", "取消"]
+        var t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let legacyHint = "可直接说「允许」或点击下方按钮确认。"
+        if legacyConfirmation && t.hasSuffix(legacyHint) {
+            t = t.dropLast(legacyHint.count).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         guard !t.isEmpty, demo != .running, !firstLook else { return }
-        let cleanedOptions: [String] = question
+        let cleanedOptions: [String] = question && !legacyConfirmation
             ? Array(options.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.prefix(4))
             : []
         let wasAnswerQuestion = answerOwnedQuestion || !questionOptions.isEmpty

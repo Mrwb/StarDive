@@ -40,7 +40,6 @@ struct StopControl: View {
 /// The input pill and its non-activating answer card follow one session and display.
 final class CornerAnswerPanel: PinnedSurfacePanel {
     let session: IslandSession
-    override var canBecomeKey: Bool { session.corner?.phase == .approval }
 
     init(session: IslandSession) {
         self.session = session
@@ -59,9 +58,8 @@ final class CornerAnswerPanel: PinnedSurfacePanel {
     }
 
     func sync(visible: NSRect, pill: NSRect) {
-        guard let card = session.corner else { orderOut(nil); return }
+        guard session.corner != nil else { orderOut(nil); return }
         session.state.overlay.drawing.store.setReadingCovered(true)
-        if card.phase != .approval && isKeyWindow { resignKey() }
         let target = Self.position(size: session.cornerSize, visible: visible, pill: pill)
         session.state.surfaceStore.answerFrame = target
         setFrame(target, display: true)
@@ -112,7 +110,6 @@ final class IslandPanel: NSPanel {
         }
         session.didChange = { [weak self] next in self?.transition(to: next) }
         session.finishEditing = { [weak self] in self?.finishEditing() }
-        session.focusDecision = { [weak self] in self?.answerPanel.makeKeyAndOrderFront(nil) }
         screenObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
         ) { [weak self] _ in

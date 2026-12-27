@@ -1,5 +1,5 @@
 """Regression and adversarial tests for macOS fast-brain gate convergence,
-non-blocking multi-step continuation, and Codex-style voice/click single-gate confirmation.
+non-blocking multi-step continuation, and conversational single-gate confirmation.
 """
 
 from __future__ import annotations
@@ -349,16 +349,17 @@ def test_macos_open_already_frontmost_and_barge_in_clears_stale_unknown_lines():
 
 
 @pytest.mark.parametrize(
-    "approval_mode", ["click_option", "voice_transcript", "pure_audio_confirm_allow", "cancel", "toctou_changed"]
+    "approval_mode", ["text_reply", "natural_delete", "voice_transcript", "pure_audio_confirm_allow", "cancel", "toctou_changed"]
 )
-def test_codex_style_high_risk_confirm_handoff_voice_click_and_toctou(approval_mode):
+def test_high_risk_confirm_handoff_dialogue_and_toctou(approval_mode):
     """Single lightweight high-risk gate: client returns local_ax_guard_confirm -> screen question
-    with [允许本次, 取消] -> voice or click executes 1-shot via confirm_token with TOCTOU guard."""
+    without buttons -> a direct reply executes 1-shot via confirm_token with TOCTOU guard."""
 
     async def run():
         holder: list[Session | None] = [None]
-        token = "cfm_send_once_001"
-        summary = "要点击含「发送」的控件吗？"
+        token = "cfm_action_once_001"
+        done = "已删除" if approval_mode == "natural_delete" else "已发送"
+        summary = "确定删除文件吗？" if approval_mode == "natural_delete" else "要点击含「发送」的控件吗？"
 
         def on_cmd(ws, s, cmd):
             now = s.clock.now()
@@ -398,9 +399,9 @@ def test_codex_style_high_risk_confirm_handoff_voice_click_and_toctou(approval_m
         holder[0] = s
 
         replies = (
-            ["click 800 900", "confirm_allow", "done 已发送"]
+            ["click 800 900", "confirm_allow", f"done {done}"]
             if approval_mode == "pure_audio_confirm_allow"
-            else ["click 800 900", "done 已发送"]
+            else ["click 800 900", f"done {done}"]
         )
         adapter = _ScriptedAdapter(replies)
         agent = s.live = QwenDirectLiveAgent(
@@ -416,18 +417,20 @@ def test_codex_style_high_risk_confirm_handoff_voice_click_and_toctou(approval_m
             _push_frame(s, 1, 1280, 831, _jpeg(1280, 831, (20, 20, 20)))
             await agent._run_utterance(bytes(640))
 
-            # Turn 1 paused cleanly with Codex-style question & capsule options; zero server confirm.request!
+            # Turn 1 paused cleanly with a conversational question; zero server confirm.request!
             assert not ws.confirm_requests
             assert agent._pending_confirm is not None and agent._pending_confirm.token == token
             assert agent._checkpoint_paused is True
             assert ws.answers[-1]["kind"] == "question"
-            assert ws.answers[-1]["options"] == ["允许本次", "取消"]
-            assert summary in ws.answers[-1]["text"]
+            assert not ws.answers[-1].get("options")
+            assert ws.answers[-1]["text"] == summary
             assert len(ws.commands) == 1
 
-            # Turn 2: user responds via click, local-ASR voice, pure-audio voice, or cancel
-            if approval_mode == "click_option":
+            # Turn 2: user responds via text, local-ASR voice, pure-audio voice, or cancel
+            if approval_mode == "text_reply":
                 await agent._run_utterance(None, "允许本次", text_input=True)
+            elif approval_mode == "natural_delete":
+                await agent._run_utterance(bytes(640), local_transcript="确定，删掉吧。")
             elif approval_mode == "voice_transcript":
                 await agent._run_utterance(bytes(640), local_transcript="发吧")
             elif approval_mode == "pure_audio_confirm_allow":
@@ -446,7 +449,7 @@ def test_codex_style_high_risk_confirm_handoff_voice_click_and_toctou(approval_m
                 assert "目标窗口或控件已变化" in ws.answers[-1]["text"]
             else:
                 assert len(ws.commands) == 2 and ws.commands[1].get("confirm_token") == token
-                assert ws.answers[-1]["text"] == "已发送"
+                assert ws.answers[-1]["text"] == done
         finally:
             await agent.close()
 
@@ -579,7 +582,7 @@ def test_pre_prompt_queued_speech_cannot_approve_later_confirm_handoff(monkeypat
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("phrase", ["允许", "发吧", "取消", "native_pause"])
+@pytest.mark.parametrize("phrase", ["允许", "发吧", "确定，删掉吧。", "取消", "native_pause"])
 def test_duplex_voice_confirm_cancel_and_native_pure_audio_preview_suppression(monkeypatch, phrase):
     """P1-5, P1-6, P1-7:
     - Local-ASR '允许'/'发吧' clears pre-streamed audio on the warm WS without inactive-turn errors.
@@ -588,6 +591,10 @@ def test_duplex_voice_confirm_cancel_and_native_pure_audio_preview_suppression(m
     - Spoken '取消' emits a clear non-question reply '已取消该操作。' to dismiss Agent Island options.
     """
     from test_fastbrain_full_duplex_e2e import SILENCE, Client, _Peer, _Turn, live, until
+
+    deleting = phrase == "确定，删掉吧。"
+    goal = "删除这个文件" if deleting else "发送给团队"
+    done = "已删除" if deleting else "已发送"
 
     class _ConfirmClient(Client):
         def __init__(self):
@@ -628,7 +635,7 @@ def test_duplex_voice_confirm_cancel_and_native_pure_audio_preview_suppression(m
                                 "via": "none",
                                 "posted": "0",
                                 "confirm_token": "cfm_duplex",
-                                "confirm_summary": "确认发送？",
+                                "confirm_summary": "确定删除这个文件吗？" if deleting else "确认发送？",
                             },
                         }
                     await self.session.receive(
@@ -641,13 +648,13 @@ def test_duplex_voice_confirm_cancel_and_native_pure_audio_preview_suppression(m
         client = _ConfirmClient()
         is_native = phrase == "native_pause"
         turns = (
-            [_Turn("click 500 500", "发送给团队"), _Turn("confirm_allow"), _Turn("done 已发送")]
+            [_Turn("click 500 500", goal), _Turn("confirm_allow"), _Turn(f"done {done}")]
             if is_native
-            else [_Turn("click 500 500", "发送给团队"), _Turn("done 已发送")]
+            else [_Turn("click 500 500", goal), _Turn(f"done {done}")]
         )
         peer = _Peer(turns)
         async with live(monkeypatch, [peer], client=client) as (a, c, m, dial):
-            await m.say("发送给团队")
+            await m.say(goal)
             await until(lambda: a.turn and a.turn.done() and not a._busy)
             assert a._pending_confirm is not None
             before_turn = a.turn
@@ -686,12 +693,12 @@ def test_duplex_voice_confirm_cancel_and_native_pure_audio_preview_suppression(m
             elif is_native:
                 assert [r.get("confirm_token") for r in client.rows] == [None, "cfm_duplex"]
                 assert any("高危操作待用户语音确认" in json.dumps(e, ensure_ascii=False) for e in new_events)
-                assert client.answers[-1] == "已发送"
+                assert client.answers[-1] == done
             else:
                 assert [r.get("confirm_token") for r in client.rows] == [None, "cfm_duplex"]
                 assert sum(e["type"] == "input_audio_buffer.commit" for e in new_events) == 1
                 assert dial.await_count == 1  # Warm WS preserved, no extra reconnect dial
-                assert client.answers[-1] == "已发送"
+                assert client.answers[-1] == done
 
     asyncio.run(run())
 
@@ -768,7 +775,7 @@ def test_fast_lane_handoff_off_topic_clear_and_zero_delivery_confirm_fail_closed
             await agent.run_text_once("press cmd+return")
             assert ws.commands[-1]["confirm_handoff"] is True
             assert agent._pending_confirm is not None and agent._pending_confirm.token == "cfm_fl"
-            assert ws.answers[-1]["options"] == ["允许本次", "取消"]
+            assert not ws.answers[-1].get("options")
 
             # 2. Unrelated typed command clears _pending_confirm
             await agent.run_text_once("刷新页面")

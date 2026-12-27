@@ -295,7 +295,7 @@ struct HistoryView: View {
                     }
                     if waiting {
                         SeedCard(padding: 12, fill: P.warning, border: P.hold.opacity(0.32)) {
-                            PreferenceHint(tr("请在右上角核对操作和对象。", "Review the action and target in the top right."), color: P.hold)
+                            PreferenceHint(tr("请核对右上角的问题，直接说出你的决定。", "Review the question in the top right and say your decision aloud."), color: P.hold)
                         }
                     }
                     if !result.isEmpty {

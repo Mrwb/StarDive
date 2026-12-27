@@ -4,12 +4,11 @@ import FreefallCore
 import SwiftUI
 
 /// A second view of the same live session, not a replayable history entry.
-/// Only the current local approval payload has decision controls.
+/// Permission questions are read-only. The active conversation owns the reply.
 struct CornerAnswer: View {
     @ObservedObject var session: IslandSession
     @ObservedObject var state: AppState
     @Environment(\.onboardingStatic) private var still
-    @FocusState private var declineFocused: Bool
     @ViewState private var copiedReply = false
 
     init(session: IslandSession) {
@@ -20,15 +19,14 @@ struct CornerAnswer: View {
     private var phase: IslandPhase { session.corner?.phase ?? .hidden }
     private var message: String {
         if case .text(let body) = session.corner?.content { return body }
+        if case .approval(let decision) = session.corner?.content { return decision.question }
         return ""
     }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         Group {
-            if case .approval(let decision) = session.corner?.content {
-                decisionView(decision)
-            } else if phase == .reply || phase == .problem {
+            if phase == .reply || phase == .problem || phase == .approval {
                 VStack(alignment: .leading, spacing: 8) {
                     header
                     Rectangle().fill(P.hairline).frame(height: 1)
@@ -55,20 +53,10 @@ struct CornerAnswer: View {
         .padding(.horizontal, 16).padding(.vertical, 12)
         .frame(width: session.cornerSize.width, height: session.cornerSize.height)
         .background(P.surface, in: shape)
-        .overlay(shape.strokeBorder(phase == .approval ? P.hold : P.hairlineStrong, lineWidth: 1))
+        .overlay(shape.strokeBorder(P.hairlineStrong, lineWidth: 1))
         .clipShape(shape)
         .foregroundStyle(P.ink).tint(P.accent)
-        .onHover { inside in
-            session.hover(inside)
-            if case .approval(let decision) = session.corner?.content, state.overlay.model.confirm?.start == decision.start {
-                state.overlay.model.hoverConfirm(inside)
-            }
-        }
-        .onMoveCommand { direction in
-            guard phase == .approval else { return }
-            if direction == .left { session.send(.biasLeft) }
-            else if direction == .right { session.send(.biasRight) }
-        }
+        .onHover { session.hover($0) }
         .onExitCommand {
             if case .approval(let decision) = session.corner?.content { state.decline(decision) }
             else { session.closeCorner() }
@@ -83,7 +71,7 @@ struct CornerAnswer: View {
                     .foregroundStyle(P.danger)
             } else {
                 SeedWordmark(size: 13)
-                if state.turnProgress == .question {
+                if phase == .approval || state.turnProgress == .question {
                     Text(tr("等你回答", "Waiting for your answer")).font(T.caption).foregroundStyle(P.ink2)
                 }
             }
@@ -91,10 +79,6 @@ struct CornerAnswer: View {
             if phase == .reply && state.surfaceStore.ephemeralSurface == nil {
                 if let note = state.answerNote ?? state.liveConfirmationNote {
                     Text(note).font(T.caption).foregroundStyle(P.ink2).lineLimit(1)
-                }
-                if state.turnProgress == .question && state.questionOptions.isEmpty {
-                    Button(tr("回答", "Answer")) { session.send(.edit) }
-                        .buttonStyle(SeedActionLink())
                 }
                 Button {
                     copiedReply = state.copyAnswer()
@@ -109,11 +93,13 @@ struct CornerAnswer: View {
                 .accessibilityLabel(copiedReply ? tr("已复制", "Copied") : tr("复制", "Copy"))
                 .help(copiedReply ? tr("已复制", "Copied") : tr("复制", "Copy"))
             }
-            Button { session.closeCorner() } label: {
-                Image(systemName: "xmark").font(.system(size: 14, weight: .medium))
+            if phase != .approval {
+                Button { session.closeCorner() } label: {
+                    Image(systemName: "xmark").font(.system(size: 14, weight: .medium))
+                }
+                .buttonStyle(SeedIconButton(size: 28))
+                .accessibilityLabel(tr("收起", "Dismiss"))
             }
-            .buttonStyle(SeedIconButton(size: 28))
-            .accessibilityLabel(tr("收起", "Dismiss"))
         }
         .font(T.headline)
     }
@@ -245,115 +231,5 @@ struct CornerAnswer: View {
                 }
             }
         }
-    }
-
-    private func decisionView(_ decision: BuddyModel.Confirm) -> some View {
-        let reduce = Theme.Motion.reduce
-        let spoken = state.live && decision.voice
-        let declineLean = session.decisionBias == .decline
-        let allowLean = session.decisionBias == .allow
-        let jelly: Animation? = reduce ? nil : .spring(response: 0.28, dampingFraction: 0.62)
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Text(tr("请你决定", "Your decision")).font(T.headline)
-                    .foregroundStyle(P.hold)
-                    .padding(.horizontal, 8).padding(.vertical, 3)
-                    .background(P.warning, in: Capsule())
-                Spacer()
-                TimelineView(.periodic(from: .now, by: 0.25)) { _ in
-                    let (remaining, paused) = decision.countdown(at: BuddyModel.now)
-                    let seconds = Int(remaining.rounded(.up))
-                    Text(!paused
-                         ? tr("\(seconds) 秒后自动拒绝", "Auto-decline in \(seconds) s")
-                         : tr("已暂停，剩余 \(seconds) 秒", "Paused, \(seconds) s left"))
-                        .monospacedDigit().font(T.callout).foregroundStyle(P.hold)
-                        .accessibilityLabel(BuddyModel.Confirm.spokenCountdown(remaining: remaining, paused: paused))
-                }
-                Button { session.send(.stop) } label: {
-                    Text(tr("停止", "Stop")).font(T.caption).foregroundStyle(P.danger)
-                        .padding(.horizontal, 8).frame(height: 24)
-                        .background(P.negative, in: Capsule())
-                }
-                .buttonStyle(.plain)
-                .help(tr("停止当前任务。连按两次 Esc 可同时暂停聆听", "Stop this task. Press Esc twice to also pause listening."))
-                .accessibilityLabel(tr("停止任务", "Stop task"))
-            }
-            ScrollView {
-                Text(decision.summary).font(.system(size: 16.5, weight: .semibold)).lineSpacing(4.5)
-                    .frame(maxWidth: .infinity, alignment: .leading).fixedSize(horizontal: false, vertical: true)
-                    .padding(.bottom, 14)
-            }
-            .scrollBounceBehavior(.basedOnSize)
-            .overlay(alignment: .bottom) {
-                if session.cornerSize.height >= IslandPhase.approval.size.height - 2 {
-                    LinearGradient(colors: [P.surface.opacity(0), P.surface], startPoint: .top, endPoint: .bottom)
-                        .frame(height: 16)
-                        .allowsHitTesting(false)
-                }
-            }
-            if state.live && !decision.voice {
-                Text(tr("这次操作不支持语音确认", "Voice confirmation is unavailable for this action"))
-                    .font(T.callout).foregroundStyle(P.ink2)
-            }
-            HStack(spacing: 10) {
-                if spoken {
-                    if state.menuBarMicWarning != nil {
-                        Label(tr("未收到声音", "No microphone audio"), systemImage: "mic.slash.fill")
-                            .font(T.headline).foregroundStyle(P.danger)
-                    } else {
-                        HStack(spacing: 8) {
-                            Image(systemName: "mic.fill").foregroundStyle(P.success)
-                            Text(tr("说「允许本次」或「拒绝」", "Say “allow once” or “reject”"))
-                                .font(.system(size: 15, weight: .medium)).foregroundStyle(P.ink)
-                        }
-                        .accessibilityElement(children: .combine)
-                    }
-                    Spacer(minLength: 0)
-                }
-                Button { state.decline(decision) } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "xmark").font(.system(size: 12, weight: .semibold))
-                        if !spoken { Text(tr("拒绝", "Decline")).font(T.headline) }
-                    }
-                    .frame(maxWidth: .infinity).frame(width: spoken ? 36 : nil, height: 36)
-                    .foregroundStyle(declineLean ? P.danger : P.ink)
-                    .background(declineLean ? P.negative : P.surfaceSunken, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .strokeBorder(declineLean ? P.danger : P.hairlineStrong, lineWidth: declineLean ? 1.5 : 0.75))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(tr("拒绝", "Decline")).help(tr("拒绝", "Decline"))
-                .scaleEffect(reduce ? 1 : (declineLean ? 1.03 : allowLean ? 0.97 : 1))
-                .offset(x: reduce ? 0 : (declineLean ? -2 : 0))
-                .onHover { inside in session.send(inside ? .biasLeft : .clearBias) }
-                .focusable().focused($declineFocused)
-                .onChange(of: session.decisionFocusRequest) { _, _ in declineFocused = true }
-
-                Button {
-                    let kind = NSApp.currentEvent?.type
-                    state.approve(decision, source: kind == .keyDown || kind == .keyUp ? .key : .click)
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "checkmark").font(.system(size: 12, weight: .bold))
-                        if !spoken { Text(tr("允许本次", "Allow once")).font(T.headline) }
-                    }
-                    .frame(maxWidth: .infinity).frame(width: spoken ? 36 : nil, height: 36)
-                    .foregroundStyle(.white)
-                    .background(P.brand, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .strokeBorder(allowLean ? Color.white.opacity(0.65) : .clear, lineWidth: 1.5))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(tr("允许本次", "Allow once")).help(tr("允许本次", "Allow once"))
-                .scaleEffect(reduce ? 1 : (allowLean ? 1.035 : declineLean ? 0.97 : 1))
-                .offset(x: reduce ? 0 : (allowLean ? 2 : 0))
-                .onHover { inside in session.send(inside ? .biasRight : .clearBias) }
-            }
-            .animation(jelly, value: session.decisionBias)
-        }
-        .id(decision.start)
-        .accessibilityElement(children: .contain)
-        .accessibilityAction(named: tr("允许本次", "Allow once")) { state.approve(decision, source: .accessibility) }
-        .accessibilityAction(named: tr("拒绝", "Decline")) { state.decline(decision) }
     }
 }

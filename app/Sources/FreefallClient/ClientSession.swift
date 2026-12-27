@@ -117,6 +117,7 @@ public struct SessionEvents {
     /// Local capture only. A remote error message is never permission evidence.
     public var captureInterrupted: (ScreenCaptureInterruption) -> Void = { _ in }
     /// Local overlay only. Policy replies never represent a user decision.
+    public var confirmationUnavailable: () -> Void = {}
     public var confirmationShown: (ConfirmRequest) -> Void = { _ in }
     /// Declarative micro-surface created/updated by the brain (`ui.surface`).
     public var uiSurface: (UISurface) -> Void = { _ in }
@@ -2434,10 +2435,25 @@ public final class ClientSession {
             && microphoneCapturing && overlay?.islandMode == true
     }
 
+    // Only complete, affirmative final utterances. A verb-specific answer must
+    // match the pending action. Never strip question marks or negations.
+    static func agrees(_ text: String, with summary: String) -> Bool {
+        let phrase = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch phrase {
+        case "允许本次", "同意", "确认", "确定", "可以", "确定执行", "确认执行", "继续吧",
+             "allow once", "yes", "confirm", "go ahead": return true
+        case "删掉吧", "删除吧", "确认删除", "确定删除", "确定，删掉吧", "确定,删掉吧", "确定删掉吧", "delete it":
+            return summary.range(of: "删除|删掉|废纸篓|回收站|delete|trash", options: [.regularExpression, .caseInsensitive]) != nil
+        case "确认支付", "确定支付", "支付吧", "付款吧", "pay now":
+            return summary.range(of: "支付|付款|pay", options: [.regularExpression, .caseInsensitive]) != nil
+        default: return false
+        }
+    }
+
     private func receiveSpokenDecision(_ t: LiveTranscript) {
         guard canHearDecision, let model = overlay?.model, let card = model.confirm, card.voice,
               t.confirm_id == card.id, t.role == "user", t.final == true,
-              t.text == "允许本次" || t.text == "allow once",
+              Self.agrees(t.text, with: card.summary),
               let seq = t.audio_seq, decisionAudio.remove(seq) != nil else { return }
         let now = model.clock()
         guard card.remaining(at: now) > 0, now < card.start + 60 else { return }
@@ -2449,6 +2465,13 @@ public final class ClientSession {
         decisionAudio.removeAll()
         if let o = overlay {
             let spoken = r.voice == true && canHearDecision
+            if o.islandMode && !spoken {
+                // No trusted microphone for this request. Never wait for a button
+                // that does not exist or turn a manual-only request into a grant.
+                send(EventType.confirmReply, ConfirmReply(confirmID: r.confirm_id, approved: false))
+                events.confirmationUnavailable()
+                return
+            }
             if spoken {
                 stopSpeaking()
                 flushVoice()
@@ -3541,6 +3564,14 @@ public final class ClientSession {
                                    refusalError: String = "local_ax_guard_cancelled",
                                    proceed: @escaping () -> Void) {
         let refusal = ExecOutcome(ok: false, error: refusalError, via: "none")
+        if overlay?.islandMode == true {
+            // Legacy local reviews require a physical approval; they cannot
+            // safely be converted to a voice decision without a handoff token.
+            finalReviewGate.recordVeto(.gate4HighRiskSemantic)
+            finish(cmd, refusal)
+            events.confirmationUnavailable()
+            return
+        }
         guard let model = overlay?.model, model.confirm == nil, needsDirectReview(cmd) else {
             finalReviewGate.recordVeto(.gate4HighRiskSemantic)
             finish(cmd, refusal)

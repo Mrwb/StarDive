@@ -261,7 +261,7 @@ enum CatalogRender {
                 try save("history", HistoryView(state: state))
                 try save("activity", AgentIsland(state: state, preview: .working))
                 try save("compact", AgentIsland(state: state, preview: .working))
-                let prompt = tr("将「设计评审纪要」发送给林小满？", "Send the design review notes to Lin?")
+                let prompt = tr("要把「旧版设计稿」移到废纸篓吗？", "Move the old design draft to the Trash?")
                 state.live = true
                 state.liveReady = true
                 state.micBars = 2
@@ -275,7 +275,6 @@ enum CatalogRender {
                 state.overlay.model.requestConfirm(id: "preview", summary: prompt, countdown: 5)
                 try save("approve", CornerAnswer(session: IslandSession(state: state, preview: .approval)))
                 state.overlay.model.requestConfirm(id: "long", summary: String(repeating: prompt + " ", count: 6), countdown: 5)
-                state.overlay.model.hoverConfirm(true)
                 try save("approval-long", CornerAnswer(session: IslandSession(state: state, preview: .approval)))
                 state.overlay.model.answerConfirm(false)
                 try save("pointer", LandingPointer().padding(22).background(P.surfaceSunken))
