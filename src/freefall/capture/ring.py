@@ -141,6 +141,22 @@ class FrameRing:
         arrival time at once: it waits up to META_GRACE_S for `captured`, so a
         late frame captured before the input is not taken in that gap. A client
         that sends no metadata at all only costs that wait."""
+
+        def observed(f: Frame) -> bool:
+            if after_seq is not None and f.seq <= after_seq:
+                return False
+            if not f.changed:
+                return accept_quiet is not None and accept_quiet(f)
+            return shows_after(f, t, client_t)
+
+        if client_t is None:
+            return await self.wait_for(observed, timeout)
+        return await self.wait_for_metadata(observed, timeout, skip_quiet_grace=True)
+
+    async def wait_for_metadata(
+        self, predicate: Callable[[Frame], bool], timeout: float, *, skip_quiet_grace: bool = False
+    ) -> Frame | None:
+        """Recheck matching JPEGs when their capture time arrives or its grace expires."""
         loop = asyncio.get_running_loop()
         seen: dict[int, float] = {}
         timers: dict[int, asyncio.TimerHandle] = {}
@@ -151,13 +167,9 @@ class FrameRing:
             self.notify()
 
         def shows(f: Frame) -> bool:
-            if after_seq is not None and f.seq <= after_seq:
+            if not predicate(f):
                 return False
-            if not f.changed:
-                return accept_quiet is not None and accept_quiet(f)
-            if not shows_after(f, t, client_t):
-                return False
-            if client_t is None or "captured" in f.meta or f.meta.get("meta_received"):
+            if (skip_quiet_grace and not f.changed) or "captured" in f.meta or f.meta.get("meta_received"):
                 return True
             now = loop.time()
             end = seen.setdefault(id(f), now) + META_GRACE_S
