@@ -2538,7 +2538,8 @@ fn execute_live(
                         Speaker::Agent => "agent",
                     };
                     let is_final = tr.is_final == Some(true);
-                    if crate::funnel::final_voice(bridge.active.load(Ordering::Acquire), role, is_final, tr.after_reply) {
+                    if crate::funnel::final_voice(bridge.active.load(Ordering::Acquire), role, is_final, tr.after_reply)
+                    {
                         report(crate::funnel::Stage::Command);
                     }
                     let is_question = role == "agent" && tr.kind.as_deref() == Some("question");

@@ -137,7 +137,7 @@ def test_windows_bridge_funnel_waits_for_completion_and_deduplicates(tmp_path, m
     spec.loader.exec_module(bridge)
 
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
-    session = types.SimpleNamespace(user_id="123", email="fixture@example.invalid", access_token="fixture")
+    session = types.SimpleNamespace(user_id="123", email=None, access_token="fixture")
     monkeypatch.setattr(raixis_auth, "default_store", lambda: types.SimpleNamespace(load=lambda: session))
     monkeypatch.setattr(raixis_auth, "get_access_token", lambda **kw: session.access_token)
     key = bridge._profile({"user_id": session.user_id})["funnelKey"]
