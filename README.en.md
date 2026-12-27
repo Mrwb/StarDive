@@ -136,7 +136,7 @@ Both editions share the public core source code. Pick **BYOK / local freedom** o
 brew install --cask starixs/tap/stardive
 ```
 
-- **One-line install** (downloads `StarDive-macOS.dmg`, verifies `SHA256SUMS`, installs to `/Applications`):
+- **One-line install.** The script verifies `StarDive-macOS.dmg` against `SHA256SUMS` and installs the app in `/Applications`. If that folder is not writable, it uses `~/Applications`.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/starixs/StarDive/main/docs/install.sh | sh
@@ -152,7 +152,8 @@ git clone https://github.com/starixs/StarDive.git && cd StarDive
 make app && make open
 ```
 
-- **Safe sandbox &amp; shortcuts**: run `open -g app/build/FixtureApp.app` to test in an isolated fixture window; press `⇧⌘Space` to invoke Agent Island (`^Space` for push-to-talk).
+- **Try it out.** Share a single app that contains no sensitive information. Official installers include only StarDive. If you built from source with `make app`, you can run `open -g app/build/FixtureApp.app` from the repository root and practice with its sample data.
+- **Open the island and use voice.** After setup, click StarDive in the Dock. In the official edition, Left Shift + Z toggles the microphone by default. In source builds with push-to-talk enabled, press `⇧⌘Space` to open the island and hold `⌃Space` while speaking. Check Settings → Shortcuts for your current bindings.
 - **Migration &amp; Intel Mac plan**: upgrading from `SeedDive` / `0.5.x` / `base` moves app ID and storage to `com.starixs.StarDive`; quit older services and re-authorize. **Intel Mac (macOS 14+)** adaptation begins January 2027—join via [Issues](https://github.com/starixs/StarDive/issues) or [PRs](https://github.com/starixs/StarDive/compare). Detailed Chinese setup &amp; diagnostics guide: [DOUBAO.zh-CN.md](DOUBAO.zh-CN.md).
 
 </blockquote>

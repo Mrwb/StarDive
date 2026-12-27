@@ -136,7 +136,7 @@
 brew install --cask starixs/tap/stardive
 ```
 
-- **一键安装脚本**（自动优先国内阿里云 OSS 镜像并校验 SHA-256，安装至 `/Applications`）：
+- **一键安装脚本**　脚本优先使用阿里云 OSS 镜像并校验 SHA-256。默认安装到 `/Applications`，无写入权限时改用 `~/Applications`。
 
 ```sh
 curl -fsSL https://cdn.jsdelivr.net/gh/starixs/StarDive@main/docs/install.sh | sh
@@ -153,7 +153,8 @@ make app && make open
 # 国内镜像加速：make app-cn && make open
 ```
 
-- **限定范围与快捷键**：可用 `open -g app/build/FixtureApp.app` 打开独立测试窗并选「仅一个应用」试用；按 `⇧⌘Space` 唤起 Agent Island 直接打字或说话，单句提问按住 `^Space`（可在「设置 → 快捷键」修改）。
+- **首次试用**　共享范围选「仅一个应用」，指定一个不含敏感内容的应用。官方安装包只包含 StarDive。用 `make app` 从源码构建后，还可以在仓库根目录运行 `open -g app/build/FixtureApp.app`，用 FixtureApp 的演示数据试操作。
+- **唤起与语音**　首次设置后，点击程序坞里的 StarDive 即可唤起小岛。官方版默认用左 Shift + Z 切换收音。自编译版启用按住说话时，默认按 `⇧⌘Space` 唤起，按住 `⌃Space` 说话。实际按键以「设置 → 快捷键」为准。
 - **旧版迁移与 Intel 适配计划**：由原名 `SeedDive` / `0.5.x` / `base` 升级时，应用标识与目录已更换为 `com.starixs.StarDive`，请先退出旧服务并重新授权；**Intel Mac（macOS 14+）适配计划**将于 2027 年 1 月启动，欢迎熟悉 `x86_64` 打包的开发者参与 [Issues](https://github.com/starixs/StarDive/issues) 或 [PR](https://github.com/starixs/StarDive/compare)。完整步骤见 [DOUBAO.zh-CN.md](DOUBAO.zh-CN.md)。
 
 </blockquote>
