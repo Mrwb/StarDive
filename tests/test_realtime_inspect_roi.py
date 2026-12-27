@@ -23,12 +23,12 @@ from freefall.live.qwen import QwenOmniBackend
 from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.live.qwen_duplex import QwenDuplex
 from freefall.server.session import HEADER, Session
-from freefall.skydive.adapters import qwen_realtime
-from freefall.skydive.adapters.base import ModelSessionAdapter, TurnTelemetry
-from freefall.skydive.adapters.qwen_realtime import QwenRealtimeAdapter
-from freefall.skydive.context import ContextManager
-from freefall.skydive.dsl import ActionCommand, StreamActionEvent, parse_dsl_line
-from freefall.skydive.vision import (
+from freefall.stardive.adapters import qwen_realtime
+from freefall.stardive.adapters.base import ModelSessionAdapter, TurnTelemetry
+from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter
+from freefall.stardive.context import ContextManager
+from freefall.stardive.dsl import ActionCommand, StreamActionEvent, parse_dsl_line
+from freefall.stardive.vision import (
     CRUISE_TOKEN_BUDGET,
     INSPECT_TOKEN_BUDGET,
     REALTIME_MAX_IMAGE_BYTES,
@@ -300,7 +300,7 @@ def test_ensure_realtime_image_cap_handles_zero_tiles_without_squashing_to_32px(
 
 class _RecordingRealtimeAdapter(QwenRealtimeAdapter):
     def __init__(self, monkeypatch, replies, *, reconnect=False):
-        from test_skydive_ws_window import _Peer, _Turn
+        from test_stardive_ws_window import _Peer, _Turn
 
         turns = [_Turn(reply=reply) for reply in replies]
         peers = [_Peer(turns[:1]), _Peer(turns[1:])] if reconnect else [_Peer(turns)]
@@ -595,7 +595,7 @@ def test_checkpoint_click_inspect_keeps_full_screen_even_after_reconnect(case, m
 )
 def test_explicit_inspect_needs_a_full_screen_after_upcoming_eviction(monkeypatch, keep, high, prior, can_crop):
     from test_qwen_live_control import Client
-    from test_skydive_ws_window import _step
+    from test_stardive_ws_window import _step
 
     async def run():
         client = Client("frozen")
@@ -661,9 +661,9 @@ def test_inspect_socket_retired_before_scaling_returns_uses_same_full_frame(monk
 def test_cropped_upload_rechecks_context_after_transport_open(monkeypatch, retired):
     from dataclasses import replace
 
-    from test_skydive_ws_window import _frame, _Peer, _step, _Turn
+    from test_stardive_ws_window import _frame, _Peer, _step, _Turn
 
-    from freefall.skydive.lazy_transport import LazyTransport
+    from freefall.stardive.lazy_transport import LazyTransport
 
     async def run():
         ctx = ContextManager("sys")
@@ -695,7 +695,7 @@ def test_cropped_upload_rechecks_context_after_transport_open(monkeypatch, retir
 def test_cropped_upload_rechecks_after_deferred_prompt_reconnect(monkeypatch):
     from dataclasses import replace
 
-    from test_skydive_ws_window import _frame, _Peer, _step, _Turn
+    from test_stardive_ws_window import _frame, _Peer, _step, _Turn
 
     async def run():
         ctx = ContextManager("sys")
@@ -807,7 +807,7 @@ def test_qwen_duplex_preview_and_legacy_qwen_backend_cap_oversize_frames():
 def test_agent_trace_sanitizes_new_image_observability_keys():
     # Realistic full ev=step trace with every observability, token, and error field must not truncate.
     line = format_agent_trace(
-        agent="skydive",
+        agent="stardive",
         sid="a1b2c3d4",
         turn=1,
         step=2,
@@ -852,5 +852,5 @@ def test_agent_trace_sanitizes_new_image_observability_keys():
         assert token in line, f"missing {token} in {line}"
     assert sanitize_agent_trace_line(line) == line
     # Bools must still be rejected for integer keys.
-    bad = format_agent_trace(agent="skydive", sid="a1b2c3d4", ev="step", downgraded=True, roi=True)
+    bad = format_agent_trace(agent="stardive", sid="a1b2c3d4", ev="step", downgraded=True, roi=True)
     assert "downgraded=" not in bad and "roi=" not in bad
