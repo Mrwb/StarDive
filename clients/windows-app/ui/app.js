@@ -1324,7 +1324,7 @@ function settings(){
     if(!$("memoryOn").closest("section").hidden)memoryAction("read");
   });
   const buttons=["login","whoami","logout","recharge"].map($);
-  let accountBusy=false,lowCredits=false;
+  let accountBusy=false,lowCredits=false,balanceLookup=null;
   const balanceRefresh=$("balanceRefresh"),balanceError=$("balanceError");
   async function recharge(){
     try{await request("recharge");}
@@ -1339,6 +1339,7 @@ function settings(){
   async function accountAction(op){
     if(accountBusy)return;
     accountBusy=true;
+    balanceLookup=op==="whoami"?{changed:false}:null;
     balanceRefresh.disabled=true;
     balanceRefresh.textContent="刷新中…";
     balanceError.hidden=true;
@@ -1405,6 +1406,8 @@ function settings(){
       }
       $("accountNote").textContent=String(e);
     }finally{
+      const changed=balanceLookup?.changed;
+      balanceLookup=null;
       accountBusy=false;
       balanceRefresh.disabled=false;
       balanceRefresh.textContent="刷新余额";
@@ -1415,6 +1418,7 @@ function settings(){
       if(!signedIn)loginPending=false;
       syncSetup();
       checkVoiceGuide();
+      if(changed&&signedIn&&p.provider==="raixis")accountAction("whoami");
     }
   }
   buttons.filter(b=>b.id!=="recharge").forEach(b=>b.onclick=()=>accountAction(b.id));
@@ -1424,7 +1428,13 @@ function settings(){
     if(lowCredits&&p.provider==="raixis")accountAction("whoami");
   });
   $("cancelLogin").onclick=()=>panel("cancel-login");
-  addEventListener("storage",e=>{if(e.key==="raixisBalanceRefresh"&&p.provider==="raixis")accountAction("whoami");});
+  addEventListener("storage",e=>{
+    if(e.key!=="raixisBalanceRefresh"||p.provider!=="raixis")return;
+    // A live call ended after the current lookup started. Coalesce those
+    // notifications into one fresh read without replaying focus events.
+    if(balanceLookup)balanceLookup.changed=true;
+    else accountAction("whoami");
+  });
   // Keys are submitted only to the native settings channel. Never store them in preferences or task requests.
   let keyBusy=false, keySaved=false, lastCustomProvider="ollama";
   function clearKey(){
@@ -1506,6 +1516,7 @@ function settings(){
       if(keyBusy||!Object.hasOwn(providers,next)||p.provider===next)return;
       if(next!=="raixis")lastCustomProvider=next;
       keySaved=false;box.placeholder="";clearKey();
+      balanceLookup=null;
       p.provider=next;
       if(p.provider!=="raixis"&&p.speech!=="whisper-local")p.speech="local";
       save(p);render();

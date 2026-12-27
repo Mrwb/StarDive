@@ -106,6 +106,12 @@ const assets=path.resolve(__dirname,"../ui");
       if(req.op==="funnel")return {ok:true,stage:req.stage};
       if(req.op==="recharge")return {};
       if(req.op==="whoami"){
+        if(sessionStorage.firstBalance){
+          const signed=sessionStorage.firstBalance==="signed";
+          sessionStorage.removeItem("firstBalance");
+          await new Promise(resolve=>{window.releaseFirstBalance=resolve;});
+          return {signed,name:"示例账号",credits:7,debt:0};
+        }
         if(window.holdBalance)await new Promise(resolve=>{window.holdBalance=false;window.finishBalance=resolve;});
         if(window.offline)throw new Error("服务暂不可用");
         return window.account||{signed:true,name:"示例账号",credits:123,debt:0};
@@ -224,6 +230,19 @@ const assets=path.resolve(__dirname,"../ui");
   await snap("general");
   assert.deepEqual(await page.evaluate(()=>calls.filter(x=>x==="whoami")),["whoami"]);
   assert.equal(await page.textContent("#profile"),"示例账号 · 123 积分");
+  // A live call can end while the initial account lookup has not returned yet.
+  for(const signed of [false,true]){
+    await page.evaluate(signed=>{sessionStorage.firstBalance=signed?"signed":"unsigned";},signed);
+    await page.reload();
+    await page.waitForFunction(()=>typeof window.releaseFirstBalance==="function");
+    await page.evaluate(()=>{
+      dispatchEvent(new StorageEvent("storage",{key:"raixisBalanceRefresh"}));
+      window.releaseFirstBalance();
+    });
+    await page.waitForFunction(()=>!document.getElementById("whoami").disabled);
+    assert.equal(await page.evaluate(()=>calls.filter(x=>x==="whoami").length),signed?2:1);
+    assert.equal(await page.textContent("#profile"),signed?"示例账号 · 123 积分":"未登录");
+  }
   // Top-up is external. A successful browser launch is not proof that credits arrived.
   await page.evaluate(()=>{
     window.account={signed:true,name:"示例账号",credits:0,debt:12};
@@ -250,6 +269,29 @@ const assets=path.resolve(__dirname,"../ui");
   await page.evaluate(()=>{account.credits=123;account.debt=1;});
   await page.click("#balanceRefresh");
   assert.match(await page.innerText("#accountBannerText"),/欠费 1 积分/);
+  // A lookup in progress can still return a pre-settlement balance.
+  const pendingAt=await page.evaluate(()=>{
+    const n=calls.length;
+    account.debt=0;
+    window.holdBalance=true;
+    dispatchEvent(new Event("focus"));
+    for(let i=0;i<3;i++)dispatchEvent(new StorageEvent("storage",{key:"raixisBalanceRefresh"}));
+    return n;
+  });
+  const lookups=()=>page.evaluate(n=>calls.slice(n).filter(x=>x==="whoami").length,pendingAt);
+  assert.equal(await lookups(),1);
+  await page.evaluate(()=>{
+    const finish=window.finishBalance;
+    window.finishBalance=null;
+    window.holdBalance=true;
+    finish();
+  });
+  await page.waitForFunction(()=>typeof window.finishBalance==="function"||!document.getElementById("balanceRefresh").disabled);
+  assert.equal(await lookups(),2);
+  await page.evaluate(()=>{account.debt=2;window.finishBalance();});
+  await page.waitForFunction(()=>!document.getElementById("balanceRefresh").disabled);
+  assert.match(await page.innerText("#accountBannerText"),/欠费 2 积分/);
+  assert.equal(await lookups(),2);
   const before=await page.evaluate(()=>{
     account.debt=0;
     window.holdBalance=true;
