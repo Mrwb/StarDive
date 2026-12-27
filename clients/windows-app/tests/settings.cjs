@@ -40,7 +40,10 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
     })});
     window.modelReady=!!sessionStorage.testModelInstalled;
     window.prepares=0;
-    window.__TAURI__={event:{listen(name,fn){if(name==="voice-model-progress")window.modelProgress=fn;}},core:{invoke:async(name,args={})=>{
+    window.__TAURI__={event:{listen(name,fn){
+      if(name==="voice-model-progress")window.modelProgress=fn;
+      if(name==="open-update")window.openUpdate=fn;
+    }},core:{invoke:async(name,args={})=>{
       const {req}=args||{};
       if(name==="island_activity")return window.islandActive===true;
       if(name==="official_build")return localStorage.edition!=="opensource";
@@ -130,7 +133,17 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
       if(req.op==="login")return window.account={signed:true,name:"示例账号",credits:0,debt:0};
       if(req.op==="apps")return window.apps||[{key:"one",label:"记事本"}];
       if(req.op==="screens")return [{key:"one",label:"显示器 1"}];
-      if(req.op==="version_info")return window.versionInfo||{version:"0.0.25",bundled_version:"0.0.25",patch_version:null,patch_healthy:false};
+      if(req.op==="version_info"){
+        const info=window.versionInfo||{version:"0.0.25",bundled_version:"0.0.25",patch_version:null,patch_healthy:false};
+        if(window.holdVersion)await new Promise(resolve=>{window.holdVersion=false;window.releaseVersion=resolve;});
+        return info;
+      }
+      if(req.op==="update_check"&&window.holdUpdate){
+        window.holdUpdate=false;
+        return new Promise((resolve,reject)=>{
+          window.finishUpdate=fail=>fail?reject(Error("模拟检查失败")):resolve({status:"up_to_date",current:"0.0.25.1"});
+        });
+      }
       if(req.op==="update_check")return {status:"available",kind:"brain_patch",current:"0.0.25",version:"0.0.25.1",size:1048576};
       if(req.op==="update_apply"){
         window.versionInfo={version:"0.0.25.1",bundled_version:"0.0.25",patch_version:"0.0.25.1",patch_healthy:false};
@@ -687,8 +700,21 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   assert.equal(await page.isVisible("#updateNotesLink"),true);
   await page.click("#updateNotesLink");
   assert.equal(await page.evaluate(()=>window.externalUrls.at(-1)),"https://github.com/starixs/StarDive/releases/tag/v0.0.25.1");
+  const versionCount=()=>page.evaluate(()=>calls.filter(op=>op==="version_info").length);
+  await page.evaluate(()=>{window.holdVersion=true;});
+  await page.click("#showHistory");
+  await page.click("#historyBack");
+  await page.waitForFunction(()=>typeof window.releaseVersion==="function");
+  const pendingVersions=await versionCount();
+  await page.click("#showHistory");
+  await page.click("#historyBack");
+  const beforeApply=await versionCount();
   await page.click("#applyUpdate");
+  await page.waitForSelector("#checkUpdate:enabled");
+  await page.evaluate(()=>window.releaseVersion());
   assert.equal(await page.textContent("#appVersion"),"0.0.25.1（热更新）");
+  assert.equal(beforeApply,pendingVersions);
+  assert.equal(await versionCount(),pendingVersions+1);
   // Unimplemented UI language switcher stays hidden; dailyUpdates triggers silent check after >=24h without auto-applying.
   await page.click('[data-page="0"]');
   assert.equal(await page.isVisible("#uiLanguage"),false);
@@ -704,6 +730,32 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.waitForTimeout(100);
   assert.equal(await page.evaluate(()=>calls.filter(x=>x==="update_check").length),checksBeforeDaily+1,"fresh updateLastCheck must skip repeat daily check");
   await page.uncheck("#dailyUpdates");
+  // A tray or button request during the automatic check should reveal its result.
+  for(const tray of [false,true]){
+    const before=await page.evaluate(()=>{
+      localStorage.removeItem("updateLastCheck");
+      window.holdUpdate=true;
+      return calls.filter(op=>op==="update_check").length;
+    });
+    const previous=await page.textContent("#updateNote");
+    await page.check("#dailyUpdates");
+    await page.waitForFunction(()=>typeof window.finishUpdate==="function");
+    assert.equal(await page.textContent("#updateNote"),previous);
+    if(tray)await page.evaluate(()=>window.openUpdate());
+    else{
+      await page.click('[data-page="3"]');
+      await page.click("#checkUpdate");
+    }
+    assert.equal(await page.isDisabled("#checkUpdate"),true);
+    assert.match(await page.textContent("#updateNote"),/正在检查更新/);
+    await page.evaluate(fail=>{window.finishUpdate(fail);delete window.finishUpdate;},tray);
+    await page.waitForSelector("#checkUpdate:enabled");
+    assert.match(await page.textContent("#updateNote"),tray?/模拟检查失败/:/已是最新版本/);
+    assert.equal(await page.evaluate(()=>calls.filter(op=>op==="update_check").length),before+1);
+    await page.click('[data-page="0"]');
+    await page.uncheck("#dailyUpdates");
+  }
+  assert.equal(await page.evaluate(()=>calls.filter(op=>op==="update_apply").length),1);
   assert.deepEqual(errors,[]);
   console.log("PASS memory default on, opt-out, display, deletion, clear, notes, privacy and draft reset");
   console.log("PASS Raixis-only account startup, login/logout, refresh, expiry, offline, legacy migration, voice modes, minimum layout");

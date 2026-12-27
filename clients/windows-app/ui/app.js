@@ -1835,13 +1835,19 @@ function settings(){
     return "https://github.com/starixs/StarDive/releases";
   }
   let updateBusy=false, pendingInstaller=null, downloadedInstaller=null, updateNotesUrl=null;
-  async function loadVersion(){
+  let versionRead=null, revealUpdateCheck=null;
+  async function loadVersion({afterUpdate=false}={}){
+    // Re-entering About can share a pending read. A successful update cannot.
+    if(versionRead&&!afterUpdate)return;
+    const read=versionRead={};
     try{
       const info=await request("version_info");
-      if(info?.version){
+      if(versionRead===read&&info?.version){
         $("appVersion").textContent=info.patch_version?info.version+"（热更新）":info.version;
       }
-    }catch{}
+    }catch{}finally{
+      if(versionRead===read)versionRead=null;
+    }
   }
   listen("update-progress",({payload})=>{
     if(!updateBusy||!payload)return;
@@ -1854,9 +1860,15 @@ function settings(){
     $("updateNote").textContent="正在下载并校验安装包 "+pendingInstaller?.version+"（支持断点续传）…";
   });
   async function runUpdateCheck({silent=false}={}){
-    if(updateBusy)return;
+    if(updateBusy){
+      // Let a manual request see the check already in flight, without starting another.
+      if(!silent)revealUpdateCheck?.();
+      return;
+    }
     updateBusy=true;
-    if(!silent){
+    function showCheck(){
+      silent=false;
+      revealUpdateCheck=null;
       pendingInstaller=null;
       downloadedInstaller=null;
       updateNotesUrl=null;
@@ -1865,6 +1877,8 @@ function settings(){
       if($("updateNotesLink"))$("updateNotesLink").hidden=true;
       $("updateNote").textContent="正在检查更新…";
     }
+    if(silent)revealUpdateCheck=showCheck;
+    else showCheck();
     try{
       const r=await request("update_check");
       try{localStorage.setItem(UPDATE_LAST_CHECK_KEY,String(Date.now()));}catch{}
@@ -1897,6 +1911,7 @@ function settings(){
     }catch(e){
       if(!silent)$("updateNote").textContent=String(e);
     }finally{
+      revealUpdateCheck=null;
       updateBusy=false;
       if(!silent)$("checkUpdate").disabled=false;
     }
@@ -1930,7 +1945,7 @@ function settings(){
       const r=await request("update_apply");
       $("applyUpdate").hidden=true;
       $("updateNote").textContent="已更新到 "+r.version+"，下一次任务将直接使用新版本。";
-      await loadVersion();
+      await loadVersion({afterUpdate:true});
     }catch(e){
       $("updateNote").textContent=String(e);
     }finally{
