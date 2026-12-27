@@ -133,12 +133,13 @@ public enum EventPlanner {
             for ch in text {
                 let u = ch.utf16.count
                 if units + u > typeChunk {
-                    // Avoid splitting right between two consecutive ASCII spaces so
-                    // consecutive unicode deliveries do not look like a double-space tap.
-                    if ch == " ", chunk.last == " ", chunk.count > 1 {
-                        let carried = chunk.removeLast()
-                        evs.append(OSEvent(.unicode, flags: f, text: chunk))
-                        chunk = String(carried)
+                    // Carry back the entire trailing ASCII space run when it fits so
+                    // consecutive unicode chunks never split a multi-space run (e.g. 4-space indent).
+                    if ch == " ", chunk.last == " ", let lastNonSpace = chunk.lastIndex(where: { $0 != " " }) {
+                        let splitIdx = chunk.index(after: lastNonSpace)
+                        let carried = String(chunk[splitIdx...])
+                        evs.append(OSEvent(.unicode, flags: f, text: String(chunk[..<splitIdx])))
+                        chunk = carried
                         units = carried.utf16.count
                     } else {
                         evs.append(OSEvent(.unicode, flags: f, text: chunk))

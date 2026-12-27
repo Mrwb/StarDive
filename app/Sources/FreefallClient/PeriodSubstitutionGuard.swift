@@ -7,11 +7,13 @@ public protocol PeriodSubstitutionStore: AnyObject, Sendable {
     /// Current explicit value of `NSAutomaticPeriodSubstitutionEnabled` in `NSGlobalDomain`,
     /// or `nil` when unset (macOS defaults unset to enabled).
     func readGlobalPeriodSubstitution() -> Bool?
-    /// Write `Bool` or pass `nil` to remove the key from `NSGlobalDomain`.
-    func writeGlobalPeriodSubstitution(_ value: Bool?)
+    /// Write `Bool` or pass `nil` to remove the key from `NSGlobalDomain`. Returns true when synced.
+    @discardableResult
+    func writeGlobalPeriodSubstitution(_ value: Bool?) -> Bool
     /// Crash-recovery marker persisted in StarDive's own defaults domain.
     func readRecoveryState() -> PeriodSubstitutionRecoveryState?
-    func writeRecoveryState(_ state: PeriodSubstitutionRecoveryState?)
+    @discardableResult
+    func writeRecoveryState(_ state: PeriodSubstitutionRecoveryState?) -> Bool
 }
 
 public struct PeriodSubstitutionRecoveryState: Equatable, Sendable {
@@ -37,7 +39,12 @@ public final class LivePeriodSubstitutionStore: PeriodSubstitutionStore, @unchec
     }
 
     public func readGlobalPeriodSubstitution() -> Bool? {
-        guard let raw = CFPreferencesCopyAppValue(Self.globalKey, kCFPreferencesAnyApplication) else {
+        guard let raw = CFPreferencesCopyValue(
+            Self.globalKey,
+            kCFPreferencesAnyApplication,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesAnyHost
+        ) else {
             return nil
         }
         if let num = raw as? NSNumber {
@@ -46,10 +53,21 @@ public final class LivePeriodSubstitutionStore: PeriodSubstitutionStore, @unchec
         return nil
     }
 
-    public func writeGlobalPeriodSubstitution(_ value: Bool?) {
+    @discardableResult
+    public func writeGlobalPeriodSubstitution(_ value: Bool?) -> Bool {
         let cfValue: CFPropertyList? = value.map { $0 ? kCFBooleanTrue : kCFBooleanFalse }
-        CFPreferencesSetAppValue(Self.globalKey, cfValue, kCFPreferencesAnyApplication)
-        CFPreferencesAppSynchronize(kCFPreferencesAnyApplication)
+        CFPreferencesSetValue(
+            Self.globalKey,
+            cfValue,
+            kCFPreferencesAnyApplication,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesAnyHost
+        )
+        return CFPreferencesSynchronize(
+            kCFPreferencesAnyApplication,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesAnyHost
+        )
     }
 
     public func readRecoveryState() -> PeriodSubstitutionRecoveryState? {
@@ -60,16 +78,22 @@ public final class LivePeriodSubstitutionStore: PeriodSubstitutionStore, @unchec
         )
     }
 
-    public func writeRecoveryState(_ state: PeriodSubstitutionRecoveryState?) {
-        guard let state else {
+    @discardableResult
+    public func writeRecoveryState(_ state: PeriodSubstitutionRecoveryState?) -> Bool {
+        if let state {
+            defaults.set(state.hadExplicitValue, forKey: Self.hadValueKey)
+            defaults.set(state.originalValue, forKey: Self.originalValueKey)
+            defaults.set(true, forKey: Self.pendingKey)
+        } else {
             defaults.removeObject(forKey: Self.pendingKey)
             defaults.removeObject(forKey: Self.hadValueKey)
             defaults.removeObject(forKey: Self.originalValueKey)
-            return
         }
-        defaults.set(state.hadExplicitValue, forKey: Self.hadValueKey)
-        defaults.set(state.originalValue, forKey: Self.originalValueKey)
-        defaults.set(true, forKey: Self.pendingKey)
+        return CFPreferencesSynchronize(
+            kCFPreferencesCurrentApplication,
+            kCFPreferencesCurrentUser,
+            kCFPreferencesAnyHost
+        )
     }
 }
 
@@ -103,7 +127,9 @@ public final class PeriodSubstitutionGuard: @unchecked Sendable {
             guard activeDepth == 0, let pending = store.readRecoveryState() else {
                 return false
             }
-            store.writeGlobalPeriodSubstitution(pending.hadExplicitValue ? pending.originalValue : nil)
+            guard store.writeGlobalPeriodSubstitution(pending.hadExplicitValue ? pending.originalValue : nil) else {
+                return false
+            }
             store.writeRecoveryState(nil)
             return true
         }
@@ -128,8 +154,12 @@ public final class PeriodSubstitutionGuard: @unchecked Sendable {
                 hadExplicitValue: existing != nil,
                 originalValue: existing ?? true
             )
+            // Fail closed: never alter host preferences unless the crash-recovery marker synced.
+            guard store.writeRecoveryState(state) else {
+                savedState = nil
+                return
+            }
             savedState = state
-            store.writeRecoveryState(state)
             store.writeGlobalPeriodSubstitution(false)
         }
     }
@@ -141,17 +171,10 @@ public final class PeriodSubstitutionGuard: @unchecked Sendable {
             guard activeDepth == 0 else { return }
             guard let state = savedState else { return }
             savedState = nil
-            store.writeGlobalPeriodSubstitution(state.hadExplicitValue ? state.originalValue : nil)
-            store.writeRecoveryState(nil)
+            // Keep recovery marker intact when global sync fails so next launch retries restoration.
+            if store.writeGlobalPeriodSubstitution(state.hadExplicitValue ? state.originalValue : nil) {
+                store.writeRecoveryState(nil)
+            }
         }
-    }
-
-    public func withGuard<T>(for text: String, _ body: () throws -> T) rethrows -> T {
-        guard Self.needsGuard(for: text) else {
-            return try body()
-        }
-        begin()
-        defer { end() }
-        return try body()
     }
 }

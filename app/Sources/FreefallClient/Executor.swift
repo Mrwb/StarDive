@@ -792,9 +792,10 @@ public final class Executor {
     func postAll(_ evs: [OSEvent], to target: PostTarget, keysTo: PostTarget? = nil,
                  beforeKey: (() -> Bool)? = nil, beforeDown: (() -> Bool)? = nil) throws -> Double? {
         let typedText = evs.compactMap { $0.kind == .unicode ? $0.text : nil }.joined()
-        let guardActive = !typedText.isEmpty && PeriodSubstitutionGuard.needsGuard(for: typedText)
-        if guardActive { periodSubstitutionGuard?.begin() }
-        defer { if guardActive { periodSubstitutionGuard?.end() } }
+        let activePeriodGuard = (!typedText.isEmpty && PeriodSubstitutionGuard.needsGuard(for: typedText))
+            ? periodSubstitutionGuard : nil
+        var periodGuardEntered = false
+        defer { if periodGuardEntered { activePeriodGuard?.end() } }
 
         var droppedAt: Double?
         var prevKind: OSEvent.Kind?
@@ -812,10 +813,6 @@ public final class Executor {
                 }
                 prevKind = e.kind
                 if cancelled { throw CancellationError() }
-                if e.kind == .keyDown || e.kind == .unicode, isSecureInputEnabled() {
-                    ClientLogs.log(.input, level: .warning, "refused keyboard dispatch: secure event input active")
-                    throw SecureInputActive()
-                }
                 if linkedDisplay != nil, e.kind == .keyDown || e.kind == .unicode {
                     let pid: pid_t?
                     switch keysTo ?? target {
@@ -837,8 +834,16 @@ public final class Executor {
                     throw RefusedKeys(message: Self.modifiedTypeRefused)
                 }
                 // Window, focus and AX checks can block. Fence after these
-                // reads, including cancellation that arrived during a read.
+                // reads, including cancellation and Secure Event Input changes.
                 if let veto = activePreDispatchCheck?() { throw FinalReviewVetoed(error: veto) }
+                if e.kind == .keyDown || e.kind == .unicode, isSecureInputEnabled() {
+                    ClientLogs.log(.input, level: .warning, "refused keyboard dispatch: secure event input active")
+                    throw SecureInputActive()
+                }
+                if e.kind == .unicode, !periodGuardEntered, let activePeriodGuard {
+                    activePeriodGuard.begin()
+                    periodGuardEntered = true
+                }
                 if e.kind == .sleep {
                     if poster is CGEventPoster {
                         guard waitCancelable(ms: e.ms) else { throw CancellationError() }
@@ -1969,8 +1974,11 @@ public final class Executor {
         return execute(.type(text: text), mapping: mapping)  // keys to the focused field
     }
 
+    var waitNow: () -> Date = { Date() }
+    var waitSleep: (useconds_t) -> Void = { usleep($0) }
+
     func waitFrontmost(_ pid: pid_t) -> Bool {
-        var deadline = Date().addingTimeInterval(frontmostWait)
+        var deadline = waitNow().addingTimeInterval(frontmostWait)
         var extendedForHelper = false
         while true {
             if cancelled { return false }
@@ -1980,12 +1988,12 @@ public final class Executor {
                 return false
             case .benignHelper where !extendedForHelper && frontmostWait > 0:
                 extendedForHelper = true
-                deadline = max(deadline, Date().addingTimeInterval(min(frontmostWait, 0.25)))
+                deadline = deadline.addingTimeInterval(min(frontmostWait, 0.25))
             default:
                 break
             }
-            if !(Date() < deadline) { return false }  // `<` only: see #1167
-            usleep(20_000)
+            if !(waitNow() < deadline) { return false }  // `<` only: see #1167
+            waitSleep(20_000)
         }
     }
 

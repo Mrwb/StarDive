@@ -18,6 +18,7 @@ public enum TransientFocusPolicy {
     public static let securityPromptBundleIDs: Set<String> = [
         "com.apple.SecurityAgent",
         "com.apple.UserNotificationCenter",
+        "com.apple.TCC.UserNotificationCenter",
         "com.apple.universalaccessAuthWarn",
         "com.apple.LocalAuthentication.UIAgent",
         "com.apple.authorizationhost",

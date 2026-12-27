@@ -112,6 +112,7 @@ public final class FinalReviewGate: @unchecked Sendable {
 
     private struct State {
         var lastInterruptTs: Double = 0.0
+        var lastPhysicalTakeoverTs: Double?
         var minAcceptedEpoch: Int = 0
         var highestObservedEpoch: Int?
         var takeoverCooldownSeconds: Double = 0.0
@@ -181,10 +182,14 @@ public final class FinalReviewGate: @unchecked Sendable {
     /// `DispatchQueue.main.async` hop so in-flight worker dispatches observe the
     /// interrupt immediately.
     @discardableResult
-    public func recordInterrupt(at ts: Double, advanceEpoch: Bool = true) -> (lastInterruptTs: Double, minAcceptedEpoch: Int) {
+    public func recordInterrupt(at ts: Double, advanceEpoch: Bool = true,
+                                physicalTakeover: Bool = false) -> (lastInterruptTs: Double, minAcceptedEpoch: Int) {
         lock.withLock {
             if ts.isFinite && ts > state.lastInterruptTs {
                 state.lastInterruptTs = ts
+            }
+            if physicalTakeover && ts.isFinite && ts >= 0 {
+                state.lastPhysicalTakeoverTs = max(state.lastPhysicalTakeoverTs ?? ts, ts)
             }
             if advanceEpoch {
                 let nextEpoch = (state.highestObservedEpoch ?? 0) + 1
@@ -194,6 +199,14 @@ public final class FinalReviewGate: @unchecked Sendable {
             }
             state.stats.interruptsRecorded += 1
             return (state.lastInterruptTs, state.minAcceptedEpoch)
+        }
+    }
+
+    /// Extend the physical takeover quiescent window while the user continues typing or clicking.
+    public func recordPhysicalActivity(at ts: Double) {
+        guard ts.isFinite && ts >= 0 else { return }
+        lock.withLock {
+            state.lastPhysicalTakeoverTs = max(state.lastPhysicalTakeoverTs ?? ts, ts)
         }
     }
 
@@ -234,16 +247,16 @@ public final class FinalReviewGate: @unchecked Sendable {
         lock.withLock {
             state.stats.totalActionsEvaluated += 1
 
-            // Gate 1: Temporal & Epoch fence (plus physical takeover quiescent cooldown)
-            if ctx.isMutating, let nowTs = ctx.nowTs, isInTakeoverCooldownLocked(nowTs: nowTs) {
-                state.stats.vetoedGate1TemporalEpoch += 1
-                return .veto(gate: .gate1TemporalEpoch, error: "stale_context", detail: "takeover_cooldown")
-            }
+            // Gate 1: Temporal & Epoch fence (always validate and record epoch floor before cooldown veto)
             let g1 = evaluateGate1Locked(frameTs: ctx.frameTs, capturedTs: ctx.capturedTs,
                                          epoch: ctx.epoch, recordEpoch: true)
             if case .veto = g1 {
                 state.stats.vetoedGate1TemporalEpoch += 1
                 return g1
+            }
+            if ctx.isMutating, let nowTs = ctx.nowTs, isInTakeoverCooldownLocked(nowTs: nowTs) {
+                state.stats.vetoedGate1TemporalEpoch += 1
+                return .veto(gate: .gate1TemporalEpoch, error: "stale_context", detail: "takeover_cooldown")
             }
 
             // Gate 2: Read-only & Target Identity
@@ -331,10 +344,11 @@ public final class FinalReviewGate: @unchecked Sendable {
 
     private func isInTakeoverCooldownLocked(nowTs: Double) -> Bool {
         let cooldown = state.takeoverCooldownSeconds
-        guard cooldown > 0, state.lastInterruptTs > 0, nowTs.isFinite, nowTs >= state.lastInterruptTs else {
+        guard cooldown > 0, let lastPhysical = state.lastPhysicalTakeoverTs,
+              nowTs.isFinite, nowTs >= lastPhysical else {
             return false
         }
-        return (nowTs - state.lastInterruptTs) < cooldown
+        return (nowTs - lastPhysical) < cooldown
     }
 
     private func evaluateGate1Locked(frameTs: Double?, capturedTs: Double?, epoch: Int?,

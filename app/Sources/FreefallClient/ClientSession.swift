@@ -518,7 +518,7 @@ public final class ClientSession {
 
     public func start() {
         KeyboardLayout.shared.warmUp()
-        PeriodSubstitutionGuard.shared.recoverIfNeeded()
+        executor.periodSubstitutionGuard?.recoverIfNeeded()
         start(installTap: { $0.start() }) {
             connection.connect()
             bindOverlay()
@@ -545,6 +545,9 @@ public final class ClientSession {
             t.agentBusy = { [weak self] in self?.acceptsTakeover ?? false }
             t.onDecision = { [weak self] d, input in
                 self?.handleTapDecision(d, input)
+            }
+            t.onPhysicalActivity = { [weak self] input in
+                self?.handlePhysicalActivity(input)
             }
             t.onEscape = { [weak self] in
                 DispatchQueue.main.async { self?.escapePressed() }
@@ -3749,6 +3752,26 @@ public final class ClientSession {
         return isOwnIslandWindowPoint(x: x, y: y)
     }
 
+    func handlePhysicalActivity(_ input: ObservedInput) {
+        if let x = input.x, let y = input.y, isOwnIslandWindowPoint(x: x, y: y) {
+            return
+        }
+        if input.kind == .keyDown, let code = input.keyCode, !exemptShortcuts.isEmpty {
+            let isExempt = exemptShortcuts.contains { s in
+                if let raw = input.rawFlags {
+                    return s.matchesEventTap(keyCode: code, rawFlags: raw)
+                }
+                let mask = s.cgModifierFlags
+                let effective = (input.flags ?? 0) & Shortcut.significantModifierMask
+                return code == s.keyCode && (mask == 0 || pendingMuteModifierWork != nil || effective == mask)
+            }
+            if isExempt { return }
+        }
+        if finalReviewGate.inTakeoverCooldown(at: input.time) || takeoverPending {
+            finalReviewGate.recordPhysicalActivity(at: input.time)
+        }
+    }
+
     private func releaseExemptModifierHold() {
         exemptReleaseCapWork?.cancel()
         exemptReleaseCapWork = nil
@@ -3771,7 +3794,7 @@ public final class ClientSession {
                 return
             }
             let now = self.clock.now()
-            self.finalReviewGate.recordInterrupt(at: now, advanceEpoch: false)
+            self.finalReviewGate.recordInterrupt(at: now, advanceEpoch: false, physicalTakeover: true)
             self.executor.cancel()
             self.userInput(.interrupt, at: now, alreadyRecorded: true)
         }
@@ -3860,7 +3883,7 @@ public final class ClientSession {
         let recorded = decision == .interrupt || decision == .killAll
         let takeoverToken: UUID?
         if recorded {
-            finalReviewGate.recordInterrupt(at: input.time, advanceEpoch: false)
+            finalReviewGate.recordInterrupt(at: input.time, advanceEpoch: false, physicalTakeover: true)
             takeoverToken = generationLock.withLock {
                 let next = UUID()
                 _generation = next
@@ -4000,7 +4023,8 @@ public final class ClientSession {
             // Preserve exact hardware event timestamp once without speculatively advancing epoch
             // until we confirm an input.nack is actually emitted to the server.
             if !alreadyRecorded {
-                finalReviewGate.recordInterrupt(at: fenceTs, advanceEpoch: false)
+                let isPhysical = scope == .userInput || scope == .escape
+                finalReviewGate.recordInterrupt(at: fenceTs, advanceEpoch: false, physicalTakeover: isPhysical)
             }
             initialRequest = nil
         }
