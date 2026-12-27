@@ -110,6 +110,10 @@ Both editions share the public core source code. Pick **BYOK / local freedom** o
 
 ## Architecture
 
+<p align="center">
+  <img src="assets/readme/architecture-en.png" width="100%" alt="StarDive System Architecture" />
+</p>
+
 ---
 
 <a id="quick-start"></a>

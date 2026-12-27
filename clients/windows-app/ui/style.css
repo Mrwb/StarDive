@@ -520,3 +520,48 @@ main{flex:1;min-width:0;display:flex;flex-direction:column}header{height:74px;di
 .sf-btn-primary{background:#0066ff;border-color:#0066ff;color:#fff}
 .sf-btn-danger{background:#fdecee;border-color:#c22538;color:#c22538}
 .sf-card-island .sf-btn-secondary{background:#263244;border-color:#4a5a73;color:#f5f6fa}
+
+/* SettingsVoice.swift: PreferenceGroup, SeedCard, PreferenceRow and SeedSwitch. */
+#voicePreferences{--ink:#161b1e;--hint:#4e575c;--stroke:#e5e3dd;--accent:#005d78;display:grid;gap:24px;color:var(--ink);font-size:13.5px;grid-template-columns:minmax(0,1fr)}
+#settings #voicePreferences h3{display:flex;align-items:center;gap:8px;font-size:13.5px;font-weight:600;margin:0;padding:0 0 8px 4px;color:var(--ink)}
+#voicePreferences h3 svg{color:var(--hint);width:16px;height:16px;stroke-width:1.9}
+#voicePreferences .voiceCard{background:#f3f2ee;border:1px solid var(--stroke);border-radius:12px;padding:16px}
+#voicePreferences .voiceCard:not(details),#voicePreferences .voiceStack{display:grid;gap:14px;grid-template-columns:minmax(0,1fr)}
+#voicePreferences :is(label,.replyRow,.voiceModel,summary){display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:32px;margin:0;padding:0;border:0;color:var(--ink);font-size:13.5px;font-weight:400}
+#voicePreferences .replyRow label{margin-right:auto}
+#voicePreferences .replyRow{color:var(--hint);font-size:12px}
+#voicePreferences #voiceRate{width:180px;max-width:40%}
+#voicePreferences #voiceName{width:212px;max-width:52%}
+#voicePreferences select{width:244px;max-width:60%;min-width:0;min-height:32px;color:var(--ink);font:inherit;background-color:white;border:1px solid #cccac3;border-radius:8px;padding:4px 10px;text-overflow:ellipsis}
+#voicePreferences select:disabled{opacity:.55}
+#settings #voicePreferences :is(p,small){display:block;margin:0;color:var(--hint);font-size:12.5px;font-weight:400;line-height:1.55;overflow-wrap:anywhere}
+#settings #voicePreferences small{margin-top:4px}
+#settings #voicePreferences p:empty{display:none}
+#settings #voicePreferences input[type=checkbox]{width:32px;min-width:32px;height:20px;border:0}
+#settings #voicePreferences input[type=checkbox]:checked::after{left:14px}
+#voicePreferences summary{cursor:pointer;justify-content:flex-start;min-height:22px}
+#voicePreferences summary::before{content:"";width:6px;height:6px;border:solid var(--hint);border-width:0 1.6px 1.6px 0;transform:rotate(-45deg);margin-left:3px}
+#voicePreferences details[open] summary::before{transform:rotate(45deg)}
+#voicePreferences summary .badge{margin-left:auto}
+#voicePreferences details .voiceStack{margin-top:12px}
+#settings #voicePreferences #personalVoice,#settings #voicePreferences .actions{margin:0}
+#voicePreferences .voiceModel{border-top:1px solid var(--stroke);padding-top:14px}
+#voicePreferences .voiceModel :is(button,.badge){flex:none}
+#voicePreferences .regular{color:var(--ink);background:white;border:1px solid #cccac3;padding:5px 12px;border-radius:8px}
+#voicePreferences .regular:hover{background:#e3f4f8}
+#voicePreferences .voiceStack>button{justify-self:start}
+#voicePreferences :is(select,summary):focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+@media(max-width:680px){
+  #voicePreferences .replyRow{flex-wrap:wrap;gap:6px}
+  #voicePreferences .voiceCard{padding:12px}
+  #voicePreferences .voiceModel{flex-wrap:wrap}
+}
+#voicePreferences .micInfo{display:flex;justify-content:space-between;align-items:center;gap:12px;min-height:32px}
+#micNameCurrent{overflow-wrap:anywhere}
+#micBadge{flex:none}
+#micBadge.needsCalibration{color:#8c5000;background:#fff2d9}
+#voicePreferences #liveKind{color:#005e78;background:#e3f4f8}
+#settings #micMode{display:flex;padding:3px;gap:2px;background:#e6e4dd;border-radius:10px}
+#settings #micMode button{flex:1;border:0;background:none;padding:6px 2px;color:#4e575c;border-radius:8px}
+#settings #micMode button.active{background:#fff;color:#161b1e;box-shadow:0 1px 3px #161b1e1a}
+#settings #voicePreferences #micClear{color:#b62d40}
