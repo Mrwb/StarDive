@@ -1999,7 +1999,7 @@ function settings(){
     $("openWeChatQr").hidden=!official;
     $("officialFeedbackCard").hidden=!official;
     $("ossFeedbackCard").hidden=official;
-    if(!official)$("feedbackQrModal").hidden=true;
+    if(!official)closeFeedbackQrModal();
   }
   async function syncFeedbackQr(force){
     if(!official||feedbackQrBusy)return;
@@ -2033,11 +2033,11 @@ function settings(){
   }
   function openFeedbackQrModal(){
     if(!official)return;
-    $("feedbackQrModal").hidden=false;
+    $("feedbackQrModal").showModal();
     syncFeedbackQr(false);
   }
   function closeFeedbackQrModal(){
-    $("feedbackQrModal").hidden=true;
+    $("feedbackQrModal").close();
   }
   $("openWeChatQr").onclick=openFeedbackQrModal;
   $("feedbackQrBox").onclick=openFeedbackQrModal;
@@ -2046,7 +2046,6 @@ function settings(){
   $("feedbackQrModal").onclick=e=>{if(e.target===$("feedbackQrModal"))closeFeedbackQrModal();};
   $("refreshFeedbackQr").onclick=()=>syncFeedbackQr(true);
   $("refreshFeedbackQrModal").onclick=()=>syncFeedbackQr(true);
-  document.addEventListener("keydown",e=>{if(e.key==="Escape"&&!$("feedbackQrModal").hidden)closeFeedbackQrModal();});
   updateFeedbackUiVisibility();
   $("diagDetailsBtn").onclick=()=>{$("diagDetails").hidden=!$("diagDetails").hidden;};
   $("copyDiagnostic").onclick=async()=>{

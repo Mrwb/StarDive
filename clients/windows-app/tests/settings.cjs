@@ -694,11 +694,29 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.locator("#officialFeedbackCard").scrollIntoViewIfNeeded();
   await snap("about-feedback");
   await page.click("#openWeChatQr");
-  await page.waitForSelector("#feedbackQrModal:not([hidden])");
+  await page.waitForSelector("#feedbackQrModal:visible");
   await snap("about-feedback-modal");
   await page.keyboard.press("Escape");
   assert.equal(await page.isVisible("#feedbackQrModal"),false);
+  const focused=()=>page.evaluate(()=>document.activeElement.id);
+  assert.equal(await focused(),"openWeChatQr");
   await page.setViewportSize({width:750,height:550});
+  await page.press("#sideFeedback","Enter");
+  for(const trigger of ["zoomFeedbackQr","feedbackQrBox"]){
+    await page.press("#"+trigger,"Enter");
+    await page.waitForSelector("#feedbackQrModal:visible");
+    assert.equal(await focused(),"closeFeedbackQrModal");
+    // The settings behind the QR code must be inert until dismissal.
+    await page.evaluate(()=>document.querySelector("#sideFeedback").focus());
+    assert.equal(await focused(),"closeFeedbackQrModal");
+    await page.keyboard.press("Tab");
+    assert.equal(await focused(),"refreshFeedbackQrModal");
+    await page.keyboard.press("Shift+Tab");
+    if(trigger==="zoomFeedbackQr")await page.keyboard.press("Enter");
+    else await page.mouse.click(8,8);
+    assert.equal(await page.isVisible("#feedbackQrModal"),false);
+    assert.equal(await focused(),trigger);
+  }
   await page.click("#checkUpdate");
   assert.equal(await page.isVisible("#applyUpdate"),true);
   assert.equal(await page.isVisible("#updateNotesLink"),true);
