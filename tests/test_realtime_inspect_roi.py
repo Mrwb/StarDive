@@ -23,12 +23,12 @@ from freefall.live.qwen import QwenOmniBackend
 from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.live.qwen_duplex import QwenDuplex
 from freefall.server.session import HEADER, Session
-from freefall.skydive.adapters import qwen_realtime
-from freefall.skydive.adapters.base import ModelSessionAdapter, TurnTelemetry
-from freefall.skydive.adapters.qwen_realtime import QwenRealtimeAdapter
-from freefall.skydive.context import ContextManager
-from freefall.skydive.dsl import ActionCommand, StreamActionEvent, parse_dsl_line
-from freefall.skydive.vision import (
+from freefall.stardive.adapters import qwen_realtime
+from freefall.stardive.adapters.base import ModelSessionAdapter, TurnTelemetry
+from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter
+from freefall.stardive.context import ContextManager
+from freefall.stardive.dsl import ActionCommand, StreamActionEvent, parse_dsl_line
+from freefall.stardive.vision import (
     CRUISE_TOKEN_BUDGET,
     INSPECT_TOKEN_BUDGET,
     REALTIME_MAX_IMAGE_BYTES,
@@ -300,7 +300,7 @@ def test_ensure_realtime_image_cap_handles_zero_tiles_without_squashing_to_32px(
 
 class _RecordingRealtimeAdapter(QwenRealtimeAdapter):
     def __init__(self, monkeypatch, replies, *, reconnect=False):
-        from test_skydive_ws_window import _Peer, _Turn
+        from test_stardive_ws_window import _Peer, _Turn
 
         turns = [_Turn(reply=reply) for reply in replies]
         peers = [_Peer(turns[:1]), _Peer(turns[1:])] if reconnect else [_Peer(turns)]
@@ -502,7 +502,7 @@ def test_qwen_direct_streaming_overlay_preview_remaps_crop_coords():
 @pytest.mark.parametrize(
     "case", ["continue", "new_goal", "new_screen", "both", "late_switch", "disconnect", "empty_ws", "revoke"]
 )
-def test_click_inspect_requires_same_goal_screen_and_warm_socket(case, monkeypatch, capsys):
+def test_checkpoint_click_inspect_keeps_full_screen_even_after_reconnect(case, monkeypatch, capsys):
     from test_qwen_live_control import Client
 
     async def run():
@@ -514,7 +514,13 @@ def test_click_inspect_requires_same_goal_screen_and_warm_socket(case, monkeypat
             replies.insert(1, "inspect 670 631")
         adapter = _RecordingRealtimeAdapter(monkeypatch, replies, reconnect=reconnect)
         agent = s.live = QwenDirectLiveAgent(
-            s, adapter=adapter, heartbeat_s=0.05, max_steps=3, enable_roi_guard=False, db_path=":memory:"
+            s,
+            adapter=adapter,
+            heartbeat_s=0.05,
+            max_steps=1,
+            max_observe_steps=2,
+            enable_roi_guard=False,
+            db_path=":memory:",
         )
 
         async def show(seq, color, width=1280, height=720):
@@ -537,7 +543,7 @@ def test_click_inspect_requires_same_goal_screen_and_warm_socket(case, monkeypat
             await show(1, (30, 40, 50))
             await agent._run_utterance(None, "点击左下角按钮", text_input=True)
             assert client.commands == ["click 320 540"]
-            assert agent.stats["last_error"] == "effect_unknown"
+            assert agent.stats["checkpoint_pauses"] == 1
             if case == "revoke":
                 agent.revoke_memory()
                 assert agent._inspect_next_turn is None
@@ -568,14 +574,14 @@ def test_click_inspect_requires_same_goal_screen_and_warm_socket(case, monkeypat
     assert frames[0].tier == "cruise" and frames[0].crop_box is None
     if case == "revoke":
         return
-    if case == "continue":
-        assert frames[1].tier == "inspect"
-        assert frames[1].crop_box == compute_roi_crop_box(1280, 720, (250, 750))
+    if case in ("continue", "disconnect", "empty_ws"):
+        assert frames[1].tier == "inspect" and frames[1].crop_box is None
         assert any(
-            "inspect_src=click_loop" in line and "roi=1" in line for line in capsys.readouterr().err.splitlines()
+            "inspect_src=click_loop" in line and "roi=1" not in line for line in capsys.readouterr().err.splitlines()
         )
-        assert frames[2].tier == "inspect" and frames[2].crop_box is not None
-        assert frames[2].tiles <= ROI_CROP_TOKEN_BUDGET
+        if case == "continue":
+            assert frames[2].tier == "inspect" and frames[2].crop_box == compute_roi_crop_box(1280, 720, (670, 631))
+            assert frames[2].tiles <= ROI_CROP_TOKEN_BUDGET
     else:
         if case == "late_switch":
             assert frames[1].seq == 2
@@ -599,7 +605,7 @@ def test_oscillation_keeps_full_screen_for_another_route(monkeypatch):
         try:
             await agent._run_utterance(None, "找到导出报表页面", text_input=True)
             assert "震荡" in adapter.texts[2] and "请切高清" not in adapter.texts[2]
-            assert adapter.frames[2].tier == "cruise" and adapter.frames[2].crop_box is None
+            assert adapter.frames[2].tier == "inspect" and adapter.frames[2].crop_box is None
         finally:
             await agent.close()
 
@@ -669,7 +675,7 @@ def test_qwen_duplex_preview_and_legacy_qwen_backend_cap_oversize_frames():
 def test_agent_trace_sanitizes_new_image_observability_keys():
     # Realistic full ev=step trace with every observability, token, and error field must not truncate.
     line = format_agent_trace(
-        agent="skydive",
+        agent="stardive",
         sid="a1b2c3d4",
         turn=1,
         step=2,
@@ -714,5 +720,5 @@ def test_agent_trace_sanitizes_new_image_observability_keys():
         assert token in line, f"missing {token} in {line}"
     assert sanitize_agent_trace_line(line) == line
     # Bools must still be rejected for integer keys.
-    bad = format_agent_trace(agent="skydive", sid="a1b2c3d4", ev="step", downgraded=True, roi=True)
+    bad = format_agent_trace(agent="stardive", sid="a1b2c3d4", ev="step", downgraded=True, roi=True)
     assert "downgraded=" not in bad and "roi=" not in bad

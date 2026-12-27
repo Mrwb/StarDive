@@ -95,6 +95,7 @@ fn client_payloads_fit_the_spec() {
             target_app: Some("FixtureApp".into()),
             capture: Some(brain::Capture::App),
             capabilities: CAPABILITIES.iter().map(|c| c.to_string()).collect(),
+            confirmations: Some(true),
             platform: Some("windows".into()),
             owner_nonce: Some("0123456789abcdef".repeat(4)),
             owner_proof: Some("414478ee5e3b3849c5c20943ae231d5df63f434a806eda17eb925f534425b349".into()),
@@ -124,6 +125,8 @@ fn client_payloads_fit_the_spec() {
             tile_grid: Some("AAAA".into()),
             tile_diff_ratio: Some(0.03125),
             tile_rgb_diff_ratio: Some(0.046875),
+            diff_tiles: Some(vec![[34, 142, 210, 14, 36]]),
+            diff_tile_overflow: Some(false),
         },
     );
     keys_fit(&s, "CommandResults", &CommandResults { results: vec![] });
@@ -162,6 +165,16 @@ fn client_payloads_fit_the_spec() {
             held: vec![],
             frontmost_app: None,
             pointer: Point { x: 1.0, y: 2.0 },
+        },
+    );
+    keys_fit(
+        &s,
+        "UIAction",
+        &UiAction {
+            surface_id: "countdown_1".into(),
+            action: "timer_done".into(),
+            epoch: Some(3),
+            context: Some(serde_json::Map::new()),
         },
     );
     let me = TargetBinding { pid: 1, start_time: 2 };
@@ -229,6 +242,21 @@ fn every_brain_example_parses() {
         }
     }
     assert!(parsed >= 15);
+    // Explicitly verify `frame.request` decodes into `BrainEvent::FrameRequest`
+    // (not `BrainEvent::Other`), forward-compatibly ignores unknown optional
+    // fields without dropping the session, and rejects missing `max_edge`.
+    let req_env = json!({"type": "frame.request", "id": "e", "session": "s", "ts": 1.0, "data": {"max_edge": 2048}});
+    assert_eq!(
+        BrainEvent::parse(&req_env.to_string()).unwrap(),
+        BrainEvent::FrameRequest(FrameRequest { max_edge: 2048 })
+    );
+    let fwd_env = json!({"type": "frame.request", "id": "e", "session": "s", "ts": 1.0, "data": {"max_edge": 2048, "reason": "small_text"}});
+    assert_eq!(
+        BrainEvent::parse(&fwd_env.to_string()).unwrap(),
+        BrainEvent::FrameRequest(FrameRequest { max_edge: 2048 })
+    );
+    let bad_env = json!({"type": "frame.request", "id": "e", "session": "s", "ts": 1.0, "data": {}});
+    assert!(BrainEvent::parse(&bad_env.to_string()).is_err());
 }
 
 /// A window with a "Delete report?" dialog, as the Windows and Linux

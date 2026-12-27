@@ -89,6 +89,7 @@ def _safe_reason_tag(reason: str) -> str:
     head = (reason or "").split("(", 1)[0].split('"', 1)[0].split("'", 1)[0].split(":", 1)[0].strip()
     return redact(head)[:64] or "unspecified"
 
+
 # Running a script straight from the network, however it is spelled:
 # - piped into a shell later on the same line (`curl x | sh`, `| /bin/bash`,
 #   `| tee f | sh`), also behind a wrapper (`| env -i sh`, `| xargs sh`,
@@ -1669,7 +1670,7 @@ _SHIFTED_PRESS_CHARS: dict[str, str] = {
     "/": "?",
     "`": "~",
 }
-_CURSOR_EDIT_KEYS = frozenset({"left", "right", "home", "end", "forwarddelete"})
+_CURSOR_EDIT_KEYS = frozenset({"left", "right", "home", "end", "forwarddelete", "tab"})
 _HISTORY_NAV_KEYS = frozenset({"up", "down"})
 _CTRL_LINE_EDIT_KEYS = frozenset({"a", "e", "b", "f", "u", "k", "w", "y", "r", "p", "n"})
 
@@ -2183,9 +2184,7 @@ class SafetyGate:
             except Exception as exc:
                 decider_name = getattr(self.decider, "name", "decider")
                 backend = f"local (decider failed: {type(exc).__name__})"
-                fail_closed = decider_name.startswith(
-                    ("structured:bailian:", "structured:ark:", "structured:raixis:")
-                )
+                fail_closed = decider_name.startswith(("structured:bailian:", "structured:ark:", "structured:raixis:"))
                 _log.warning(
                     "safety_decider_failed verb=%s backend=%s reason=%s exc_type=%s",
                     cmd.verb,
@@ -2375,7 +2374,13 @@ class SafetyGate:
     def track_line(self, cmd: Command) -> None:
         """Update `typed_line` after a line that runs (command order)."""
         if cmd.verb in TEXT_VERBS and not self.chords():
-            line = self.typed_line + cmd.args["text"]
+            text = cmd.args["text"]
+            if leaves_field_at(text) >= 0:
+                # A typed Tab/backtab/Escape acts on the line, not as text.
+                if self.typed_line or any(unicodedata.category(ch) != "Cc" for ch in text):
+                    self.typed_overflow = True
+                return
+            line = self.typed_line + text
             rest = line_after(line)
             if rest is not None:
                 line, self.typed_overflow = rest, False
