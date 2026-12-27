@@ -52,3 +52,18 @@ def test_live_problem_and_task_finish_preserve_max_turns_counts(monkeypatch):
     with pytest.raises(bridge.Failure) as exc:
         task.finish("SD verified\nSD terminal task_stopped\n", 0)
     assert "12" in str(exc.value) and "2" in str(exc.value)
+
+
+def test_annotation_failure_keeps_its_hint_on_live_and_task_stop(monkeypatch):
+    bridge = _load_bridge(monkeypatch)
+    notice = "本次未能显示标注。"
+    message = "Task stopped: annotation unavailable"
+    assert bridge.live_problem("stopped", message) == notice
+    assert bridge.live_problem("stopped", message, "stale_target") != notice
+    task = bridge.Task()
+    task.record = Mock()
+    task.problem_code = "stopped"
+    task.failure = bridge.problem(message, "ollama")
+    with pytest.raises(bridge.Failure) as exc:
+        task.finish("SD terminal task_stopped\n", 0)
+    assert str(exc.value) == notice

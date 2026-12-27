@@ -212,6 +212,19 @@ const path=require("node:path"),assert=require("node:assert/strict");
      assert.match(await page.innerText("#caption"),/任务已完成/);
      await page.evaluate(()=>{
       report("task",{state:"active"});
+      report("turn_error",{text:"本次未能显示标注。"});
+      report("task",{state:"stopped"});
+      report("status",{label:"Listening"});
+     });
+     assert.equal(await page.innerText("#caption strong"),"本次未标注");
+     assert.equal(await page.innerText("#caption small"),"可继续说下一句");
+     await page.evaluate(()=>{
+      report("task",{state:"active"});
+      report("task",{state:"done"});
+     });
+     assert.match(await page.innerText("#caption"),/任务已完成/);
+     await page.evaluate(()=>{
+      report("task",{state:"active"});
       report("turn_error",{text:"当前画面无法核对"});
       report("task",{state:"stopped"});
      });

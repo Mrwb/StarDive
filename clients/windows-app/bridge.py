@@ -790,7 +790,13 @@ def task_service(provider, req):
     raise Failure("请重新选择模型服务。")
 
 
+ANNOTATION_STOP = "Task stopped: annotation unavailable"
+ANNOTATION_NOTICE = "本次未能显示标注。"
+
+
 def problem(message, provider="raixis"):
+    if isinstance(message, str) and message.strip() == ANNOTATION_STOP:
+        return ANNOTATION_NOTICE
     if provider == "ollama":
         return "请检查 Ollama 服务是否已启动、接口地址是否正确，以及所选模型是否支持看图。"
     stripped = message.strip()
@@ -889,6 +895,8 @@ def live_problem(code, message, refusal=None):
         return "目标窗口未在所选范围内或不在前台，该步已停止。"
     if refusal:
         return "本机未能执行这一步，请核对目标窗口及操作权限。"
+    if code == "stopped" and message.strip() == ANNOTATION_STOP:
+        return ANNOTATION_NOTICE
     if message.startswith("Model call failed"):
         if "Raixis model stream failed" in message or "did not return a complete response" in message:
             return "模型响应中断，请核对已执行的步骤。"
@@ -1261,6 +1269,13 @@ class Task:
                 raise Failure(self.failure)
             if state in ("refused", "task_stopped") and self.refusal in REFUSAL_DETAILS:
                 raise Failure(REFUSAL_DETAILS[self.refusal])
+            if (
+                state == "task_stopped"
+                and self.problem_code == "stopped"
+                and not self.refusal
+                and self.failure == ANNOTATION_NOTICE
+            ):
+                raise Failure(self.failure)
             raise Failure(REASONS[state])
         self.record("needs_input" if self.needs_input else "done")
         result = dict(text="\n".join(self.answers) or "任务已结束，请核对结果。", needs_input=self.needs_input)

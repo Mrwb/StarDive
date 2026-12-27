@@ -3741,6 +3741,9 @@ fn label_cn(label: &str) -> String {
 
 fn friendly_problem(message: &str, provider: &str) -> String {
     let trimmed = message.trim();
+    if trimmed == "Task stopped: annotation unavailable" {
+        return "本次未能显示标注。".into();
+    }
     if provider == "ollama" {
         return "请检查 Ollama 服务是否已启动、接口地址是否正确，以及所选模型是否支持看图。".into();
     }
@@ -3764,6 +3767,18 @@ fn friendly_problem(message: &str, provider: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unavailable_annotation_is_not_a_model_failure() {
+        for provider in ["raixis", "ollama"] {
+            assert_eq!(
+                friendly_problem("Task stopped: annotation unavailable", provider),
+                "本次未能显示标注。"
+            );
+        }
+        let other = "Task stopped: step not approved";
+        assert_eq!(friendly_problem(other, "raixis"), other);
+    }
 
     fn fake_run() -> (Arc<Run>, mpsc::Receiver<Instant>) {
         let (wake, rx) = mpsc::channel();

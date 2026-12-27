@@ -2601,7 +2601,9 @@ function island(){
         live.hearing=false;live.before=null;
         live.problem=true;
         scheduleIdlePause(true);
-        say("本句未完成",m.text,"failure_visible");
+        if(m.text==="本次未能显示标注。"&&connected&&!muted)
+          say("本次未标注","可继续说下一句","failure_visible");
+        else say("本句未完成",m.text,"failure_visible");
       }else if(m.kind==="turn"&&gateway){
         live.working=false;
         scheduleIdlePause(true);
