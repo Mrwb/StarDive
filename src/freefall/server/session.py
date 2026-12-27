@@ -491,6 +491,9 @@ def _windows_speaker_encoder(store, *, data_dir=None):
 class Session:
     private_click_negotiated = False
     private_table_span = None
+    # Frame-only consumers may not initialize client-state tracking.
+    # The first receive assigns an independent value on each instance.
+    _state_burst: tuple[int, int] | None = None
 
     def __init__(self, cfg, ws=None, task_ids=None):
         self.ws = ws
@@ -542,7 +545,6 @@ class Session:
         self.control_question = None
         self.state = {}
         self.state_t = 0.0  # monotonic time of the last client.state
-        self._state_burst: tuple[int, int] | None = None
         # When and after which command a line last moved keyboard focus
         # (SessionBrain); a focus report older than that does not count.
         self.focus_moved_t = 0.0
