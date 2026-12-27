@@ -2184,7 +2184,16 @@ public final class ClientSession {
                     directoryHint = nil
                     if skipsElementTables { retireElementTables() }
                 }
-                if t.state == "done", overlay?.model.state != .error { overlay?.model.set(state: .done) }
+                // A matching task cleared activeTaskID above. Notes can replay a
+                // previous task's completion while a different task is still active.
+                if t.state == "done", activeTaskID == nil, let model = overlay?.model, model.state != .error {
+                    if t.needs_input == true {
+                        // Leaving the waiting state must still decline any pending confirmation.
+                        model.answerConfirm(false)
+                    } else {
+                        model.set(state: .done)
+                    }
+                }
                 events.task(t)
             }
         case EventType.axQuery:
