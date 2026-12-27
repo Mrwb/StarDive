@@ -57,7 +57,8 @@ class Client:
                 result["error"] = "stale_target"
             await self.session.receive(json.dumps({"type": "computer.command.results", "data": {"results": [result]}}))
             if self.outcome in {"success", "refused"}:
-                asyncio.get_running_loop().call_soon(self.frame, len(self.commands) + 1)
+                # The test may already have published another frame before the first command.
+                asyncio.get_running_loop().call_soon(lambda: self.frame(self.session.ring.seq + 1))
 
 
 @pytest.mark.parametrize("outcome", ["success", "refused", "missing", "takeover", "frozen"])
@@ -1675,8 +1676,12 @@ def test_model_grid_uses_current_shared_bounds_without_exposing_desktop_geometry
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("case", ["moved", "outside", "no_frame", "missing", "stale", "app", "switched"])
-def test_audio_samples_shared_cursor_at_speech_end(case):
+@pytest.mark.parametrize("case", ["moved", "outside", "no_frame", "missing", "stale", "stationary", "app", "switched"])
+def test_audio_samples_shared_cursor_at_speech_end(case, monkeypatch):
+    from types import SimpleNamespace
+
+    from freefall.server import session as session_module
+    from freefall.skydive import pointer_trail
     from freefall.skydive.audio import VADUtterance
 
     class Model(_StubAdapter):
@@ -1713,12 +1718,22 @@ def test_audio_samples_shared_cursor_at_speech_end(case):
 
         if case != "no_frame":
             shared_frame()
-        await report(0 if case == "outside" else -1200)
-        if case == "missing":
-            await report(None)
-        if case == "stale":
-            s.state_t -= 7
-        agent._enqueue_utterance(VADUtterance(bytes(640), 0, 20, 20), 1)
+        with monkeypatch.context() as mp:
+            now = 10.0
+            if case in ("stale", "stationary"):
+                # Keep both clocks local. Backdating a short-lived host's uptime can cross zero.
+                clock = SimpleNamespace(monotonic=lambda: now)
+                mp.setattr(session_module, "time", clock)
+                mp.setattr(pointer_trail, "time", clock)
+            await report(0 if case == "outside" else -1200)
+            if case == "missing":
+                await report(None)
+            if case == "stale":
+                s.state_t -= 7  # Old client state, recent pointer sample.
+            if case == "stationary":
+                now += 7
+                await report(-1200)  # A fresh heartbeat does not renew an unmoved pointer.
+            agent._enqueue_utterance(VADUtterance(bytes(640), 0, 20, 20), 1)
         if case == "no_frame":
             shared_frame()
         await report(-400)
