@@ -12,6 +12,7 @@ public struct AXTreeNode: Codable, Equatable, Sendable {
     public var layer: String?
     public var enabled: Bool?
     public var visible: Bool?
+    public var secure: Bool?
     public var is_secure: Bool?
     public var password: Bool?
     public var rect: [Double]?
@@ -28,6 +29,7 @@ public struct AXTreeNode: Codable, Equatable, Sendable {
         layer: String? = nil,
         enabled: Bool? = nil,
         visible: Bool? = nil,
+        secure: Bool? = nil,
         is_secure: Bool? = nil,
         password: Bool? = nil,
         rect: [Double]? = nil,
@@ -43,6 +45,7 @@ public struct AXTreeNode: Codable, Equatable, Sendable {
         self.layer = layer
         self.enabled = enabled
         self.visible = visible
+        self.secure = secure
         self.is_secure = is_secure
         self.password = password
         self.rect = rect
@@ -87,7 +90,7 @@ public struct PrunedAXNode: Codable, Equatable, Sendable {
 }
 
 public enum AXDiff {
-    public static let defaultMaxNodes = 80
+    public static let defaultMaxNodes = 60
     public static let defaultMoveThresholdNorm = 12
     public static let maxFieldChars = 60
 
@@ -112,7 +115,7 @@ public enum AXDiff {
         "ComboBox": "combobox", "AXComboBox": "combobox",
         "AXLink": "link", "Hyperlink": "link",
         "AXTab": "tab", "TabItem": "tab",
-        "AXTextField": "textfield", "Edit": "textfield",
+        "AXTextField": "textfield", "Edit": "textfield", "field": "textfield",
         "AXTextArea": "textarea", "AXSearchField": "search",
         "AXSlider": "slider", "Slider": "slider",
         "AXSwitch": "switch", "AXDisclosureTriangle": "disclosure",
@@ -152,9 +155,18 @@ public enum AXDiff {
         return "\"\(escaped)\""
     }
 
+    private static func stripLinkURL(_ name: String) -> String {
+        guard !name.isEmpty else { return "" }
+        let low = name.lowercased()
+        if low.contains("://") || low.hasPrefix("mailto:") {
+            return ""
+        }
+        return name
+    }
+
     private static func isSecure(_ node: AXTreeNode) -> Bool {
         if node.role == "AXSecureTextField" || node.subrole == "AXSecureTextField" { return true }
-        return node.is_secure == true || node.password == true
+        return node.secure == true || node.is_secure == true || node.password == true
     }
 
     private static func layerOf(_ node: AXTreeNode) -> String {
@@ -221,6 +233,9 @@ public enum AXDiff {
             }
 
             if staticTextRoles.contains(node.role) {
+                guard rectCenterNorm(node.rect, frameW: frameWidth, frameH: frameHeight) != nil else {
+                    return pendingLabel
+                }
                 let text = ownName(node)
                 return text.isEmpty ? cleanText(node.value) : text
             }
@@ -234,7 +249,10 @@ public enum AXDiff {
                 name = pendingLabel
             }
             if name.isEmpty {
-                for child in children where !isSecure(child) {
+                for child in children where !isSecure(child) && child.visible != false && staticTextRoles.contains(child.role) {
+                    guard rectCenterNorm(child.rect, frameW: frameWidth, frameH: frameHeight) != nil else {
+                        continue
+                    }
                     let t = ownName(child).isEmpty ? cleanText(child.value) : ownName(child)
                     if !t.isEmpty {
                         name = t
@@ -242,9 +260,11 @@ public enum AXDiff {
                     }
                 }
             }
+            let rawName = name
             var val = cleanText(node.value)
             if role == "link" {
-                if !name.isEmpty { name = "[\(name)](link)" }
+                let cleanLabel = stripLinkURL(name)
+                name = cleanLabel.isEmpty ? "" : "[\(cleanLabel)](link)"
                 val = ""
             }
             if !val.isEmpty, val == name { val = "" }
@@ -259,7 +279,7 @@ public enum AXDiff {
             var carry = ""
             for child in children where !isSecure(child) {
                 let cText = ownName(child).isEmpty ? cleanText(child.value) : ownName(child)
-                if staticTextRoles.contains(child.role), !cText.isEmpty, cText == name {
+                if staticTextRoles.contains(child.role), !cText.isEmpty, cText == rawName {
                     continue
                 }
                 carry = walk(child, inheritedLayer: layer, pendingLabel: carry)
@@ -312,9 +332,12 @@ public struct AXDiffTracker: Sendable {
             let key = "\(fp)#\(idx)"
             nextOrder.append(key)
             if let prior = previous[key] {
-                nextState[key] = (prior.id, node)
                 if changed(prior.node, node) {
+                    nextState[key] = (prior.id, node)
                     lines.append(node.formatLine(prefix: "~", id: prior.id))
+                } else {
+                    // Retain last emitted coordinates so cumulative drift triggers an update.
+                    nextState[key] = prior
                 }
             } else {
                 let cid = "c\(nextID)"

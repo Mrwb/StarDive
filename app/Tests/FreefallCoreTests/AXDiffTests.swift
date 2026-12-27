@@ -42,4 +42,29 @@ import Testing
         )
         #expect(tracker.update(pruned2) == fixture.expected_diff_2)
     }
+
+    @Test func swiftAXDiffHardeningMatchesCrossPlatformContract() {
+        let root = AXTreeNode(role: "AXWindow", rect: [0, 0, 100, 100], children: [
+            AXTreeNode(role: "AXStaticText", title: "OffscreenLabel", rect: [140, 10, 10, 10]),
+            AXTreeNode(role: "field", rect: [10, 10, 20, 10]),
+            AXTreeNode(role: "AXButton", rect: [10, 30, 20, 10], children: [
+                AXTreeNode(role: "AXStaticText", title: "HiddenLabel", visible: false, rect: [10, 30, 10, 10]),
+                AXTreeNode(role: "AXStaticText", title: "ZeroLabel", rect: [10, 30, 0, 10]),
+                AXTreeNode(role: "AXLink", value: "https://example.invalid/?token=secret", rect: [10, 30, 10, 10]),
+            ]),
+            AXTreeNode(role: "AXLink", label: "https://example.invalid/?token=demo", rect: [40, 30, 20, 10]),
+            AXTreeNode(role: "AXTextField", title: "Secret", value: "TopSecret", secure: true, rect: [10, 50, 20, 10]),
+        ])
+        let pruned = AXDiff.prune(root, frameWidth: 100, frameHeight: 100)
+        #expect(pruned.contains { $0.role == "textfield" && $0.name.isEmpty })
+        #expect(pruned.contains { $0.role == "button" && $0.name.isEmpty })
+        #expect(pruned.contains { $0.role == "link" && $0.name.isEmpty })
+        #expect(!pruned.contains { $0.value.contains("TopSecret") || $0.name.contains("example.invalid") || $0.name.contains("Label") })
+
+        // C4: cumulative 10-unit drift triggers update once delta > 12.
+        var tracker = AXDiffTracker(moveThresholdNorm: 12)
+        #expect(tracker.update([PrunedAXNode(role: "button", name: "Go", value: "", enabled: true, layer: "", x: 10, y: 50)]) == ["+c1 button \"Go\" @10,50"])
+        #expect(tracker.update([PrunedAXNode(role: "button", name: "Go", value: "", enabled: true, layer: "", x: 20, y: 50)]).isEmpty)
+        #expect(tracker.update([PrunedAXNode(role: "button", name: "Go", value: "", enabled: true, layer: "", x: 30, y: 50)]) == ["~c1 button \"Go\" @30,50"])
+    }
 }

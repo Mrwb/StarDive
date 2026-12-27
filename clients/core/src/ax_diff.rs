@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
-pub const DEFAULT_MAX_NODES: usize = 80;
+pub const DEFAULT_MAX_NODES: usize = 60;
 pub const DEFAULT_MOVE_THRESHOLD_NORM: i32 = 12;
 pub const MAX_FIELD_CHARS: usize = 60;
 
@@ -22,6 +22,7 @@ pub struct AxTreeNode {
     pub layer: Option<String>,
     pub enabled: Option<bool>,
     pub visible: Option<bool>,
+    pub secure: Option<bool>,
     pub is_secure: Option<bool>,
     pub password: Option<bool>,
     pub rect: Option<Vec<f64>>,
@@ -98,9 +99,22 @@ fn quote(text: &str) -> String {
     format!("\"{escaped}\"")
 }
 
+fn strip_link_url(name: &str) -> &str {
+    if name.is_empty() {
+        return "";
+    }
+    let low = name.to_lowercase();
+    if low.contains("://") || low.starts_with("mailto:") {
+        ""
+    } else {
+        name
+    }
+}
+
 fn is_secure(node: &AxTreeNode) -> bool {
     node.role == "AXSecureTextField"
         || node.subrole.as_deref() == Some("AXSecureTextField")
+        || node.secure == Some(true)
         || node.is_secure == Some(true)
         || node.password == Some(true)
 }
@@ -166,7 +180,7 @@ fn canonical_role(raw: &str) -> String {
         "ComboBox" | "AXComboBox" => Some("combobox"),
         "AXLink" | "Hyperlink" => Some("link"),
         "AXTab" | "TabItem" => Some("tab"),
-        "AXTextField" | "Edit" => Some("textfield"),
+        "AXTextField" | "Edit" | "field" => Some("textfield"),
         "AXTextArea" => Some("textarea"),
         "AXSearchField" => Some("search"),
         "AXSlider" | "Slider" => Some("slider"),
@@ -295,6 +309,9 @@ pub fn prune_ax_tree(root: &AxTreeNode, frame_width: i32, frame_height: i32, max
         }
 
         if is_static_text_role(&node.role) {
+            if rect_center_norm(node.rect.as_deref(), frame_w, frame_h).is_none() {
+                return pending_label;
+            }
             let text = own_name(node);
             return if text.is_empty() {
                 clean_text(node.value.as_deref(), MAX_FIELD_CHARS)
@@ -313,7 +330,11 @@ pub fn prune_ax_tree(root: &AxTreeNode, frame_width: i32, frame_height: i32, max
         }
         if name.is_empty() {
             for child in children {
-                if is_secure(child) {
+                if is_secure(child)
+                    || child.visible == Some(false)
+                    || !is_static_text_role(&child.role)
+                    || rect_center_norm(child.rect.as_deref(), frame_w, frame_h).is_none()
+                {
                     continue;
                 }
                 let t = own_name(child);
@@ -328,11 +349,15 @@ pub fn prune_ax_tree(root: &AxTreeNode, frame_width: i32, frame_height: i32, max
                 }
             }
         }
+        let raw_name = name.clone();
         let mut val = clean_text(node.value.as_deref(), MAX_FIELD_CHARS);
         if role == "link" {
-            if !name.is_empty() {
-                name = format!("[{name}](link)");
-            }
+            let clean_label = strip_link_url(&name);
+            name = if clean_label.is_empty() {
+                String::new()
+            } else {
+                format!("[{clean_label}](link)")
+            };
             val.clear();
         }
         if !val.is_empty() && val == name {
@@ -344,7 +369,7 @@ pub fn prune_ax_tree(root: &AxTreeNode, frame_width: i32, frame_height: i32, max
         let enabled = node.enabled != Some(false);
         let pruned = PrunedAxNode {
             role,
-            name: name.clone(),
+            name,
             value: val,
             enabled,
             layer: layer.to_string(),
@@ -373,7 +398,7 @@ pub fn prune_ax_tree(root: &AxTreeNode, frame_width: i32, frame_height: i32, max
             } else {
                 c_text
             };
-            if is_static_text_role(&child.role) && !c_text.is_empty() && c_text == name {
+            if is_static_text_role(&child.role) && !c_text.is_empty() && c_text == raw_name {
                 continue;
             }
             carry = walk(child, layer, carry, frame_w, frame_h, order, collected);
@@ -440,8 +465,11 @@ impl AxDiffTracker {
                 let cid = cid.clone();
                 if self.changed(prev_node, node) {
                     lines.push(node.format_line("~", &cid));
+                    next_state.insert(key, (cid, node.clone()));
+                } else {
+                    // Retain last emitted coordinates so cumulative drift triggers an update.
+                    next_state.insert(key, (cid, prev_node.clone()));
                 }
-                next_state.insert(key, (cid, node.clone()));
             } else {
                 let cid = format!("c{}", self.next_id);
                 self.next_id += 1;
