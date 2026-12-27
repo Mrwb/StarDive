@@ -15,6 +15,18 @@ else:
     sys.modules["native"] = Mock()
 import bridge  # noqa: E402
 
+official = bridge.is_official_build()
+
+
+def expect_official_notice(message, operation, *args):
+    try:
+        operation(*args)
+    except bridge.Failure as exc:
+        assert message in str(exc), str(exc)
+    else:
+        raise AssertionError("official edition accepted local transcription")
+
+
 req = dict(
     mode="drive",
     scope="screen",
@@ -72,7 +84,7 @@ with (
     account.assert_called_once_with()
     assert spawn.call_args_list[0].args[0][-2:] == ["--provider", bridge.RAIXIS_SEED]
     assert spawn.call_args.kwargs["env"]["STARDIVE_LIVE"] == "1"
-    assert spawn.call_args_list[0].kwargs["env"]["STARDIVE_SPEECH_LANGUAGE"] == "zh"
+    assert spawn.call_args_list[0].kwargs["env"]["STARDIVE_SPEECH_LANGUAGE"] == ("" if official else "zh")
     assert spawn.call_args_list[0].kwargs["env"]["STARDIVE_SPEAKER"] == "session"
     client.stdin.write.assert_called_once_with(b"drive\tRaixis-Live\n")
     service.stdout = [
@@ -137,8 +149,13 @@ with (
         client.stdin.write.reset_mock()
         local = bridge.Task()
         local.record = Mock()
+        local_req = {**req, "speech": "local-live", "asrModel": spec}
+        if official:
+            expect_official_notice("官方发行版仅支持星图锐识实时语音", local.run, local_req)
+            client.stdin.write.assert_not_called()
+            continue
         with patch("freefall.audio.windows_asr.installed", return_value=True):
-            local.run({**req, "speech": "local-live", "asrModel": spec})
+            local.run(local_req)
         client.stdin.write.assert_called_once_with(b"drive\tRaixis-Live\n")
         assert spawn.call_args_list[-2].kwargs["env"]["STARDIVE_WINDOWS_ASR"] == spec
     with patch("freefall.audio.windows_asr.installed", return_value=False):
@@ -148,7 +165,7 @@ with (
             assert "下载" in str(exc)
         else:
             raise AssertionError("missing local model silently accepted")
-    assert spawn.call_count == 12
+    assert spawn.call_count == (6 if official else 12)
 print("PASS account-only service, Windows live marker, answer, completion, mismatched routes blocked")
 
 with (
@@ -157,6 +174,11 @@ with (
 ):
     for spec in ("qwen3-asr:0.6b", "qwen3-asr:1.7b"):
         query = {"op": "asr_model", "asrModel": spec}
+        if official:
+            for action in ("status", "install"):
+                expect_official_notice("官方发行版不提供本机离线语音模型", bridge.run, {**query, "action": action})
+            install.assert_not_called()
+            continue
         assert bridge.run({**query, "action": "status"}) == {"installed": False}
         install.assert_not_called()
         bridge.run({**query, "action": "install"})
@@ -169,7 +191,7 @@ with patch.object(bridge, "emit") as send, patch.dict(os.environ, STARDIVE_JOURN
     bridge.conversation("agent", "private reply")
     assert [call.kwargs["row"]["role"] for call in send.call_args_list] == ["user", "agent"]
     assert "private" not in str(send.call_args_list)
-print("PASS opt-in model install and content-free journal")
+print("PASS edition-specific local model handling and content-free journal")
 
 assert "画面" in bridge.live_problem("stopped", "command failed", "no_frame_mapping")
 assert "本机" in bridge.live_problem("stopped", "command failed", "other")
@@ -207,6 +229,10 @@ def check_local_voice():
     ):
         pcm = b"\x00\x20" * 9600
         req = {"speech": "whisper-local", "speechLanguage": "zh", "pcm": base64.b64encode(pcm).decode()}
+        if official:
+            expect_official_notice("官方发行版仅支持星图锐识云端语音服务", bridge.transcribe_voice, req, Mock())
+            assert not requests
+            return
         assert bridge.transcribe_voice(req, Mock())["text"] == "测试"
         assert len(requests) == 1
         assert str(requests[0].url) == "http://127.0.0.1:8178/v1/audio/transcriptions"
@@ -216,7 +242,11 @@ def check_local_voice():
 
 
 check_local_voice()
-print("PASS Whisper loopback endpoint, no gateway, no credentials and explicit language")
+print(
+    "PASS official Whisper notice"
+    if official
+    else "PASS Whisper loopback endpoint, no gateway, no credentials and explicit language"
+)
 
 
 def check_raixis_voice_no_confirm_popup():

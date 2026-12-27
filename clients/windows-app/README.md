@@ -40,15 +40,14 @@ Windows 语音输入使用 WebView2 的回声消除、噪声抑制和自动增�
 检查更新时图形版核对独立的 Windows EXE 签名清单，后台热更新仍使用公共更新源。
 锐识在起音时暂停派发，核对有效转写后才中断原任务。用户停止和键鼠接管保持独立。
 
-「模型与语音 → 语音 → 个人声纹」由单次录音与连续语音统一共用，默认关闭。首次使用前先校验本机模型，仅在缺失或校验失败时提示下载。点击「下载模型」后显示实际下载量与进度，校验通过后再点击「开始录制」开启麦克风。再次录制直接复用已校验的模型。声纹模型 `ERes2NetV2`（68.1 MB）保存到用户目录的 `models/speaker-eres2netv2-v1`，校验值在 `src/freefall/audio/speaker_embedding.py`；流式人声检测由安装包内置的 `FireRedVAD`（`brain/models/firered-vad/`）在本地运行，零降级。
+「模型与语音 → 语音 → 个人声纹」默认关闭。官方版提供连续语音，开源版的单次录音和连续语音共用已录制的声纹。首次使用前先校验本机模型，仅在缺失或校验失败时提示下载。点击「下载模型」后显示实际下载量与进度，校验通过后再点击「开始录制」开启麦克风。再次录制直接复用已校验的模型。声纹模型 `ERes2NetV2`（68.1 MB）保存到用户目录的 `models/speaker-eres2netv2-v1`，校验值在 `src/freefall/audio/speaker_embedding.py`；流式人声检测由安装包内置的 `FireRedVAD`（`brain/models/firered-vad/`）在本地运行，零降级。
 点击「开始录制」后独自朗读 10 秒，取消或离开页面会释放麦克风。录制成功后自动开启校验。检测到旧版或无法读取的声纹时，客户端会提示「当前声纹不可用，请重新录制」。选择「稍后再录」会保留原有文件和设置，仍可通过设置页顶部的提醒重新录制。有效声纹可继续使用。
 本机用 Windows DPAPI 加密保存一份统一声纹向量（`%LOCALAPPDATA%\StarDiveIslandTest007\Service\.stardive\speaker-eres2netv2-v1.bin`），原始样本不落盘。关闭开关保留档案，确认删除移除档案并同步清理历史旧档案。录音样本和声纹特征不会交给云端。
 
 启用后，按原语音服务的共享范围发送通过核对的语音。多人或过短的片段可能被漏听，混音和录音回放可能被误接受。
 声纹不能用来授权，紧急停止仍可点停止或连按两次 Esc。
 
-离线检查使用 `tests/settings.cjs` 的模拟界面、`tests/voice_filter.py` 的合成音频和仓库
-`tests/test_ark_live.py` 的模拟转写与任务。不可将这些结果当成真人麦克风或云端语音验收。
+离线检查中，`clients/windows-app/tests/settings.cjs` 使用模拟设置页，`clients/windows-app/tests/voice_models.py` 检查声纹模型准备和缓存复用。仓库根目录下的 `tests/test_windows_speaker_profile.py` 包含 Windows 声纹与语音过滤测试，`tests/test_ark_live.py` 覆盖模拟转写与任务。这些检查不能替代真人麦克风和云端语音验收。
 
 ## 任务模型与语音服务
 
@@ -145,7 +144,15 @@ node clients/windows-app/tests/settings.cjs $evidence
 node clients/windows-app/tests/confirmation.cjs $evidence
 ```
 
-测试说话人校验时，另将 [sherpa-onnx 说话人模型发布页](https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-recongition-models)中 fangjun、leijun、liudehua 的 14 个测试 WAV 放到 `.scratch/voice-tests`。用便携包的 `brain/python/python.exe -I -B -X utf8` 分别运行 `clients/windows-app/tests/speaker_session.py` 和 `clients/windows-app/tests/speaker_pipe.py`。仅使用公开录音和临时配置，网关及任务为测试替身。录音不包含在便携包里。
+可以用同一版本的内置 Python 分别检查语音路由、声纹模型和语音管道。官方版检查本机转写不可用时的提示。开源版还检查本机转写、语言选择和取消。两版都保留声纹模型准备检查。下面三项使用测试替身或合成样本，无需另行下载说话人录音。
+
+```powershell
+& "$out/brain/python/python.exe" -I -B -X utf8 -u clients/windows-app/tests/gateway_live.py
+& "$out/brain/python/python.exe" -I -B -X utf8 -u clients/windows-app/tests/voice_models.py
+& "$out/brain/python/python.exe" -I -B -X utf8 -u clients/windows-app/tests/voice_pipe.py
+```
+
+需要额外检查 Rust 启动管道时，在最后一条命令末尾追加 `--rust`。
 
 `tests/webview.cjs` 使用本机 Playwright 和临时 WebView2 用户目录。传入便携目录、尚不存在的配置目录、截图输出目录。仅在没有其他 Tauri 实例时运行。它只操作测试界面。
 

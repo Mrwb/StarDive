@@ -12,17 +12,27 @@ import tempfile
 import time
 
 
-def rust_probe(stage, home, pcm):
+def check_official_notice(result):
+    assert result["event"] == "failure" and "官方发行版仅支持星图锐识云端语音服务" in result["text"], result
+
+
+def rust_probe(stage, home, pcm, edition):
     # Popen's Windows pipe permits SetNamedPipeHandleState. Rust's read-only
     # child stdin does not. Compile the app's launcher without starting the UI.
     source = (Path(__file__).resolve().parents[1] / "src-tauri/src/main.rs").read_text("utf-8")
-    launch = source[source.index("fn launch(") : source.index("fn execute(")]
+
+    def function(name):
+        start = source.index(f"fn {name}(")
+        return source[start : source.index("\n}", start) + 2]
+
+    lock = next(line for line in source.splitlines() if line.startswith("static BRIDGE_LOG_LOCK:"))
+    launch = "\n".join([lock, function("official_build"), function("open_bridge_stderr"), function("launch")])
     probe = Path(home) / "voice_probe.rs"
     exe = probe.with_suffix(".exe")
     probe.write_text(
         """
 use std::{io::{Read, Write}, os::windows::process::CommandExt,
-          path::PathBuf, process::{Command, Stdio}, time::Instant};
+          path::PathBuf, process::{Command, Stdio}, sync::Mutex, time::Instant};
 """
         + launch
         + r"""
@@ -30,7 +40,7 @@ fn main() {
     let stage = PathBuf::from(std::env::args_os().nth(1).unwrap());
     let mut request = String::new();
     std::io::stdin().read_to_string(&mut request).unwrap();
-    let mut child = launch(&stage).unwrap().spawn().unwrap();
+    let mut child = launch(&stage, true).unwrap().spawn().unwrap();
     let mut pipe = child.stdin.take().unwrap();
     pipe.write_all(request.as_bytes()).unwrap();
     let start = Instant::now();
@@ -48,15 +58,19 @@ fn main() {
 """,
         encoding="utf-8",
     )
-    subprocess.run(["rustc", "--edition", "2021", str(probe), "-o", str(exe)], check=True)
+    subprocess.run(
+        ["rustc", "--edition", "2024", str(probe), "-o", str(exe)],
+        env=dict(os.environ, STARDIVE_EDITION=edition),
+        check=True,
+    )
     req = dict(op="voice", speech="local", pcm=base64.b64encode(pcm).decode())
     line = json.dumps(req).encode() + b"\n"
-    for stop in (False, True):
+    for stop in (False,) if edition == "official" else (False, True):
         result = subprocess.run(
             [str(exe), str(stage)],
             input=line + (b'{"stop":true}\n' if stop else b""),
             stdout=subprocess.PIPE,
-            env=dict(os.environ, LOCALAPPDATA=home),
+            env=dict(os.environ, LOCALAPPDATA=home, USERPROFILE=home, HOME=home),
             timeout=40,
         )
         if stop:
@@ -64,8 +78,11 @@ fn main() {
         else:
             assert result.returncode == 0, result
             msg = json.loads(result.stdout)
-            assert msg["event"] == "result" or "没有识别到语音" in msg["text"], msg
-    print("Rust launch: local inference and queued stop passed")
+            if edition == "official":
+                check_official_notice(msg)
+            else:
+                assert msg["event"] == "result" or "没有识别到语音" in msg["text"], msg
+    print(f"Rust launch: {edition} voice pipe passed")
 
 
 def probe(stage, home, pcm, cancel=None):
@@ -110,15 +127,23 @@ def probe(stage, home, pcm, cancel=None):
 
 if __name__ == "__main__":
     stage = Path(sys.executable).parents[2]
+    marker = stage / "brain/python/Lib/site-packages/freefall/build-edition.txt"
+    edition = marker.read_text(encoding="ascii").strip()
+    assert edition in ("official", "opensource")
     tone = b"".join(struct.pack("<h", int(2000 * math.sin(i / 10))) for i in range(24000))
     with tempfile.TemporaryDirectory() as home:
         silent = probe(stage, home, bytes(24000))
-        assert silent["event"] == "failure" and "声音太轻" in silent["text"]
-        for cancel in ("stop", "eof"):
-            probe(stage, home, tone, cancel)
-        result = probe(stage, home, tone)
-        # A pure tone can legitimately yield an empty transcript.
-        assert result["event"] == "result" or "没有识别到语音" in result["text"], result
-        print("voice pipe: silence, stop, EOF, inference with stdin open passed")
+        if edition == "official":
+            check_official_notice(silent)
+            check_official_notice(probe(stage, home, tone))
+            print("voice pipe: official edition reports unsupported local transcription")
+        else:
+            assert silent["event"] == "failure" and "声音太轻" in silent["text"]
+            for cancel in ("stop", "eof"):
+                probe(stage, home, tone, cancel)
+            result = probe(stage, home, tone)
+            # A pure tone can legitimately yield an empty transcript.
+            assert result["event"] == "result" or "没有识别到语音" in result["text"], result
+            print("voice pipe: silence, stop, EOF, inference with stdin open passed")
         if "--rust" in sys.argv:
-            rust_probe(stage, home, tone)
+            rust_probe(stage, home, tone, edition)
