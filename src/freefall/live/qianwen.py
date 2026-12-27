@@ -23,8 +23,8 @@ from websockets.exceptions import ConnectionClosed
 
 from ..config import Config
 from ..providers.base import ProviderError
-from ..skydive.adapters.qwen_realtime import INSPECTION_NOTICE, is_inspection_refusal
-from ..skydive.vision import REALTIME_MAX_IMAGE_BYTES
+from ..stardive.adapters.qwen_realtime import INSPECTION_NOTICE, is_inspection_refusal
+from ..stardive.vision import REALTIME_MAX_IMAGE_BYTES
 from ..types import Frame, ToolSpec
 from .base import LiveEvent, MissingLiveKey, resample_pcm16
 from .openai import usage_from

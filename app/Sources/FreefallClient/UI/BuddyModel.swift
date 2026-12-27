@@ -115,7 +115,7 @@ public final class BuddyModel: ObservableObject {
         public enum CalloutTone: String, Equatable, Sendable, CaseIterable {
             case info, warn, error, ok, note
 
-            /// Recognize only the five fixed Skydive tone colors (`CALLOUT_TONE_COLORS`);
+            /// Recognize only the five fixed StarDive tone colors (`CALLOUT_TONE_COLORS`);
             /// unknown or absent values fall back to `.info` (brand accent).
             public init(wireColor: String?) {
                 switch wireColor?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
@@ -142,7 +142,7 @@ public final class BuddyModel: ObservableObject {
         /// points); nil draws anywhere.
         public var clip: [CGRect]?
         public var fade: Double = 0.8
-        /// Non-nil for Skydive callouts (`shape == "text"`), keeping `ink.clip` active.
+        /// Non-nil for StarDive callouts (`shape == "text"`), keeping `ink.clip` active.
         public var calloutTone: CalloutTone? = nil
 
         public func opacity(at t: Double) -> Double {

@@ -10,7 +10,7 @@ import Testing
     private let display = PointerDispatchTests.display
 
     private func session(_ poster: EventPoster, mode: InputMode = .drive,
-                         provider: String? = LiveProviders.raixisSkydive,
+                         provider: String? = LiveProviders.raixisStarDive,
                          confirmations: Bool = true) -> ClientSession {
         var config = SessionConfig()
         config.mode = mode
@@ -30,10 +30,8 @@ import Testing
         s.executor.stubReviewRecipient()
         s.readClickOutcome = { _ in .empty }
         s.readFocusedOutcome = { .resolved(AXTargetSnapshot(role: "AXButton", title: "取消", defaultButton: "永久删除")) }
-        let mapping = Mapping(shotW: 1280, shotH: 800, display: display)
-        s.frames[1] = mapping
-        s.latest = mapping
-        s.history.record(seq: 1, ts: s.clock.now(), changedRect: nil, grid: grid(), display: display)
+        s.recordFrame(CapturedFrame(jpeg: Data(), seq: 1, ts: s.clock.now(), width: 1280, height: 800,
+                                   display: display, changedRect: nil, lumaGrid: grid()))
         return s
     }
 
@@ -69,7 +67,7 @@ import Testing
     func pausedTypedTurnStillNeedsLocalReview(_ line: String) async throws {
         let poster = RecordingPoster()
         let s = session(poster, provider: nil)
-        s.sendText("删除所选项目", liveProvider: LiveProviders.raixisSkydive)
+        s.sendText("删除所选项目", liveProvider: LiveProviders.raixisStarDive)
         var shown = 0
         s.events.confirmationShown = { _ in
             shown += 1
@@ -109,7 +107,7 @@ import Testing
 
     @Test func resumingAudioKeepsEpochUntilTheTaskReallyRetires() {
         let s = session(RecordingPoster())
-        let provider = LiveProviders.raixisSkydive
+        let provider = LiveProviders.raixisStarDive
         let gate = s.finalReviewGate
         #expect(gate.checkTemporalAndEpoch(frameTs: 0, epoch: 3).isAllowed)
         s.stopLive(keepTask: true)
@@ -206,7 +204,7 @@ import Testing
         capture.display = area
         capture.fullDisplay = area
         capture.secureFields = { _ in .mask([]) }
-        capture.setSkydiveSampling(true)
+        capture.setStarDiveSampling(true)
         #expect(!capture.configuration(for: area).showsCursor)
         #expect(!capture.configuration(for: area, maxEdge: 2048).showsCursor)
 
@@ -364,7 +362,7 @@ import Testing
     func rejectChangedPatchBeforeDispatch(_ kind: String) async throws {
         let poster = RecordingPoster()
         let s = session(poster, mode: kind == "late" ? .background : .drive,
-                        provider: kind == "drag" ? LiveProviders.seedRealtime : LiveProviders.raixisSkydive,
+                        provider: kind == "drag" ? LiveProviders.seedRealtime : LiveProviders.raixisStarDive,
                         confirmations: kind != "no-prompts")
         let x = kind == "offset" ? 655 : 640
         let next = grid(x)

@@ -13,8 +13,8 @@ from websockets.frames import Close
 from freefall import raixis_auth as auth
 from freefall.live import qianwen
 from freefall.live.qwen_direct import QwenDirectLiveAgent
-from freefall.skydive.adapters import qwen_realtime as wire
-from freefall.skydive.adapters.base import TurnTelemetry
+from freefall.stardive.adapters import qwen_realtime as wire
+from freefall.stardive.adapters.base import TurnTelemetry
 from test_qwen_live_control import Client
 
 
@@ -142,7 +142,7 @@ def test_stream_turn_extracts_error_code_without_leaking_vendor_message():
     ],
 )
 def test_response_done_keeps_only_an_explicit_inspection_refusal(status, details, expected):
-    from test_skydive_hosted import Socket
+    from test_stardive_hosted import Socket
 
     async def run():
         class Reply(Socket):
@@ -164,7 +164,7 @@ def test_response_done_keeps_only_an_explicit_inspection_refusal(status, details
 @pytest.mark.parametrize("hosted", [True, False])
 @pytest.mark.parametrize("error", ["data_inspection_failed", 4422])
 def test_prompt_refresh_stops_on_explicit_refusal(monkeypatch, hosted, error):
-    from test_skydive_hosted import Socket
+    from test_stardive_hosted import Socket
 
     async def run():
         class Declined(Socket):
@@ -199,7 +199,7 @@ def test_prompt_refresh_stops_on_explicit_refusal(monkeypatch, hosted, error):
 @pytest.mark.parametrize("stage", ["open", "turn"])
 @pytest.mark.parametrize("closed", [False, True])
 def test_deferred_prompt_refusal_stops_before_another_append_or_dial(monkeypatch, stage, closed):
-    from test_skydive_hosted import Socket
+    from test_stardive_hosted import Socket
 
     class Declined(Socket):
         async def recv(self):
@@ -312,7 +312,7 @@ def test_refusal_status_recognizes_401_403_credit_and_debt(code, expected_status
 
 
 def test_hosted_text_input_emits_error_event_instead_of_say_on_hosted_and_telemetry_refusal():
-    from freefall.config import RAIXIS_SKYDIVE
+    from freefall.config import RAIXIS_STARDIVE
 
     class RecordingClient(Client):
         def __init__(self):
@@ -326,7 +326,7 @@ def test_hosted_text_input_emits_error_event_instead_of_say_on_hosted_and_teleme
 
     class RefusingAdapter:
         arch = "realtime_ws"
-        name = RAIXIS_SKYDIVE
+        name = RAIXIS_STARDIVE
 
         def __init__(self, *, exc=None, tel_error=""):
             self._exc = exc
@@ -350,7 +350,7 @@ def test_hosted_text_input_emits_error_event_instead_of_say_on_hosted_and_teleme
                 yield ""
 
     def make_hosted_agent(client: RecordingClient, stub: RefusingAdapter) -> QwenDirectLiveAgent:
-        agent = QwenDirectLiveAgent(client.session, RAIXIS_SKYDIVE, db_path=":memory:")
+        agent = QwenDirectLiveAgent(client.session, RAIXIS_STARDIVE, db_path=":memory:")
         agent.adapter = stub
         if agent.duplex is not None:
             agent.duplex.native_stream = False
