@@ -192,6 +192,17 @@ for(const legacy of ["dry-run","guide"]){
 }
 console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider and target, other modes, retained draft and IME");
 (async()=>{
+  for(const mode of ["drive","background"]){
+    const note="已停止：权限较高，切回普通窗口后重新提交";
+    const {ids,tasks}=island({...p,mode},()=>Promise.reject(note),true);
+    ids.keyboard.onclick();
+    ids.prompt.value="synthetic";
+    ids.prompt.onkeydown(enter);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(ids.caption.firstElementChild.textContent,"已停止");
+    assert.equal(ids.caption.lastElementChild.textContent,note.slice(4));
+    assert.equal(tasks.length,1);
+  }
   // Resolve microphone acquisition explicitly. A cancelled request may still
   // return a live track after the next recording has started.
   const pending=[], started=[];
@@ -210,7 +221,7 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
   }
   const sample=island({...p,speech:"local"},async()=>{
     return sample.tasks.at(-1)?.op==="voice"?{text:"样例"}:{text:"任务完成"};
-  },true,media);
+  },false,media);
   const click=()=>sample.ids.mic.onclick({isTrusted:true});
   const first=click();
   await click();
@@ -247,9 +258,36 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
   await click();
   await started[1].stopped;
   assert.deepEqual(sample.tasks.map(t=>t.op),["voice","task"]);
+  assert.equal(sample.tasks[0].speech,"local");
+  assert.equal(sample.tasks[0].asrModel,"sensevoice:small");
   assert.equal(sample.tasks[1].text,"样例");
   assert.equal(sample.ids.prompt.hidden,true,"voice dictation executes directly without pausing in the text editor");
   console.log("PASS pending microphone cancellation, stale permission result and direct voice execution");
+
+  // Both the shortcut and the island keep local preferences on single-shot ASR.
+  for(const [provider,speech] of [["ollama","local"],["raixis","local"],["raixis","local-live"],["raixis","whisper-local"]]){
+    const startedRec=[];
+    const toggleMedia={
+      navigator:{mediaDevices:{getUserMedia:async()=>microphone()}},
+      MediaRecorder:class{
+        start(){this.state="recording";startedRec.push(this);}
+        stop(){this.state="inactive";this.stopped=Promise.resolve().then(()=>this.onstop());}
+      },
+      Blob,btoa,OfflineAudioContext:class{async decodeAudioData(){return {getChannelData:()=>Float32Array.of(.5)};}}
+    };
+    const oss=island({...p,provider,ollamaModel:"qwen3-vl:4b-instruct",speech},async()=>{
+      return oss.tasks.at(-1)?.op==="voice"?{text:"单次快捷键指令"}:{text:"完成"};
+    },false,toggleMedia);
+    await oss.events["voice-toggle"]();
+    assert.equal(startedRec.length,1,"first voice-toggle must start single-shot MediaRecorder");
+    assert.equal(oss.tasks.length,0,"local transcription must not invoke Live");
+    await oss.events["voice-toggle"]();
+    await startedRec[0].stopped;
+    assert.deepEqual(oss.tasks.map(t=>t.op),["voice","task"]);
+    assert.equal(oss.tasks[0].speech,speech==="local-live"?"local":speech);
+    assert.equal(oss.tasks[1].text,"单次快捷键指令");
+  }
+  console.log("PASS local voice-toggle stays single-shot, including legacy local-live");
   for(const [title,reply] of [
     ["回复",()=>Promise.resolve({text:"任务结束"})],
     ["待核对",()=>Promise.reject("已尝试提交，未核实新增消息。")]
@@ -587,10 +625,6 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     events.confirm_dismiss({payload:{confirmId:"c-3",expired:true}});
     assert.equal(ids.caption.firstElementChild.textContent,"确认已超时");
     assert.equal(ids.confirmBar.hidden,true);
-    events.confirm_request({payload:{confirmId:"c-4",summary:"另一高风险命令",...timing(10000)}});
-    events.cancel();
-    assert.equal(ids.confirmBar.hidden,true);
-    assert.equal(pill.classList.contains("has-confirm"),false);
     events.confirm_request({payload:{confirmId:"local-c5",summary:"高风险按键",...timing(30000)}});
     const [,allow,cancel]=ids.confirmBar.children[1].children;
     assert.equal(allow.textContent,"确认");
@@ -598,6 +632,14 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     await cancel.onclick({isTrusted:true});
     assert.equal(replies.at(-1).approved,false);
     assert.equal(replies.at(-1).confirmId,"local-c5");
+    events.confirm_request({payload:{confirmId:"c-4",summary:"另一高风险命令",...timing(10000)}});
+    events.cancel();
+    assert.equal(ids.confirmBar.hidden,true);
+    assert.equal(pill.classList.contains("has-confirm"),false);
+    const countAfterStop=replies.length;
+    events.confirm_request({payload:{confirmId:"local-stale",summary:"已停止的任务",...timing(30000)}});
+    assert.equal(ids.confirmBar.hidden,true);
+    assert.equal(replies.length,countAfterStop);
   }
   console.log("PASS island confirm_request, isTrusted guard, fail-closed timeout, dismiss and cancel");
 })().catch(error=>{console.error(error);process.exitCode=1});

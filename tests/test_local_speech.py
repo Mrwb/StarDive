@@ -485,6 +485,42 @@ def test_cancelled_local_transcription_waiting_for_the_model_does_no_work(monkey
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("cancel_at", ["check", "close", "load"])
+def test_cancel_during_model_switch_skips_the_rest_and_allows_the_next_request(monkeypatch, cancel_at):
+    cancelled = Event()
+    calls = []
+
+    def step(name):
+        calls.append(name)
+        if name == cancel_at:
+            cancelled.set()
+
+    def decode(pcm, rate, language):
+        calls.append((pcm, rate, language))
+        return "ready"
+
+    def load(spec):
+        step("load")
+        return SimpleNamespace(spec=spec, transcribe=decode)
+
+    previous = SimpleNamespace(spec="qwen3-asr:1.7b", close=lambda: step("close"))
+    monkeypatch.setattr(local_speech, "_model", previous)
+    monkeypatch.setattr(local_speech, "problem", lambda spec: step("check"))
+    monkeypatch.setattr(local_speech, "Model", load)
+    assert local_speech._run(SPEC, b"old", cancelled=cancelled) == ""
+    stages = ["check", "close", "load"]
+    assert calls == stages[: stages.index(cancel_at) + 1]
+    if cancel_at == "check":
+        assert local_speech._model is previous
+    elif cancel_at == "close":
+        assert local_speech._model is None
+
+    # A completed load stays warm. The next request has its own cancellation state.
+    assert local_speech._run(SPEC, b"new", 16000, "en") == "ready"
+    assert calls.count("close") == calls.count("load") == 1
+    assert calls[-1] == (b"new", 16000, "en")
+
+
 def test_preload_checks_the_runtime_in_the_background(monkeypatch):
     from threading import Event, current_thread
     from types import SimpleNamespace

@@ -606,17 +606,28 @@ def _run(
     cancelled: threading.Event | None = None,
 ) -> str:
     global _model
+
+    def stopped() -> bool:
+        return cancelled is not None and cancelled.is_set()
+
     with _lock:
-        # Cancelling the await cannot stop a worker already waiting for this lock.
-        if cancelled is not None and cancelled.is_set():
+        # Cancelling the await cannot interrupt a worker waiting for the lock
+        # or a native call already in progress. Check before starting new work.
+        if stopped():
             return ""
         if _model is None or _model.spec != spec:
             if why := problem(spec):
                 raise LocalSpeechError(why)
+            if stopped():
+                return ""
             if _model is not None:
                 _model.close()
-            _model = None  # free the other one first
+                _model = None  # free the other one first
+                if stopped():
+                    return ""
             _model = Model(spec)
+            if stopped():
+                return ""  # Keep the loaded model for the next request.
         return _model.transcribe(pcm, rate, language_hint) if pcm is not None else ""
 
 
