@@ -353,3 +353,30 @@ import Testing
         #expect(model.isIdleStatic)
     }
 }
+
+extension PointerDispatchTests {
+    @MainActor @Test(arguments: [false, true])
+    func quitUsesSourceFrameAndStopsQueuedInput(_ changedFocus: Bool) async {
+        let (s, _) = session()
+        let target = ProcessIdentity(pid: 42, startSec: 1, startUsec: 0)
+        s.executor.frontmostPID = { 42 }
+        s.executor.processIdentity = { $0 == 42 ? target : nil }
+        s.executor.targetAlive = { $0 == target }
+        s.executor.hasExited = { _ in false }
+        s.executor.quitWindow = ClientTests.quitWindow
+        s.executor.quitSettleTimeout = 0
+        s.recordFrame(CapturedFrame(jpeg: Data(), seq: 1, ts: s.clock.now(), width: 1512, height: 982,
+                                    display: Self.display, changedRect: nil))
+        if changedFocus { s.executor.frontmostPID = { 43 } }
+        var results: [ExecOutcome] = []
+        s.events.commandDone = { _, out in results.append(out) }
+        s.handle(Envelope(type: EventType.commands, ts: 1, data: [
+            "cmds": [["cmd_id": "quit", "line": "press cmd+q", "mode": "drive", "frame_seq": 1],
+                     ["cmd_id": "repeat", "line": "press cmd+q", "mode": "drive", "frame_seq": 1]]
+        ]))
+        await waitUntil { !s.inputUnfinished }
+        #expect(results.count == 1)
+        #expect(results.first?.error == (changedFocus ? "stale_target" : "effect_unknown"))
+        #expect(s.executor.postedCount == (changedFocus ? 0 : 6))
+    }
+}

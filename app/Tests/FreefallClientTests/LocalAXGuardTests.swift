@@ -400,10 +400,8 @@ extension LocalAXGuardTests {
         session.startLive(provider: LiveProviders.raixisSkydive)
         session.handle(Envelope(type: EventType.liveState, ts: 0,
                                 data: ["on": true, "provider": .string(LiveProviders.raixisSkydive)]))
-        let map = Mapping(shotW: 100, shotH: 100, display: PointerDispatchTests.display)
-        session.latest = map
-        session.frames[1] = map
-        session.history.record(seq: 1, ts: session.clock.now(), changedRect: nil)
+        session.recordFrame(CapturedFrame(jpeg: Data(), seq: 1, ts: session.clock.now(), width: 100, height: 100,
+                                   display: PointerDispatchTests.display, changedRect: nil))
         session.readClickTarget = { _ in
             switch scenario {
             case "icon_sensitive_approve", "icon_sensitive_deny":
