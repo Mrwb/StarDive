@@ -110,6 +110,10 @@
 
 ## 系统架构
 
+<p align="center">
+  <img src="assets/readme/architecture-zh.png" width="100%" alt="StarDive 系统架构图" />
+</p>
+
 ---
 
 <a id="quick-start"></a>
