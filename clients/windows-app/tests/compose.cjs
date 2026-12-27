@@ -503,7 +503,7 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.equal(ids.caption.firstElementChild.children?.[0]?.textContent || " · 麦克风已关"," · 麦克风已关");
   }
   // Native WASAPI path: mute calls native_mic_stop without panel("stop"), unmute re-starts native mic & gate.
-  {
+  for(const pending of ["listener","permission","reply","reopen"]){
     const makeEl=()=>{
       const classes=new Set();
       const children=[];
@@ -522,6 +522,8 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
       return el;
     };
     const events={}, ids={}, tasks=[], nativeCalls=[], liveAudio=[], timers=new Map();
+    let finishLive,release,hold=false,detached=0,failResume=false;
+    const lateMic=microphone();
     const pill=makeEl();
     const getElementById=id=>id==="settings"?null:(ids[id]??=(()=>{const e=makeEl();e.closest=()=>pill;return e;})());
     vm.runInNewContext(src,{
@@ -532,13 +534,27 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
           if(name==="official_build")return {then(fn){fn(true);}};
           if(name==="journal_ui")return Promise.resolve(true);
           if(name==="island_focus")return Promise.resolve();
-          if(name==="native_mic_start"){nativeCalls.push(["start",payload.stream]);return Promise.resolve({ok:true});}
+          if(name==="native_mic_start"){
+            nativeCalls.push(["start",payload.stream]);
+            return Promise.resolve({ok:!(hold&&pending==="permission")});
+          }
           if(name==="native_mic_stop"){nativeCalls.push(["stop",payload.stream]);return Promise.resolve();}
           if(name==="native_mic_gate"){nativeCalls.push(["gate",payload.open]);return Promise.resolve();}
-          if(name==="live_audio"){liveAudio.push(payload);return Promise.resolve();}
-          if(name==="request"){tasks.push(payload.req);return new Promise(()=>{});}
+          if(name==="live_audio"){
+            liveAudio.push(payload);
+            if(failResume&&payload.active)
+              events.live({payload:{stream:payload.stream,kind:"audio_paused",paused:true,error:"本次恢复失败"}});
+            if(hold&&(pending==="reply"||pending==="reopen")&&payload.active)
+              return new Promise((_,reject)=>{release=()=>reject(new Error("call ended"));});
+            return Promise.resolve();
+          }
+          if(name==="request"){tasks.push(payload.req);return new Promise(resolve=>{finishLive=resolve;});}
         }},
-        event:{listen(name,fn){events[name]=fn;return Promise.resolve(()=>{});}}
+        event:{listen(name,fn){
+          if(hold&&pending==="listener"&&name==="native-mic")
+            return new Promise(resolve=>{release=()=>resolve(()=>{detached++;});});
+          events[name]=fn;return Promise.resolve(()=>{});
+        }}
       }},
       document:{getElementById,createElement:()=>makeEl()},
       addEventListener(name,fn){events[name]=fn;},
@@ -548,7 +564,7 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
         async resume(){}
         close(){this.state="closed";}
       },
-      navigator:{mediaDevices:{}},
+      navigator:{mediaDevices:{getUserMedia:()=>new Promise(resolve=>{release=()=>resolve(lateMic);})}},
       btoa
     });
     ids.mic.onclick({isTrusted:true});
@@ -573,6 +589,74 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.equal(liveAudio.at(-1).active,false,"idle timeout must mute the resident session");
     assert.equal(nativeCalls.filter(([k])=>k==="stop").length,2);
     assert.equal(tasks.length,1,"idle pause must preserve the live session");
+
+    events.live({payload:{stream,kind:"audio_paused",paused:true}});
+    // End the call while a resume is waiting for the native listener, browser mic or host reply.
+    hold=true;
+    const resuming=ids.mic.onclick({isTrusted:true});
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(typeof release,"function",pending);
+    if(pending==="listener")events.cancel();
+    finishLive({});
+    await new Promise(resolve=>setImmediate(resolve));
+    const prior=liveAudio.length;
+    if(pending==="reopen"){
+      hold=false;
+      const reopened=ids.mic.onclick({isTrusted:true});
+      await new Promise(resolve=>setImmediate(resolve));
+      const fresh=tasks.at(-1).stream;
+      assert.notEqual(fresh,stream);
+      const send=(kind,extra)=>events.live({payload:{stream:fresh,kind,...extra}});
+      send("state",{on:true});
+      send("audio_paused",{stream,paused:true,error:"旧通话结束"});
+      release();await resuming;
+      assert.equal(liveAudio.length,prior);
+      assert.equal(ids.voiceSignal.dataset.phase,"listening");
+      assert.equal(ids.caption.firstElementChild.textContent,"正在聆听");
+
+      await ids.mic.onclick({isTrusted:true});
+      send("audio_paused",{paused:true});
+      await ids.mic.onclick({isTrusted:true});
+      assert.equal(ids.voiceSignal.dataset.phase,"listening");
+      send("speech",{stage:"onset"});
+      send("audio_paused",{paused:true});
+      send("speech",{stage:"ignored"});
+      assert.equal(ids.caption.firstElementChild.textContent,"已暂停聆听");
+      await ids.mic.onclick({isTrusted:true});
+      send("speech",{stage:"onset"});
+      send("audio_paused",{paused:true,error:"暂停回执"});
+      send("speech",{stage:"preview",text:"迟到的预览"});
+      send("speech",{stage:"ignored"});
+      assert.equal(ids.caption.lastElementChild.textContent,"暂停回执");
+      await ids.mic.onclick({isTrusted:true});
+      send("speech",{stage:"onset"});
+      send("transcript",{role:"agent",final:true,text:"完成的答复"});
+      send("turn",{state:"done"});
+      send("speech",{stage:"ignored"});
+      assert.equal(ids.caption.lastElementChild.textContent,"完成的答复");
+      send("state",{on:true});
+      // A second pause can arrive after a quick resume. The connection stays up.
+      send("audio_paused",{paused:true});
+      send("state",{on:true});
+      assert.equal(ids.voiceSignal.dataset.phase,"idle");
+      assert.equal(ids.caption.firstElementChild.textContent,"已暂停聆听");
+      assert.equal(ids.caption.lastElementChild.textContent,"点麦克风恢复收音");
+      failResume=true;
+      await ids.mic.onclick({isTrusted:true});
+      assert.equal(ids.caption.lastElementChild.textContent,"本次恢复失败");
+      assert.equal(tasks.length,2);
+      finishLive({});await reopened;
+      continue;
+    }
+    release();
+    await resuming;
+    assert.equal(liveAudio.length,prior,"do not resume a closed call");
+    if(pending==="listener"){
+      assert.equal(detached,1,"release a listener returned after Stop");
+    }else{
+      assert.equal(ids.caption.firstElementChild.textContent,"通话已结束","keep the host's final status");
+      if(pending==="permission")assert.equal(lateMic.track.readyState,"ended","release a late stream");
+    }
   }
   console.log("PASS disambiguation options & live audio mute/unmute decoupling");
 

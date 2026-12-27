@@ -2094,8 +2094,11 @@ function island(){
     style.setProperty("--light-x",e.clientX+"px");
     style.setProperty("--light-y",e.clientY+"px");
   },{passive:true});
-  const say=(title,note,stage="")=>{
+  let captionView=null;
+  const say=(title,note,stage="",kind="")=>{
     if(activeConfirmId)return; // Keep task progress from replacing the confirmation heading.
+    captionView={title,note,kind};
+    if(kind!=="preview"&&live?.hearing)live.before=captionView;
     ++paint;
     const split=title.indexOf(" · ");
     caption.firstElementChild.textContent=split<0?title:title.slice(0,split);
@@ -2303,12 +2306,27 @@ function island(){
     }
     const gen=++generation, id=crypto.randomUUID(), sources=new Set();
     startLog("session_start");
-    const current=()=>gen===generation;
+    // A host-ended call can finish while an unmute is pending, without a new generation.
+    const current=()=>gen===generation&&live===call;
     let submitted=false;
     let reply="";
     let mut_native = { active: false, unlisten: null };
     let ctx, mic, signal, processor, connected=false, muted=false, pausedByIdleSilence=false, idlePauseTimer=null, idleDeadlineAt=0, sustainedVoiceFrames=0, togglingMic=false, unlisten, cursor=0, queued=0, tail=Promise.resolve();
     const flush=()=>{for(const s of sources){s.onended=null;s.stop();s.disconnect();}sources.clear();cursor=0;};
+    function showListening(note){
+      say(gateway?"正在聆听 · 自动断句":"正在聆听",note,"","listening");
+    }
+    function restorePreview(){
+      const before=live.before;
+      live.before=null;
+      if(before&&before!==captionView){
+        if(muted&&before.kind==="listening")showPaused();
+        else say(before.title,before.note,"",before.kind);
+      }
+    }
+    function showPaused(){
+      say(pausedByIdleSilence?"静默超时已静音":"已暂停聆听",pausedByIdleSilence?idleResumeSubtitle():"点麦克风恢复收音");
+    }
     function idleResumeSubtitle(){
       const sc=prefs().voiceShortcut;
       return sc?(voiceShortcutDisplay(sc)+" 或点麦恢复"):"点麦克风恢复收音";
@@ -2398,7 +2416,7 @@ function island(){
       }
       if(nativeInfo?.ok===true){
         mut_native.active=true;
-        mut_native.unlisten=await listen("native-mic",({payload:ev})=>{
+        const off=await listen("native-mic",({payload:ev})=>{
           if(!current()||ev?.stream!==id)return;
           if(ev.kind==="level"&&connected&&!muted){
             voiceSignal("listening");
@@ -2407,6 +2425,11 @@ function island(){
             if(current()&&!muted)panel("stop");
           }
         });
+        if(!current()||muted||!mut_native.active){
+          off?.();
+          return false;
+        }
+        mut_native.unlisten=off;
         if(connected&&!muted){
           Promise.resolve(invoke("native_mic_gate",{stream:id,open:true})).catch(()=>{});
           voiceSignal("listening");
@@ -2478,7 +2501,7 @@ function island(){
             return;
           }
           if(current()&&connected&&!live.planning&&!live.working){
-            say(pausedByIdleSilence?"静默超时已静音":"已暂停聆听",pausedByIdleSilence?idleResumeSubtitle():"点麦克风恢复收音");
+            showPaused();
           }
         }else{
           muted=false;
@@ -2506,7 +2529,7 @@ function island(){
           }
           syncMicButton();
           scheduleIdlePause(true);
-          if(current()&&connected&&!live.planning&&!live.working)say(gateway?"正在聆听 · 自动断句":"正在聆听","直接说出指令即可");
+          if(current()&&connected&&!muted&&!live.planning&&!live.working)showListening("直接说出指令即可");
         }
       }catch(e){
         clearIdlePauseTimer();
@@ -2541,6 +2564,7 @@ function island(){
         gateway=m.hosted!==true;
         live.gateway=gateway;
       }else if(m.kind==="state"){
+        const previous=captionView;
         connected=m.on;
         live.connected=connected;
         if(mut_native.active)Promise.resolve(invoke("native_mic_gate",{stream:id,open:Boolean(connected&&!muted)})).catch(()=>{});
@@ -2550,13 +2574,17 @@ function island(){
         else if(!connected){clearIdlePauseTimer();voiceSignal("loading");}
         if(connected&&!muted&&!live.planning&&!live.working)say(gateway?"正在聆听 · 自动断句":"正在聆听",p.speaker==="session"?"请先独自说一句完整指令":gateway?destination(p):"直接说出指令即可");
         else if(!connected){stopSpeech();reply="";flush();}
+        if(captionView!==previous)captionView.kind="listening";
       }else if(m.kind==="audio_paused"){
         muted=Boolean(m.paused);
         if(!muted)pausedByIdleSilence=false;
         live.muted=muted;
         live.pausedByIdleSilence=pausedByIdleSilence;
-        if(muted){clearIdlePauseTimer();stopMicCapture();}
-        else {
+        if(muted){
+          clearIdlePauseTimer();stopMicCapture();
+          if(!m.error&&captionView?.kind==="listening")showPaused();
+          else if(!m.error&&captionView?.kind==="preview")restorePreview();
+        }else {
           if(mut_native.active)Promise.resolve(invoke("native_mic_gate",{stream:id,open:Boolean(connected)})).catch(()=>{});
           signal?.update();
           scheduleIdlePause(true);
@@ -2583,7 +2611,7 @@ function island(){
           live.working=false;
           scheduleIdlePause(true);
           if(!live.planning&&!live.hearing&&!live.problem&&!live.hasReply){
-            say(muted?(pausedByIdleSilence?"静默超时已静音":"已暂停聆听"):"正在聆听",muted?(pausedByIdleSilence?idleResumeSubtitle():"点麦克风恢复收音"):p.speaker==="session"?"请先独自说一句完整指令":"直接说出指令即可");
+            if(muted)showPaused();else showListening(p.speaker==="session"?"请先独自说一句完整指令":"直接说出指令即可");
           }
         }
       }else if(m.kind==="speaker"){
@@ -2594,15 +2622,15 @@ function island(){
       }else if(m.kind==="speech"&&gateway&&connected){
         if(m.stage==="onset"){
           clearIdlePauseTimer();
-          if(!live.hearing)live.before=[caption.firstElementChild.textContent,caption.lastElementChild.textContent];
+          if(!live.hearing)live.before=captionView;
           live.partial="";live.hearing=true;live.recognizing=false;
-          say("正在听你说","停顿后自动识别");
+          if(!muted)say("正在听你说","停顿后自动识别","","preview");
         }else if(m.stage==="preview"&&live.hearing){
           live.partial=m.text;
-          say(live.recognizing?"正在理解":"正在听你说",m.text,"preview_visible");
+          if(!muted)say(live.recognizing?"正在理解":"正在听你说",m.text,"preview_visible","preview");
         }else if(m.stage==="checking"||m.stage==="recognizing"){
           live.recognizing=m.stage==="recognizing";
-          say(live.recognizing?"正在理解":"核对语音",live.partial||"可以继续说");
+          if(!muted)say(live.recognizing?"正在理解":"核对语音",live.partial||"可以继续说","","preview");
         }else if(m.stage==="understood"){
           clearChoices();
           live.hearing=false;live.before=null;live.partial="";
@@ -2611,8 +2639,7 @@ function island(){
         }else if(m.stage==="ignored"){
           live.hearing=false;live.partial="";
           scheduleIdlePause(false);
-          if(live.before)say(...live.before);
-          live.before=null;
+          restorePreview();
         }
       }else if(m.kind==="voice_error"){
         say("文字已返回，播报失败",m.text);
@@ -2628,7 +2655,7 @@ function island(){
         scheduleIdlePause(true);
         if(m.state==="done")clearChoices();
         const result=[m.state==="asked"?(choicesActive?"直接说或点选 · "+(live.lastAnswer||"请选择"):"需要补充"):"本句已结束",live.lastAnswer||(muted?(pausedByIdleSilence?idleResumeSubtitle():"点麦克风恢复收音"):"正在听下一句")];
-        if(live.hearing)live.before=result;else say(...result,live.lastAnswer?"answer_visible":"");
+        if(live.hearing)live.before={title:result[0],note:result[1]};else say(...result,live.lastAnswer?"answer_visible":"");
         // Agent text may arrive before execution finishes. Consume it once at the turn boundary.
         const text=reply;reply="";
         if(connected&&text&&(m.state==="done"||m.state==="asked")){
@@ -2809,7 +2836,7 @@ function island(){
       const verb=String(m.verb||"").toLowerCase();
       const tail=live.muted?"麦克风已关":"可插话";
       const status=[verb==="wait"?"等待中 · "+tail:verb==="done"?"正在核对结果":"执行中 · "+tail,verbs[verb]||m.verb||"正在核对画面"];
-      if(live.hearing)live.before=status;else say(...status,"action_visible");
+      if(live.hearing)live.before={title:status[0],note:status[1]};else say(...status,"action_visible");
       return;
     }
     if(m.event==="error"){
