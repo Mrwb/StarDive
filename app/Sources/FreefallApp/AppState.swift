@@ -1448,12 +1448,13 @@ final class AppState: ObservableObject {
             }
         }
         didSet {
-            guard case .signedIn(let old) = oldValue, let current = lowCreditProfile,
+            guard case .signedIn(let old) = oldValue, case .signedIn(let current) = raixisStatus,
                   old.email == current.email, !old.email.isEmpty || old.label == current.label else {
                 creditPageOpened = false
                 creditRefreshAfter = nil
                 return
             }
+            if lowCreditProfile == nil { creditPageOpened = false }
         }
     }
     @Published var raixisSigningOut = false
@@ -1461,13 +1462,17 @@ final class AppState: ObservableObject {
     @Published private var raixisRefreshCancel: (() -> Void)?
     @Published private(set) var creditRefreshFailed = false
     private var creditPageOpened = false
-    private var creditRefreshAfter: UUID?
+    private var creditRefreshAfter: (token: UUID, evenIfRecovered: Bool)?
     var refreshingRaixisAccount: Bool { raixisRefreshCancel != nil }
     var lowCreditProfile: RaixisAccount.Profile? {
         guard case .signedIn(let profile) = raixisStatus,
-              profile.creditDebt > 0 || profile.credits <= 0 else { return nil }
+              profile.hasLowCredits else { return nil }
         return profile
     }
+    static let maxVoiceRetries = 5
+    static let taskCreditRefreshInterval: TimeInterval = 15
+    var creditRefreshClock: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    private var lastTaskCreditRefreshAt: TimeInterval?
     private var raixisSignOutCancel: (() -> Void)?
     private var raixisOpToken = UUID()
     /// Runs a `stardive` CLI auth subcommand off the main thread; replaced in tests.
@@ -2123,6 +2128,9 @@ final class AppState: ObservableObject {
         consent.accept(shownRecipients)
         needsDisclosure = false
         wantsLive = false
+        if !firstLook && demo != .running {
+            reportActivationFunnel("share_selected", mode: mode.rawValue)
+        }
         if liveWanted {
             setLive(true)  // connects too when needed
         } else if wanted || !pendingText.isEmpty || demo == .running {
@@ -2563,6 +2571,9 @@ final class AppState: ObservableObject {
             let speechVendor = created.stt?.prefix { $0 != ":" }.trimmingCharacters(in: .whitespacesAndNewlines)
             self.brainReportsTranscriptionOff = !self.firstLook && speechVendor?.lowercased() == "off"
             self.rememberedTaskIDs.removeAll()
+            if !self.firstLook && self.demo != .running {
+                self.reportActivationFunnel("share_selected", mode: self.mode.rawValue)
+            }
             if !self.firstLook { self.sendMemory() }  // before any queued request, so its plan gets it
             if !self.usesSeedModel || self.quietSessions || self.firstLook {
                 let queued = self.pendingText
@@ -2751,8 +2762,9 @@ final class AppState: ObservableObject {
                 self.liveDetail = l.error ?? l.provider.map { "\($0.split(separator: ":").last ?? "")，\(Int((l.fps ?? 1).rounded())) fps" }
             }
             if !l.on && self.live {
+                let exhausted = self.voiceRetryCount >= Self.maxVoiceRetries
                 if self.retryLiveStream(l, client: s, wasReady: wasReady) { return }
-                let startup = !wasReady && !self.usesDoubaoLive && !self.hostedSkydive && l.provider == self.selectedLiveProvider
+                let startup = (!wasReady || exhausted) && !self.usesDoubaoLive && !self.hostedSkydive && l.provider == self.selectedLiveProvider
                 self.endLive(notify: false, startupError: startup ? l.error : nil)
                 // Account streams and Doubao clips report refusals under Voice.
                 if self.usesDoubaoLive || self.hostedSkydive, let reason = l.error, !reason.isEmpty {
@@ -2811,10 +2823,16 @@ final class AppState: ObservableObject {
         // playback is disabled or the mic was paused while a task finishes,
         // without starting a second system voice.
         var partialReply: String?
+        var pendingLiveVoiceTurn = false
         s.events.liveTranscript = { [weak self, weak s] line in
             guard let self, let s, self.session === s else { return }
             let listeningReady = self.live && self.liveReady
             if listeningReady { self.noteIdleVoiceActivity(force: true) }
+            if line.role == "user", listeningReady, line.final == true, line.after_reply != true,
+               !self.firstLook, self.demo != .running {
+                self.reportActivationFunnel("first_command_sent", mode: self.mode.rawValue)
+                if self.usesSkydive { pendingLiveVoiceTurn = true }
+            }
             guard (self.usesSeedRealtime || self.usesSkydive), !self.answerIsProblem else { return }
             if line.role == "user" {
                 guard listeningReady else { return }
@@ -2832,11 +2850,20 @@ final class AppState: ObservableObject {
             let isQuestion = line.kind == "question"
             self.showAnswer(line.text, question: isQuestion, options: line.options ?? [])
             partialReply = line.final == true ? nil : self.answer
+            if line.final == true, !isQuestion, self.usesSkydive, pendingLiveVoiceTurn,
+               !self.firstLook, self.demo != .running {
+                pendingLiveVoiceTurn = false
+                self.recordCompletedUserInteraction()
+            }
         }
         s.events.liveActivity = { [weak self, weak s] activity in
             guard let self, let s, self.session === s, self.live else { return }
             if self.liveReady { self.noteIdleVoiceActivity(force: true) }
             if activity.who == "user" {
+                if !activity.active, activity.manual_input != true, !self.firstLook, self.demo != .running {
+                    self.reportActivationFunnel("first_command_sent", mode: self.mode.rawValue)
+                    if self.usesSkydive { pendingLiveVoiceTurn = true }
+                }
                 if activity.active || self.usesSkydive {
                     if self.liveConfirmation == .unconfirmed { self.liveConfirmation = nil }
                     if !self.questionOptions.isEmpty { self.questionOptions = [] }
@@ -2968,9 +2995,26 @@ final class AppState: ObservableObject {
         }
     }
 
+    static func isAuthOrCreditError(code: String, message: String) -> Bool {
+        if code == "insufficient_credits" || code == "auth_expired" { return true }
+        let lower = message.lowercased()
+        if CompanionNotice.extractHTTPStatus(from: message) == "402"
+            || CompanionNotice.extractHTTPStatus(from: message) == "401" {
+            return true
+        }
+        return lower.contains("4401") || lower.contains("4402")
+            || lower.contains("insufficient_credits")
+            || message.contains("积分") || message.contains("欠费")
+            || message.contains("登录已过期") || message.contains("重新登录")
+    }
+
     private var taskFeedbackID: UUID?
     private func onSessionError(_ e: ErrorEvent) {
         taskFeedbackID = nil
+        if usesRaixis && raixisStatus.isSignedIn && testRun == nil && Self.isAuthOrCreditError(code: e.code, message: e.message) {
+            lastTaskCreditRefreshAt = creditRefreshClock()
+            refreshAfterCreditEvent()
+        }
         if let text = CompanionNotice.taskFeedback(code: e.code, message: e.message) {
             guard overlay.model.confirm == nil, !waitingForDecision, !answerIsProblem else { return }
             let ticket = UUID()
@@ -3757,8 +3801,9 @@ final class AppState: ObservableObject {
               Self.isTransientLiveError(reason) else { return false }
         if let connectedSince, audioClock() - connectedSince >= 30 { voiceRetryCount = 0 }
         connectedSince = nil
+        guard voiceRetryCount < Self.maxVoiceRetries else { return false }
         voiceRetry?.cancel()
-        voiceRetryCount = min(voiceRetryCount + 1, 6)
+        voiceRetryCount += 1
         let delay = Double(1 << (voiceRetryCount - 1))
         liveDetail = tr("语音连接中断，正在重连", "Reconnecting voice")
         overlay.model.set(state: .idle)
@@ -3821,6 +3866,10 @@ final class AppState: ObservableObject {
         let lower = reason.lowercased()
         if lower == "live session closed" {
             return "实时语音会话已断开。"
+        }
+        if !reason.contains("积分") && !reason.contains("欠费")
+            && (CompanionNotice.extractHTTPStatus(from: reason) == "402" || lower.contains("4402")) {
+            return "锐识积分不足，请充值后恢复监听。"
         }
         if lower.contains("no qwen api key") || lower.contains("dashscope_api_key") || lower.contains("qwen_api_key") {
             return "请先在「设置 → 模型与语音 → API 密钥」配置千问 API 密钥（DASHSCOPE_API_KEY），再重新开启实时语音。"
@@ -4184,14 +4233,22 @@ final class AppState: ObservableObject {
             if t.state == "active" {
                 reportActivationFunnel("first_command_sent", mode: mode.rawValue)
             } else if t.state == "done" && t.needs_input != true && countedCompletedTaskKeys.insert(key).inserted {
-                completedUserTaskCount += 1
-                if usesRaixis && raixisStatus.isSignedIn && testRun == nil && completedUserTaskCount <= 3 {
-                    refreshRaixisAccount(showError: false)
-                }
+                recordCompletedUserInteraction()
             }
         }
         HistoryStore.shared.save(tasks, session: brainSession)
         demoProgress(t)
+    }
+
+    private func recordCompletedUserInteraction() {
+        completedUserTaskCount += 1
+        guard usesRaixis && raixisStatus.isSignedIn && testRun == nil else { return }
+        let now = creditRefreshClock()
+        if completedUserTaskCount <= 3
+            || (lastTaskCreditRefreshAt.map({ now - $0 >= Self.taskCreditRefreshInterval }) ?? true) {
+            lastTaskCreditRefreshAt = now
+            refreshAfterCreditEvent()
+        }
     }
 
     func commandDone(_ c: WireCommand, _ out: ExecOutcome) {
@@ -4261,6 +4318,15 @@ final class AppState: ObservableObject {
         if wasHosted { applyBrainSettings() }
     }
 
+    private func refreshAfterCreditEvent() {
+        // The in-flight lookup may have sampled the balance before this task or error.
+        if refreshingRaixisAccount {
+            creditRefreshAfter = (raixisOpToken, true)
+        } else {
+            refreshRaixisAccount()
+        }
+    }
+
     func creditPageDidOpen() {
         if lowCreditProfile != nil && !raixisSigningOut { creditPageOpened = true }
     }
@@ -4270,7 +4336,9 @@ final class AppState: ObservableObject {
         if onActivation && creditPageOpened {
             creditPageOpened = false
             // An in-flight lookup may have sampled the balance before the browser visit.
-            if refreshingRaixisAccount { creditRefreshAfter = raixisOpToken }
+            if refreshingRaixisAccount && creditRefreshAfter == nil {
+                creditRefreshAfter = (raixisOpToken, false)
+            }
         }
         refreshRaixisAccount()
     }
@@ -4291,10 +4359,14 @@ final class AppState: ObservableObject {
             guard let self, self.raixisOpToken == token else { return }
             self.raixisRefreshCancel = nil
             defer {
-                // A cleared warning or a different account discards the pending return.
-                if self.creditRefreshAfter == token && self.raixisOpToken == token {
+                if let pending = self.creditRefreshAfter, pending.token == token, self.raixisOpToken == token {
                     self.creditRefreshAfter = nil
-                    self.refreshLowCreditBalance()
+                    // Only a return from the credit page depends on the warning still being visible.
+                    if pending.evenIfRecovered {
+                        if self.usesRaixis && self.testRun == nil { self.refreshRaixisAccount() }
+                    } else {
+                        self.refreshLowCreditBalance()
+                    }
                 }
             }
             if let profile = RaixisAccount.Profile.parse(stdout) {

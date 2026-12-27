@@ -154,7 +154,7 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
 }
 
 @MainActor
-@Test(arguments: ["low", "timeout", "offline", "recovered", "different", "expired", "cancel"])
+@Test(arguments: ["low", "timeout", "offline", "recovered", "fractional", "different", "expired", "cancel"])
 func returningFromCreditPageRechecksOnlyAnUnsettledLookup(outcome: String) {
     let suite = "com.starixs.StarDive.credit-return-" + outcome
     let (state, store) = raixisTestState(suite: suite)
@@ -178,6 +178,9 @@ func returningFromCreditPageRechecksOnlyAnUnsettledLookup(outcome: String) {
     case "timeout": first(nil, Data(), Data(), true)
     case "offline": first(3, Data(#"{"error":"offline"}"#.utf8), Data(), false)
     case "recovered": first(0, healthy, Data(), false)
+    case "fractional":
+        first(0, Data(#"{"ok":true,"authenticated":true,"display_name":"A","credits":0.5}"#.utf8), Data(), false)
+        #expect(state.lowCreditProfile == nil)
     case "different": first(0, Data(#"{"ok":true,"authenticated":true,"display_name":"B","credits":0}"#.utf8), Data(), false)
     case "expired": first(3, Data(#"{"error":"Raixis session expired"}"#.utf8), Data(), false)
     case "cancel":
@@ -196,6 +199,133 @@ func returningFromCreditPageRechecksOnlyAnUnsettledLookup(outcome: String) {
         #expect(requests.count == 3)
         requests.last?(0, healthy, Data(), false)
         #expect(state.lowCreditProfile == nil && !state.creditRefreshFailed)
+    }
+}
+
+@MainActor
+@Test(arguments: ["same", "different", "expired", "cancel", "logout", "returnFirst", "returnLast"])
+func completedVoiceTurnsShareOneFollowUpRead(outcome: String) {
+    let suite = "com.starixs.StarDive.credit-turn-" + outcome
+    let (state, store) = raixisTestState(suite: suite)
+    defer { store.removePersistentDomain(forName: suite) }
+    state.creditRefreshClock = { 100 }
+    let low = outcome.hasPrefix("return")
+    state.raixisStatus = .signedIn(.init(email: "a@example.com", displayName: "A", credits: low ? 0 : 50,
+                                        realtimeAvailable: true, skydiveAvailable: true))
+    var requests: [(Int32?, Data, Data, Bool) -> Void] = []
+    state.runRaixisCLI = { args, _, done in
+        if args.first == "whoami" { requests.append(done) }
+        else if args.first == "funnel" { done(0, Data(), Data(), false) }
+        return {}
+    }
+    var config = SessionConfig()
+    config.recordInputOnly = true
+    config.captureEnabled = false
+    config.inputTap = false
+    let client = ClientSession(config: config, overlay: state.overlay)
+    defer { client.close() }
+    state.session = client
+    state.wire(client)
+    state.live = true
+    state.liveReady = true
+    func completeTurn(_ time: Double) {
+        client.handle(Envelope(type: EventType.liveActivity, ts: time, data: ["who": "user", "active": false]))
+        client.handle(Envelope(type: EventType.liveTranscript, ts: time + 0.5, data: [
+            "role": "agent", "text": "已完成", "final": true,
+        ]))
+    }
+
+    completeTurn(1)
+    if low { state.creditPageDidOpen() }
+    if outcome == "returnFirst" { state.refreshLowCreditBalance(onActivation: true) }
+    completeTurn(2)
+    completeTurn(3)
+    if outcome == "returnLast" { state.refreshLowCreditBalance(onActivation: true) }
+    #expect(state.completedUserTaskCount == 3)
+    #expect(requests.count == 1)
+    guard let first = requests.first else { return }
+    func snapshot(_ credits: Int) -> Data {
+        Data(#"{"ok":true,"authenticated":true,"email":"a@example.com","credits":\#(credits),"realtime_available":true,"realtime_models":["qwen3.8-omni-flash-realtime"]}"#.utf8)
+    }
+    let prior = snapshot(48)
+    switch outcome {
+    case "different": first(0, Data(#"{"ok":true,"authenticated":true,"email":"b@example.com","credits":2}"#.utf8), Data(), false)
+    case "expired": first(3, Data(#"{"error":"Raixis session expired"}"#.utf8), Data(), false)
+    case "cancel":
+        state.cancelRaixisRefresh()
+        first(0, prior, Data(), false)
+    case "logout":
+        state.signOutRaixis()
+        first(0, prior, Data(), false)
+    default: first(0, prior, Data(), false)
+    }
+    let repeatOnce = outcome == "same" || low
+    #expect(requests.count == (repeatOnce ? 2 : 1))
+    #expect(state.refreshingRaixisAccount == repeatOnce)
+    if repeatOnce, requests.count == 2 {
+        requests[1](0, snapshot(47), Data(), false)
+        guard case .signedIn(let refreshed) = state.raixisStatus else {
+            Issue.record("a delayed balance must not sign the user out")
+            return
+        }
+        #expect(refreshed.credits == 47)
+        completeTurn(4)
+        #expect(state.completedUserTaskCount == 4)
+        #expect(requests.count == 2 && !state.refreshingRaixisAccount)
+    }
+}
+
+@MainActor
+@Test(arguments: ["throttled", "due", "insufficient"])
+func creditEventsDuringLookupRespectTaskThrottle(event: String) {
+    let suite = "com.starixs.StarDive.credit-event-" + event
+    let (state, store) = raixisTestState(suite: suite)
+    defer { store.removePersistentDomain(forName: suite) }
+    state.raixisStatus = .signedIn(.init(email: "", displayName: "A", credits: 50))
+    state.completedUserTaskCount = 5
+    var clock: TimeInterval = 100
+    state.creditRefreshClock = { clock }
+    var requests: [(Int32?, Data, Data, Bool) -> Void] = []
+    state.runRaixisCLI = { args, _, done in
+        if args.first == "whoami" { requests.append(done) }
+        return {}
+    }
+
+    func complete(_ id: String) {
+        state.taskUpdated(TaskUpdated(taskID: id, state: "done", title: "Sample", origin: "user"))
+    }
+    complete("first")
+    #expect(requests.count == 1)
+    guard let first = requests.first else { return }
+    clock += event == "due" ? 15 : 14
+    if event == "insufficient" {
+        var config = SessionConfig()
+        config.captureEnabled = false
+        config.inputTap = false
+        let client = ClientSession(config: config, overlay: state.overlay)
+        defer { client.close() }
+        state.session = client
+        state.wire(client)
+        for _ in 0..<2 {
+            client.handle(Envelope(type: EventType.error, ts: clock, data: [
+                "code": .string("insufficient_credits"), "message": .string("积分不足"),
+            ]))
+        }
+    } else {
+        complete("second")
+    }
+
+    #expect(requests.count == 1)
+    first(0, Data(#"{"ok":true,"authenticated":true,"display_name":"A","credits":0.5}"#.utf8), Data(), false)
+    let repeatOnce = event != "throttled"
+    #expect(state.lowCreditProfile == nil)
+    #expect(requests.count == (repeatOnce ? 2 : 1))
+    #expect(state.refreshingRaixisAccount == repeatOnce)
+    if repeatOnce, requests.count == 2 {
+        let debt = Data(#"{"ok":true,"authenticated":true,"display_name":"A","credits":0.5,"credit_debt":0.25}"#.utf8)
+        requests[1](0, debt, Data(), false)
+        #expect(state.lowCreditProfile?.creditDebtExact == 0.25)
+        #expect(!state.refreshingRaixisAccount && requests.count == 2)
     }
 }
 
@@ -929,4 +1059,264 @@ private func collectAccessibilityText(_ view: NSView) -> [String] {
     host.layoutSubtreeIfNeeded()
     let texts = collectAccessibilityText(host)
     #expect(texts.contains { $0.contains("30") })
+}
+
+@MainActor
+@Test func activationFunnelCoversPureRealtimeVoiceAndDirectShareConnection() {
+    let suite = "com.starixs.StarDive.raixis-realtime-funnel.\(UUID().uuidString)"
+    let store = UserDefaults(suiteName: suite)!
+    store.removePersistentDomain(forName: suite)
+    defer { store.removePersistentDomain(forName: suite) }
+
+    final class StubMic: MicrophoneStreaming {
+        var deviceID: UInt32?
+        var onChunk: ((Data) -> Void)?
+        var onLevel: ((Double) -> Void)?
+        var hasInputDevice = true
+        func start() throws {}
+        func stop() {}
+    }
+
+    let state = AppState(store: store, mic: StubMic(), edition: .official)
+    state.keyIsSaved = { _ in false }
+    state.applyBrainSettings = {}
+    state.readPermissions = { .init(screenRecording: true, accessibility: true, microphone: .allowed) }
+    state.recordReadiness = { _ in }
+    state.startAudioWatch = { _ in {} }
+    state.onboarded = true
+    state.raixisStatus = .signedIn(.init(
+        email: "voice@example.com",
+        displayName: "VoiceUser",
+        credits: 50,
+        realtimeAvailable: true,
+        skydiveAvailable: true,
+        onboardingUnlock: .init(
+            status: "active",
+            totalUnlockable: 100,
+            unlockedCredits: 0,
+            remainingCredits: 100,
+            unlockedStage: 0,
+            totalStages: 4,
+            activeDays: 0,
+            totalValidCalls: 0,
+            nextStage: 1,
+            nextRewardCredits: 20
+        )
+    ))
+
+    var cliCalls: [[String]] = []
+    state.runRaixisCLI = { args, _, done in
+        cliCalls.append(args)
+        if args.first == "whoami" {
+            done(0, Data(#"{"ok":true,"authenticated":true,"email":"voice@example.com","credits":70,"realtime_available":true,"realtime_models":["qwen3.8-omni-flash-realtime"]}"#.utf8), Data(), false)
+        } else {
+            done(0, Data(#"{"ok":true,"recorded":true}"#.utf8), Data(), false)
+        }
+        return {}
+    }
+
+    // Accepting disclosure directly (bypassing OnboardingView.complete) reports share_selected once.
+    state.acceptDisclosure()
+    #expect(cliCalls == [["funnel", "share_selected", "--mode", "drive", "--json"]])
+
+    // Cover live recipients as well so setLive(true) can start in this test.
+    state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
+
+    var cfg = SessionConfig()
+    cfg.mode = .drive
+    cfg.recordInputOnly = true
+    cfg.captureEnabled = false
+    cfg.inputTap = false
+    let client = ClientSession(config: cfg, overlay: state.overlay)
+    defer { client.close() }
+    state.session = client
+    state.wire(client)
+
+    // Session connect must deduplicate share_selected (no second CLI call).
+    client.handle(Envelope(type: EventType.sessionCreated, ts: 0.5, data: ["session": "s_voice_1"]))
+    state.arkFrameReady = true
+    #expect(cliCalls == [["funnel", "share_selected", "--mode", "drive", "--json"]])
+
+    state.setLive(true)
+    client.handle(Envelope(type: EventType.liveState, ts: 1.0, data: [
+        "on": true,
+        "provider": .string(LiveProviders.raixisSkydive),
+    ]))
+    #expect(state.live && state.liveReady)
+
+    // Manual mouse/keyboard takeover (`manual_input: true`) and speech-start (`active: true`) must NOT fire first_command_sent.
+    client.handle(Envelope(type: EventType.liveActivity, ts: 1.5, data: [
+        "who": "user", "active": false, "manual_input": true,
+    ]))
+    client.handle(Envelope(type: EventType.liveActivity, ts: 1.6, data: [
+        "who": "user", "active": true,
+    ]))
+    #expect(!cliCalls.contains { $0.prefix(2) == ["funnel", "first_command_sent"] })
+
+    // Unsolicited agent reply without a prior user voice turn must NOT count as completed interaction.
+    client.handle(Envelope(type: EventType.liveTranscript, ts: 1.7, data: [
+        "role": "agent", "text": "已就绪", "final": true,
+    ]))
+    #expect(state.completedUserTaskCount == 0)
+
+    // Qwen Realtime user voice turn (`who: user, active: false`) fires first_command_sent.
+    client.handle(Envelope(type: EventType.liveActivity, ts: 2.0, data: [
+        "who": "user", "active": false,
+    ]))
+    #expect(cliCalls.contains(["funnel", "first_command_sent", "--mode", "drive", "--json"]))
+
+    // Clarifying question from agent does not complete the interaction yet.
+    client.handle(Envelope(type: EventType.liveTranscript, ts: 2.2, data: [
+        "role": "agent", "text": "要发给哪位联系人？", "final": true, "kind": "question",
+    ]))
+    #expect(state.completedUserTaskCount == 0)
+
+    // Final agent answer completes the voice turn and silently refreshes Raixis credits.
+    client.handle(Envelope(type: EventType.liveTranscript, ts: 2.5, data: [
+        "role": "agent", "text": "已帮你打开设置。", "final": true,
+    ]))
+    #expect(state.completedUserTaskCount == 1)
+    #expect(cliCalls.contains(["whoami", "--json"]))
+
+    // Two more completed voice turns retire the Day-1 starter cards cleanly.
+    for step in 1...2 {
+        let base = Double(step) * 5.0
+        client.handle(Envelope(type: EventType.liveActivity, ts: base, data: [
+            "who": "user", "active": false,
+        ]))
+        client.handle(Envelope(type: EventType.liveTranscript, ts: base + 1.0, data: [
+            "role": "agent", "text": .string("已完成第 \(step + 1) 轮。"), "final": true,
+        ]))
+    }
+    #expect(state.completedUserTaskCount == 3)
+    #expect(!state.showsStarterCards)
+    // first_command_sent was still reported only once for this account.
+    let firstCmdCalls = cliCalls.filter { $0.prefix(2) == ["funnel", "first_command_sent"] }
+    #expect(firstCmdCalls.count == 1)
+}
+
+@MainActor
+@Test func activationFunnelReportsFirstCommandOnFinalUserVoiceTranscriptOnly() {
+    let suite = "com.starixs.StarDive.raixis-transcript-funnel.\(UUID().uuidString)"
+    let store = UserDefaults(suiteName: suite)!
+    store.removePersistentDomain(forName: suite)
+    defer { store.removePersistentDomain(forName: suite) }
+
+    final class StubMic: MicrophoneStreaming {
+        var deviceID: UInt32?
+        var onChunk: ((Data) -> Void)?
+        var onLevel: ((Double) -> Void)?
+        var hasInputDevice = true
+        func start() throws {}
+        func stop() {}
+    }
+
+    let state = AppState(store: store, mic: StubMic(), edition: .official)
+    state.keyIsSaved = { _ in false }
+    state.applyBrainSettings = {}
+    state.readPermissions = { .init(screenRecording: true, accessibility: true, microphone: .allowed) }
+    state.recordReadiness = { _ in }
+    state.startAudioWatch = { _ in {} }
+    state.onboarded = true
+    state.raixisStatus = .signedIn(.init(
+        email: "transcript@example.com",
+        displayName: "TranscriptUser",
+        credits: 50,
+        realtimeAvailable: true,
+        skydiveAvailable: false
+    ))
+    state.privateApp = "Notes"
+    state.mode = .background
+    state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
+
+    var cliCalls: [[String]] = []
+    state.runRaixisCLI = { args, _, done in
+        cliCalls.append(args)
+        done(0, Data(#"{"ok":true,"recorded":true}"#.utf8), Data(), false)
+        return {}
+    }
+
+    var cfg = SessionConfig()
+    cfg.mode = .background
+    cfg.recordInputOnly = true
+    cfg.captureEnabled = false
+    cfg.inputTap = false
+    let client = ClientSession(config: cfg, overlay: state.overlay)
+    defer { client.close() }
+    state.mode = .background
+    state.session = client
+    state.wire(client)
+    state.status = .connected
+    state.arkFrameReady = true
+    state.setLive(true)
+    client.handle(Envelope(type: EventType.liveState, ts: 1.0, data: [
+        "on": true,
+        "provider": .string(LiveProviders.raixisRealtime),
+    ]))
+    #expect(state.live && state.liveReady)
+
+    // Partial transcript and late after_reply transcript must not report first_command_sent.
+    client.handle(Envelope(type: EventType.liveTranscript, ts: 1.5, data: [
+        "role": "user", "text": "帮我", "final": false,
+    ]))
+    client.handle(Envelope(type: EventType.liveTranscript, ts: 1.6, data: [
+        "role": "user", "text": "好的", "final": true, "after_reply": true,
+    ]))
+    #expect(!cliCalls.contains { $0.prefix(2) == ["funnel", "first_command_sent"] })
+
+    // Final user transcript reports first_command_sent with current mode.
+    client.handle(Envelope(type: EventType.liveTranscript, ts: 2.0, data: [
+        "role": "user", "text": "帮我总结当前窗口", "final": true,
+    ]))
+    #expect(cliCalls.contains(["funnel", "first_command_sent", "--mode", "background", "--json"]))
+}
+
+@MainActor
+@Test func taskCreditRefreshContinuesPastThirdTaskWithThrottleAndSession402RefreshesImmediately() {
+    let suite = "com.starixs.StarDive.raixis-throttle-refresh"
+    let (state, store) = raixisTestState(suite: suite)
+    defer { store.removePersistentDomain(forName: suite) }
+    state.raixisStatus = .signedIn(.init(email: "alice@example.com", displayName: "Alice", credits: 100))
+    state.completedUserTaskCount = 5  // Already well past the old <= 3 cutoff!
+
+    var clock: TimeInterval = 100
+    state.creditRefreshClock = { clock }
+    var whoamiCalls = 0
+    state.runRaixisCLI = { args, _, done in
+        if args.first == "whoami" {
+            whoamiCalls += 1
+            done(0, Data(#"{"ok":true,"authenticated":true,"email":"alice@example.com","credits":95}"#.utf8), Data(), false)
+        } else {
+            done(0, Data(#"{"ok":true}"#.utf8), Data(), false)
+        }
+        return {}
+    }
+
+    // 6th task triggers refresh.
+    state.taskUpdated(TaskUpdated(taskID: "t6", state: "done", title: "Task 6", origin: "user"))
+    #expect(state.completedUserTaskCount == 6)
+    #expect(whoamiCalls == 1)
+
+    // 7th task within 15s is throttled.
+    clock += 5
+    state.taskUpdated(TaskUpdated(taskID: "t7", state: "done", title: "Task 7", origin: "user"))
+    #expect(state.completedUserTaskCount == 7)
+    #expect(whoamiCalls == 1)
+
+    // 8th task after >= 15s refreshes again.
+    clock += 12
+    state.taskUpdated(TaskUpdated(taskID: "t8", state: "done", title: "Task 8", origin: "user"))
+    #expect(state.completedUserTaskCount == 8)
+    #expect(whoamiCalls == 2)
+
+    // 402 / insufficient_credits session error triggers an immediate refresh even inside the throttle window.
+    let session = ClientSession(config: SessionConfig(), overlay: state.overlay)
+    state.session = session
+    state.wire(session)
+    clock += 1
+    session.handle(Envelope(type: EventType.error, ts: 1, data: [
+        "code": .string("insufficient_credits"),
+        "message": .string("锐识积分不足，请充值后恢复监听。"),
+    ]))
+    #expect(whoamiCalls == 3)
 }
