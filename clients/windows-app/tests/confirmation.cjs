@@ -20,7 +20,10 @@ const path=require("node:path"),assert=require("node:assert/strict");
           if(location.search==="?offline")throw new Error("IPC unavailable");
           return true;
         }
-        if(name==="request"&&args.req.op==="task")return new Promise(()=>{});
+        if(name==="request"&&args.req.op==="task"){
+          window.taskId=args.req.journalId;
+          return new Promise(resolve=>window.finishTask=resolve);
+        }
         if(name==="confirm_reply"){
           if(args.confirmId==="fail")throw new Error("no connection");
           decisions.push(args);
@@ -29,7 +32,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
     });
     await page.goto("https://island.invalid/island.html");
     const showCard=(confirmId,ms)=>page.evaluate(({confirmId,ms})=>handlers.confirm_request({
-      payload:{confirmId,summary:"删除样例文件？",scope:"测试应用",remainingMs:ms,expiresAtMs:Date.now()+ms}
+      payload:{journalId:window.taskId,confirmId,summary:"删除样例文件？",scope:"测试应用",remainingMs:ms,expiresAtMs:Date.now()+ms}
     }),{confirmId,ms});
     await page.evaluate(()=>handlers.input());
     await page.fill("#prompt","测试任务");
@@ -67,6 +70,19 @@ const path=require("node:path"),assert=require("node:assert/strict");
     await showCard("cancel",10000);
     await page.evaluate(()=>handlers.cancel());
     assert.equal(await page.isVisible("#confirmBar"),false);
+    await showCard("late",5000);
+    assert.equal(await page.isVisible("#confirmBar"),false);
+    const stoppedId=await page.evaluate(()=>{
+      localStorage.removeItem("raixisBalanceRefresh");
+      finishTask({text:"已停止"});
+      return taskId;
+    });
+    await page.waitForFunction(()=>!document.querySelector("#keyboard").disabled);
+    assert.ok(await page.evaluate(()=>Boolean(localStorage.getItem("raixisBalanceRefresh"))),"submitTask should trigger raixisBalanceRefresh");
+    await page.evaluate(()=>handlers.input());
+    await page.fill("#prompt","重启后的模拟任务");
+    await page.press("#prompt","Enter");
+    await page.waitForFunction(old=>window.taskId&&window.taskId!==old,stoppedId);
     await showCard("fail",5000);
     await page.click("#confirmBar .allow");
     await page.waitForFunction(()=>document.querySelector("#caption strong").textContent==="确认回传失败");
