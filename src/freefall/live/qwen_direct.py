@@ -205,7 +205,7 @@ def _no_visual_change_hint(cmd: ActionCommand) -> str:
 _POST_ACTION_LATE_PAINT_S = 0.18
 
 _CONFIRM_APPROVE_RE = re.compile(
-    r"^(?:请)?(?:允许本次|允许|同意|确认(?:发送|执行|继续|提交)?|可以|好的?|行|发吧|发送吧?|发出|继续|执行|"
+    r"^(?:请)?(?P<phrase>允许本次|允许|同意|确认(?:发送|执行|继续|提交|删除|支付)?|可以|好的?|行|发吧|发送吧?|发出|继续|执行|"
     r"allow(?:\s+once)?|approve|confirm|yes|ok|okay|send(?:\s+it)?|go\s+ahead|proceed)[。！!.,，\s]*$",
     re.I,
 )
@@ -274,11 +274,16 @@ def _line_to_action_command(line: str, cmd: Command, frame: Frame) -> ActionComm
     return ActionCommand(cmd.verb, dict(cmd.args), raw=line)
 
 
-def _is_confirm_approve_phrase(text: str, pending: _PendingConfirm) -> bool:
+def _is_confirm_approve_phrase(text: str, pending: _PendingConfirm, *, text_input: bool) -> bool:
     cleaned = (text or "").strip()
-    if spoken_decision.affirmative(cleaned):
-        return spoken_decision.agrees_with(cleaned, pending.summary)
-    return bool(cleaned and len(cleaned) <= 32 and _CONFIRM_APPROVE_RE.fullmatch(cleaned))
+    # Natural spoken replies must not expand what a typed message can authorize.
+    standard = _CONFIRM_APPROVE_RE.fullmatch(cleaned) if len(cleaned) <= 32 else None
+    if text_input and standard is None:
+        return False
+    phrase = standard["phrase"] if standard else cleaned
+    if spoken_decision.affirmative(phrase):
+        return spoken_decision.agrees_with(phrase, pending.summary)
+    return standard is not None
 
 
 def _is_confirm_cancel_phrase(text: str) -> bool:
@@ -2604,7 +2609,8 @@ class QwenDirectLiveAgent:
         self._opened_windows_fg = None
         has_pending_confirm = self._pending_confirm is not None
         confirm_reply = has_pending_confirm and (
-            _is_confirm_approve_phrase(cleaned, self._pending_confirm) or _is_confirm_cancel_phrase(cleaned)
+            _is_confirm_approve_phrase(cleaned, self._pending_confirm, text_input=True)
+            or _is_confirm_cancel_phrase(cleaned)
         )
         if not confirm_reply:
             self._reset_replay_state()
@@ -3144,7 +3150,10 @@ class QwenDirectLiveAgent:
             reply_candidate = (user_note if text_input else local_transcript).strip()
             is_confirm_cont = bool(
                 pending_confirm_for_turn is not None
-                and (not reply_candidate or _is_confirm_approve_phrase(reply_candidate, pending_confirm_for_turn))
+                and (
+                    not reply_candidate
+                    or _is_confirm_approve_phrase(reply_candidate, pending_confirm_for_turn, text_input=text_input)
+                )
             )
             if not is_confirm_cont:
                 self._reset_replay_state()
@@ -3422,7 +3431,9 @@ class QwenDirectLiveAgent:
                     await self._emit_reply("已取消该操作。", text_input=text_input)
                     outcome = "done"
                     early_confirm_done = True
-                elif confirm_reply and _is_confirm_approve_phrase(confirm_reply, pending_confirm_for_turn):
+                elif confirm_reply and _is_confirm_approve_phrase(
+                    confirm_reply, pending_confirm_for_turn, text_input=text_input
+                ):
                     if self.duplex and self.duplex.active and (self.duplex.active.sent or self.duplex.active.preview):
                         await self.duplex.clear_active_audio()
                     elif prestreamed_audio and isinstance(self.adapter, QwenRealtimeAdapter):

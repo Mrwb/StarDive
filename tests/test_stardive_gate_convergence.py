@@ -350,7 +350,15 @@ def test_macos_open_already_frontmost_and_barge_in_clears_stale_unknown_lines():
 
 @pytest.mark.parametrize(
     "approval_mode",
-    ["text_reply", "natural_delete", "voice_transcript", "pure_audio_confirm_allow", "cancel", "toctou_changed"],
+    [
+        "text_reply",
+        "natural_delete",
+        "typed_delete",
+        "voice_transcript",
+        "pure_audio_confirm_allow",
+        "cancel",
+        "toctou_changed",
+    ],
 )
 def test_high_risk_confirm_handoff_dialogue_and_toctou(approval_mode):
     """Single lightweight high-risk gate: client returns local_ax_guard_confirm -> screen question
@@ -360,7 +368,11 @@ def test_high_risk_confirm_handoff_dialogue_and_toctou(approval_mode):
         holder: list[Session | None] = [None]
         token = "cfm_action_once_001"
         done = "已删除" if approval_mode == "natural_delete" else "已发送"
-        summary = "确定删除文件吗？" if approval_mode == "natural_delete" else "要点击含「发送」的控件吗？"
+        if approval_mode == "typed_delete":
+            done = "请确认"
+        summary = (
+            "确定删除文件吗？" if approval_mode in {"natural_delete", "typed_delete"} else "要点击含「发送」的控件吗？"
+        )
 
         def on_cmd(ws, s, cmd):
             now = s.clock.now()
@@ -432,6 +444,8 @@ def test_high_risk_confirm_handoff_dialogue_and_toctou(approval_mode):
                 await agent._run_utterance(None, "允许本次", text_input=True)
             elif approval_mode == "natural_delete":
                 await agent._run_utterance(bytes(640), local_transcript="确定，删掉吧。")
+            elif approval_mode == "typed_delete":
+                await agent._run_utterance(None, "确定，删掉吧。", text_input=True)
             elif approval_mode == "voice_transcript":
                 await agent._run_utterance(bytes(640), local_transcript="发吧")
             elif approval_mode == "pure_audio_confirm_allow":
@@ -442,7 +456,9 @@ def test_high_risk_confirm_handoff_dialogue_and_toctou(approval_mode):
                 await agent._run_utterance(bytes(640), local_transcript="允许")
 
             assert agent._pending_confirm is None
-            if approval_mode == "cancel":
+            if approval_mode == "typed_delete":
+                assert [c.get("confirm_token") for c in ws.commands] == [None]
+            elif approval_mode == "cancel":
                 assert len(ws.commands) == 1
                 assert ws.answers[-1]["text"] == "已取消该操作。"
             elif approval_mode == "toctou_changed":
