@@ -65,6 +65,8 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
         return {saved:!!store[provider],...(op==="verify"?{status:200,visible:true}:{})};
       }
       if(req.op==="asr_model"){
+        if(req.action==="status"&&window.asrChecks)
+          return new Promise(resolve=>window.asrChecks.push({id:req.asrModel,resolve}));
         if(req.action==="install")window.downloaded=req.asrModel;
         return {installed:window.downloaded===req.asrModel};
       }
@@ -836,11 +838,26 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.selectOption("#speechLanguage","zh");
   await page.uncheck("#voiceLocal");
   assert.equal(await page.inputValue("#speech"),"sensevoice:small");
+  // Reopening Voice shares in-flight reads. Installing one model only invalidates its own read.
+  await page.evaluate(()=>{window.asrChecks=[];});
+  await page.click("#tabs button:last-child");
+  await page.click("#tabs button:last-child");
+  assert.deepEqual(await page.evaluate(()=>window.asrChecks.map(q=>q.id).sort()),["qwen3-asr:0.6b","qwen3-asr:1.7b"]);
   await page.locator("#speechModels button").first().click();
   await page.waitForFunction(()=>document.querySelector("#asrStatus").textContent.includes("已安装"));
   assert.equal(await page.inputValue("#speech"),"qwen3-asr:0.6b");
   assert.equal(await page.isDisabled("#speechLanguage"),true);
+  await page.evaluate(()=>{
+    for(const q of window.asrChecks)q.resolve({installed:q.id==="qwen3-asr:1.7b"});
+    delete window.asrChecks;
+  });
+  await page.waitForSelector('#speech option[value="qwen3-asr:1.7b"]',{state:"attached"});
+  assert.equal(await page.inputValue("#speech"),"qwen3-asr:0.6b");
   await page.selectOption("#speech","sensevoice:small");
+  assert.equal(await page.locator('#speech option[value="qwen3-asr:0.6b"]').count(),1);
+  // Once settled, recheck on entry and pick up an external removal.
+  await page.click("#tabs button:last-child");
+  await page.waitForSelector('#speech option[value="qwen3-asr:1.7b"]',{state:"detached"});
   await page.locator("article").evaluate(el=>el.scrollTop=0);
   await snap("voice-oss");
   const viewport=page.viewportSize();

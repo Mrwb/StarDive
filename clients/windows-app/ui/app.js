@@ -988,7 +988,8 @@ function settings(){
     {id:"qwen3-asr:1.7b",name:"千问 Qwen3-ASR 1.7B",hint:"约 2.4 GB，自动识别语言。"}
   ];
   const modelNote=$("asrStatus"), installed=new Set([models[0].id]);
-  let requestId=0, downloading="";
+  const modelChecks=new Map();
+  let downloading="";
   function drawModels(){
     const selected=p.speech==="local"?p.asrModel:"";
     const picker=$("speech");
@@ -1024,21 +1025,25 @@ function settings(){
     picker.disabled=!!downloading;
     $("voiceLocal").disabled=!!downloading;
   }
-  async function updateModel(){
-    if(official||downloading)return;
-    const current=++requestId;
-    modelNote.textContent="";
-    for(const {id} of models.slice(1)){
-      try{
-        const result=await request("asr_model",{action:"status",asrModel:id});
-        if(current!==requestId)return;
-        if(result.installed)installed.add(id);else installed.delete(id);
-      }catch(e){
-        if(current!==requestId)return;
-        modelNote.textContent=String(e);
-      }
+  async function checkModel(id){
+    if(modelChecks.has(id))return;
+    const check={};
+    modelChecks.set(id,check);
+    try{
+      const result=await request("asr_model",{action:"status",asrModel:id});
+      if(modelChecks.get(id)!==check||installed.has(id)===result.installed)return;
+      if(result.installed)installed.add(id);else installed.delete(id);
+      drawModels();
+    }catch(e){
+      if(modelChecks.get(id)===check&&!downloading&&!modelNote.textContent)modelNote.textContent=String(e);
+    }finally{
+      if(modelChecks.get(id)===check)modelChecks.delete(id);
     }
-    drawModels();
+  }
+  function updateModel(){
+    if(official||downloading)return;
+    modelNote.textContent="";
+    for(const {id} of models.slice(1))checkModel(id);
   }
   listen("asr-progress",({payload})=>{
     if(downloading&&payload.model===downloading)
@@ -1046,7 +1051,7 @@ function settings(){
   });
   async function installModel(id){
     if(downloading)return;
-    ++requestId;
+    modelChecks.delete(id); // Only this model can have a stale pre-install result.
     const previous=JSON.stringify([p.provider,p.speech,p.asrModel]);
     downloading=id;
     render();
