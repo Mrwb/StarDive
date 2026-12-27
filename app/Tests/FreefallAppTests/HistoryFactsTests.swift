@@ -95,6 +95,23 @@ import Testing
     #expect(restored.displayText == failed.displayText)
 }
 
+@Test func historyDistinguishesAnUnverifiedEffectFromARefusal() throws {
+    let command = WireCommand(cmdID: "q", line: "press cmd+q")
+    let outcome = ExecOutcome(ok: false, error: "effect_unknown", via: "pid-events",
+                              observed: ["posted": "6", "quit": "unverified"])
+    let unknown = Step.executed(command, outcome)
+    let refused = Step.executed(command, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+    #expect(!unknown.ok && unknown.status == .failed)
+    #expect(unknown.displayText == tr("结果未核实 · 按键", "Unverified · Press key"))
+    #expect(refused.displayText == tr("失败 · 按键", "Failed · Press key"))
+    let encoded = try JSONEncoder().encode(unknown)
+    let stored = String(decoding: encoded, as: UTF8.self)
+    #expect(!stored.contains("cmd+q") && !stored.contains("effect_unknown"))
+    #expect(!stored.contains("posted") && !stored.contains(unknown.displayText))
+    let restored = try JSONDecoder().decode(Step.self, from: encoded)
+    #expect(restored.displayText == unknown.displayText)
+}
+
 @Test func historyFailedStepsUseOnlyKnownActions() throws {
     let old = #"{"id":"c","line":"type \"fixture-value\"","text":"Typed fixture-value","status":"failed","ok":false,"via":"none"}"#
     let restored = try JSONDecoder().decode(Step.self, from: Data(old.utf8))

@@ -63,6 +63,7 @@ struct Step: Identifiable, Codable, Equatable {
     var status: Status
     var ok = true
     var via = ""
+    var effectUnverified: Bool?  // Omitted for older records and ordinary failures.
     var see: Double?, send: Double?, think: Double?, act: Double?, app: Double?, check: Double?
     var applicationName: String?
     var result: String?
@@ -4246,7 +4247,7 @@ final class AppState: ObservableObject {
             let verb = String(c.line.prefix { $0.isLetter || $0 == "_" })
             let label = ["click": "点击", "type": "输入", "open": "打开应用", "scroll": "滚动",
                          "key": "按键", "drag": "拖动", "move": "移动"][verb] ?? "操作"
-            let result = !out.ok ? "执行失败" : "客户端已回执"
+            let result = out.ok ? "客户端已回执" : (out.effectIsUnknown ? "结果未核实" : "执行失败")
             run.archive.event("action", detail: "\(label) · \(result)")
         }
         if !out.ok {

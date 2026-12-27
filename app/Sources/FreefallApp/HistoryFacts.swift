@@ -88,12 +88,19 @@ struct HistoryDecision {
     }
 }
 
+extension ExecOutcome {
+    var effectIsUnknown: Bool { !ok && error == "effect_unknown" }
+}
+
 extension Step {
     /// Old records can contain a raw command or a value in their saved caption.
-    /// Describe failures using only the action vocabulary, without storing new fields.
+    /// Describe failures using only the action vocabulary and a fixed outcome flag.
     var displayText: String {
         guard status == .failed else { return text }
         let action = HistoryAction(rawValue: line) ?? HistoryAction(line: line)
+        if effectUnverified == true {
+            return tr("结果未核实 · \(action.title)", "Unverified · \(action.title)")
+        }
         return tr("失败 · \(action.title)", "Failed · \(action.title)")
     }
 
@@ -101,7 +108,10 @@ extension Step {
         let action = HistoryAction(line: command.line)
         var step = Step(id: command.cmd_id, line: action.rawValue, text: action.title,
                         status: outcome.ok ? .done : .failed, ok: outcome.ok, via: outcome.via)
-        guard outcome.ok else { return step }
+        guard outcome.ok else {
+            if outcome.effectIsUnknown { step.effectUnverified = true }
+            return step
+        }
         switch CommandParser.parse(command.line)?.command {
         case .done(let text), .say(let text): step.result = HistoryText.clean(text)
         case .draw(let spec) where spec.shape == .answer: step.result = spec.text.map(HistoryText.clean)
