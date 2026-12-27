@@ -121,6 +121,12 @@ const assets=path.resolve(__dirname,"../ui");
         window.versionInfo={version:"0.0.25.1",bundled_version:"0.0.25",patch_version:"0.0.25.1",patch_healthy:false};
         return {status:"applied",version:"0.0.25.1",current:"0.0.25",files:42};
       }
+      if(req.op==="history"&&req.action==="clear"){
+        const ok=await new Promise(resolve=>{window.finishHistoryClear=resolve;});
+        if(!ok)throw Error("清空未完成，请刷新。");
+        window.historyCleared=true;
+      }
+      if(req.op==="history"&&window.historyCleared)return {items:[]};
       if(req.op==="history")return {items:[
         {id:"a",title:"整理今天的会议纪要",status:"done",mode:"drive",scope:"记事本",startedAt:Date.now(),durationMs:8600,result:"已整理出三项待办，并按截止日期排序。",provider:"raixis"},
         {id:"b",title:"查找上周的项目周报",status:"stopped",mode:"background",scope:"文件资源管理器",startedAt:Date.now()-120000,result:"已停止",provider:"raixis"}
@@ -933,6 +939,28 @@ const assets=path.resolve(__dirname,"../ui");
       await page.setViewportSize({width:900,height:650+extra+12});
       await snap("full-"+name);
       await page.setViewportSize({width:900,height:650});
+    }
+  }
+  // Re-enter History while the host is still processing the confirmed clear.
+  for(const success of [false,true]){
+    const count=await page.evaluate(()=>calls.filter(x=>x==="history").length);
+    await page.click("#historyClear");
+    await page.click("#historyClear");
+    await page.waitForFunction(()=>typeof window.finishHistoryClear==="function");
+    await page.click('[data-page="0"]');
+    await page.click('[data-page="4"]');
+    assert.equal(await page.evaluate(()=>calls.filter(x=>x==="history").length),count+1);
+    assert.equal(await page.isDisabled("#historyRefresh"),true);
+    await page.evaluate(ok=>{window.finishHistoryClear(ok);window.finishHistoryClear=null;},success);
+    await page.waitForSelector("#historyRefresh:enabled");
+    assert.equal(await page.isDisabled("#historyClear"),true);
+    if(!success){
+      assert.match(await page.innerText("#historyStats"),/清空未完成/);
+      await page.waitForSelector(".historyItem");
+      await page.click("#historyRefresh");
+      await page.waitForSelector("#historyClear:enabled");
+    }else{
+      assert.equal(await page.locator(".historyItem").count(),0);
     }
   }
   assert.deepEqual(errors,[]);
