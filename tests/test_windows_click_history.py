@@ -148,7 +148,7 @@ def test_session_enables_click_history_for_hosted_realtime_only(monkeypatch):
 def test_session_enables_click_history_and_frame_hooks_for_hosted_qwen_text_agent(monkeypatch):
     import json
     from unittest.mock import AsyncMock
-    from freefall.config import RAIXIS_SKYDIVE
+    from freefall.config import RAIXIS_STARDIVE
     from freefall.server import session as session_mod
 
     monkeypatch.setattr(windows_click, "foreground", lambda point=None: (100, 200, 0, 0, 640, 360))
@@ -181,7 +181,7 @@ def test_session_enables_click_history_and_frame_hooks_for_hosted_qwen_text_agen
         s.live = None
         s._qwen_text_agent = text_agent
         s._qwen_text_scope = ("scope",)
-        s._skydive_text_epoch = 0
+        s._stardive_text_epoch = 0
         s._live_writes = set()
         s._track_retiring_live = Mock()
         s.mapping_floor = None
@@ -203,7 +203,7 @@ def test_session_enables_click_history_and_frame_hooks_for_hosted_qwen_text_agen
         asyncio.run(session_mod.Session.receive(s, payload))
         return s, recorded_meta
 
-    s_hosted, meta_hosted = run_text_frame(RAIXIS_SKYDIVE)
+    s_hosted, meta_hosted = run_text_frame(RAIXIS_STARDIVE)
     assert s_hosted.click_history is not None
     assert len(s_hosted.click_history.frames) == 1
     assert len(meta_hosted) == 1
@@ -212,14 +212,14 @@ def test_session_enables_click_history_and_frame_hooks_for_hosted_qwen_text_agen
     assert s_hosted.click_history is None
     assert s_hosted._qwen_text_agent is None
     # The desktop bridge shares its input queue with the next agent.
-    assert s_hosted._skydive_text_epoch == 4
+    assert s_hosted._stardive_text_epoch == 4
 
     # The native WebSocket client resets its epoch on a fresh live run.
-    s_wire, meta_wire = run_text_frame(RAIXIS_SKYDIVE, desktop=False)
+    s_wire, meta_wire = run_text_frame(RAIXIS_STARDIVE, desktop=False)
     assert s_wire.click_history is None and len(meta_wire) == 1
     asyncio.run(session_mod.Session._close_qwen_text_agent(s_wire))
     assert s_wire._qwen_text_agent is None
-    assert s_wire._skydive_text_epoch == 3
+    assert s_wire._stardive_text_epoch == 3
 
     s_direct, meta_direct = run_text_frame("qwen-direct:qwen3.8-omni-flash-realtime")
     assert s_direct.click_history is None
