@@ -3,6 +3,7 @@
 mod brain_manager;
 mod confirmation;
 mod desktop_enum;
+mod funnel;
 mod island;
 mod journal;
 mod session_host;
@@ -1003,6 +1004,7 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
             | "login"
             | "logout"
             | "whoami"
+            | "funnel"
             | "recharge"
             | "task"
             | "live"
@@ -1031,6 +1033,7 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
             "screens"
                 | "apps"
                 | "whoami"
+                | "funnel"
                 | "asr_model"
                 | "version_info"
                 | "update_check"
@@ -1128,6 +1131,8 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
         }
     };
     drop(lock);
+    let mut local_profile = None;
+    let mut local_listening = false;
     let mut result = Err("操作已停止或本机服务意外退出".to_string());
     if let Some(stdout) = child.stdout.take() {
         let mut reader = BufReader::new(stdout);
@@ -1155,7 +1160,23 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
                         Some("update_progress") if op == "update_download" => {
                             let _ = app.emit_to("main", "update-progress", &msg);
                         }
+                        Some("live_account") if op == "live" => {
+                            local_profile = Some(session_host::RaixisProfile::from_bridge_value(&msg));
+                        }
                         Some("live") if op == "live" => {
+                            if msg["kind"] == "state" {
+                                local_listening = msg["on"] == true;
+                            } else if msg["kind"] == "audio_paused" {
+                                local_listening = msg["paused"] == false;
+                            }
+                            if let Some(stage) = funnel::Stage::local_live(&msg, local_listening) {
+                                let mode = req["mode"].as_str().unwrap_or("");
+                                let profile = local_profile.as_ref();
+                                if stage == funnel::Stage::Permissions {
+                                    funnel::report(&app, profile, "raixis", funnel::Stage::Share, mode);
+                                }
+                                funnel::report(&app, profile, "raixis", stage, mode);
+                            }
                             let _ = app.emit_to("island", "live", &msg);
                         }
                         Some("draw") => {
@@ -1696,6 +1717,12 @@ async fn request(app: AppHandle, window: WebviewWindow, req: Value) -> Result<Va
     {
         return Err("拒绝请求".into());
     }
+    if req["op"] == "funnel" {
+        let mode = funnel::share_mode(window.label(), &req).ok_or("拒绝请求")?;
+        let profile = app.state::<session_host::SessionHost>().cached_raixis_profile();
+        funnel::report(&app, profile.as_ref(), "raixis", funnel::Stage::Share, mode);
+        return Ok(Value::Null);
+    }
     let reservation = if req["op"] == "task" || (req["op"] == "live" && !live_uses_bridge(&req)) {
         Some(app.state::<session_host::SessionHost>().reserve(app.clone())?)
     } else {
@@ -1705,7 +1732,12 @@ async fn request(app: AppHandle, window: WebviewWindow, req: Value) -> Result<Va
         if let Some(r) = &reservation {
             r.monitor(req["mode"] == "background")?;
         }
-        execute(app, req, reservation.as_ref())
+        let account = matches!(req["op"].as_str(), Some("whoami" | "login"));
+        let mut result = execute(app, req, reservation.as_ref())?;
+        if account && let Some(fields) = result.as_object_mut() {
+            fields.remove("funnelKey");
+        }
+        Ok(result)
     })
     .await
     .map_err(|_| "本机服务中断")?
@@ -1727,6 +1759,7 @@ fn main() {
     let app = tauri::Builder::default()
         .manage(Running::default())
         .manage(IslandActivity::default())
+        .manage(funnel::Funnel::default())
         .manage(ActiveChild::default())
         .manage(ChildJobState(child_job))
         .manage(BridgeLiveStream::default())

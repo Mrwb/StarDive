@@ -427,6 +427,7 @@ class AccountTests(unittest.TestCase):
                 bridge.run({"op": "whoami"}),
                 dict(
                     signed=True,
+                    funnelKey="",
                     name="Sample",
                     email="",
                     realtime=False,
@@ -440,6 +441,65 @@ class AccountTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(bridge.Failure, "积分不足"):
                 bridge.allowed_account()
+
+    def test_funnel_persists_only_success_per_account_and_stage(self):
+        from freefall import raixis_auth
+
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch.object(bridge.Path, "home", return_value=Path(temp)),
+            patch.object(raixis_auth, "default_store") as store,
+            patch.object(raixis_auth, "get_access_token", return_value="token") as token,
+            patch.object(raixis_auth, "report_activation_funnel") as post,
+        ):
+            session = SimpleNamespace(email="sample@example.org", user_id="1", access_token="token")
+            store.return_value.load.return_value = session
+            key = bridge._profile({"email": session.email, "user_id": 1})["funnelKey"]
+            request = dict(op="funnel", stage="first_command_sent", mode="background", accountKey=key, text="private")
+            post.side_effect = OSError("offline")
+            self.assertFalse(bridge.run(request)["ok"])
+            post.side_effect = None
+            post.return_value = dict(ok=False, stage="first_command_sent")
+            self.assertFalse(bridge.run(request)["ok"])
+            post.side_effect = lambda stage, **kwargs: dict(ok=True, stage=stage)
+            self.assertTrue(bridge.run(request)["ok"])
+            self.assertTrue(bridge.run(request)["ok"])
+            self.assertEqual(post.call_count, 3)
+            post.assert_called_with("first_command_sent", mode="background", access_token="token", timeout=5.0)
+            token.assert_called_with(store=store.return_value, use_env_token=False, timeout=5.0)
+            self.assertTrue(bridge.run(dict(op="funnel", stage="permissions_granted", accountKey=key))["ok"])
+            post.assert_called_with("permissions_granted", mode=None, access_token="token", timeout=5.0)
+            session.user_id = "2"
+            self.assertFalse(bridge.run(request)["ok"])
+            other = bridge._profile({"email": session.email, "user_id": "2"})["funnelKey"]
+            self.assertTrue(bridge.run(dict(request, accountKey=other))["ok"])
+            self.assertEqual(post.call_count, 5)
+            for path in Path(temp).rglob("*"):
+                self.assertNotIn(session.email, str(path))
+                if path.is_file():
+                    self.assertEqual(path.read_bytes(), b"")
+
+    def test_funnel_rejects_invalid_or_changed_session(self):
+        from freefall import raixis_auth
+
+        with (
+            tempfile.TemporaryDirectory() as temp,
+            patch.object(bridge.Path, "home", return_value=Path(temp)),
+            patch.object(raixis_auth, "default_store") as store,
+            patch.object(raixis_auth, "get_access_token", return_value="new"),
+            patch.object(raixis_auth, "report_activation_funnel") as post,
+        ):
+            session = SimpleNamespace(email="sample@example.org", user_id=None, access_token="old")
+            key = bridge._profile({"email": "Sample@example.org"})["funnelKey"]
+            request = dict(op="funnel", stage="share_selected", mode="drive", accountKey=key)
+            for invalid in (dict(stage="unknown"), dict(mode="window title"), dict(mode=[])):
+                with self.assertRaises(bridge.Failure):
+                    bridge.run(dict(request, **invalid))
+            store.assert_not_called()
+            store.return_value.load.side_effect = [None, session, session]
+            self.assertFalse(bridge.run(request)["ok"])
+            self.assertFalse(bridge.run(request)["ok"])
+            post.assert_not_called()
 
     def test_whoami_reads_current_debt_after_top_up(self):
         with self.cli(ok=True, authenticated=True, credits=5, credit_debt=12):

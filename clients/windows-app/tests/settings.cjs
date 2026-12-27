@@ -16,6 +16,7 @@ const assets=path.resolve(__dirname,"../ui");
   });
   await page.addInitScript(()=>{
     window.calls=[];
+    window.funnel=[];
     window.owner=JSON.parse(sessionStorage.getItem("ownerFixture")||"null");
     window.micRequests=0;
     if(sessionStorage.loggedOut)window.account={signed:false};
@@ -104,7 +105,7 @@ const assets=path.resolve(__dirname,"../ui");
         if(req.action==="remove")delete notes[req.app];
         return {choices:["Sample"],notes};
       }
-      if(req.op==="funnel")return {ok:true,stage:req.stage};
+      if(req.op==="funnel"){funnel.push(req);return {ok:true,stage:req.stage};}
       if(req.op==="recharge")return {};
       if(req.op==="whoami"){
         if(window.holdBalance)await new Promise(resolve=>{window.holdBalance=false;window.finishBalance=resolve;});
@@ -218,6 +219,7 @@ const assets=path.resolve(__dirname,"../ui");
   await page.waitForSelector("#obNext:enabled");
   assert.equal(await page.inputValue("#obTarget"),"one");
   await page.click("#obClose");
+  assert.deepEqual(await page.evaluate(()=>funnel),[],"cancelling the guide grants nothing");
   assert.equal(await page.evaluate(()=>localStorage.prefs),undefined);
   await page.reload();
   await page.waitForSelector("#modes button");
@@ -501,6 +503,9 @@ const assets=path.resolve(__dirname,"../ui");
   assert.equal(await page.evaluate(()=>owner.enabled),true);
   assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).speaker),"saved");
   assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).target),"one");
+  assert.deepEqual(await page.evaluate(()=>funnel),[
+    {op:"funnel",stage:"share_selected",provider:"raixis",mode:await page.evaluate(()=>JSON.parse(localStorage.prefs).mode)}
+  ],"saving a target reports only the coarse selection, never permissions");
   await page.evaluate(()=>window.apps=[]);
   await page.click('[data-page="0"]');
   await page.click("#showPermissions");
@@ -713,6 +718,7 @@ const assets=path.resolve(__dirname,"../ui");
   assert.match(modeLabels[1],/锐识.*可选/);
   assert.equal(await page.isVisible("#raixisPanel"),false);
   assert.equal(await page.evaluate(()=>calls.includes("whoami")),false);
+  assert.deepEqual(await page.evaluate(()=>funnel),[],"local provider stays offline");
   assert.equal(await page.inputValue("#ollamaModel"),"qwen3-vl:4b-instruct");
   await page.fill("#ollamaModel","my-local-vision:latest");
   await page.press("#ollamaModel","Tab");

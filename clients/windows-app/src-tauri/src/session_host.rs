@@ -124,6 +124,7 @@ pub(crate) fn validate_speaker_mode(req: &Value, service_home: &Path) -> Result<
 #[derive(Debug, Clone, Default)]
 pub struct RaixisProfile {
     pub signed: bool,
+    pub funnel_key: String,
     pub expired: bool,
     pub realtime: bool,
     pub qwen_realtime: bool,
@@ -135,6 +136,7 @@ impl RaixisProfile {
     pub fn from_bridge_value(v: &Value) -> Self {
         Self {
             signed: v["signed"].as_bool().unwrap_or(false),
+            funnel_key: v["funnelKey"].as_str().unwrap_or_default().to_owned(),
             expired: v["expired"].as_bool().unwrap_or(false),
             realtime: v["realtime"].as_bool().unwrap_or(false),
             qwen_realtime: v["qwenRealtime"].as_bool().unwrap_or(false),
@@ -1109,9 +1111,24 @@ fn execute_task(
         json!({"journalId": req["journalId"], "event": "status", "text": format!("正在处理 · {}", scope.description)}),
     );
 
-    if let Err(err) = session.client.capture_once() {
-        *slot = None;
-        return Err(format!("无法继续捕获所选范围：{err}"));
+    let report = |stage| {
+        crate::funnel::report(
+            app,
+            profile.as_ref(),
+            &service.provider,
+            stage,
+            req["mode"].as_str().unwrap_or("drive"),
+        );
+    };
+    report(crate::funnel::Stage::Share);
+    // Windows grants access per capture target. Do not infer permission from the scope picker.
+    match session.client.capture_once() {
+        Ok(true) => report(crate::funnel::Stage::Permissions),
+        Ok(false) => {}
+        Err(err) => {
+            *slot = None;
+            return Err(format!("无法继续捕获所选范围：{err}"));
+        }
     }
     if session.client.stopped() {
         return Err("已连续按两次 Esc 停止。".into());
@@ -1129,6 +1146,7 @@ fn execute_task(
         *slot = None;
         return Err(format!("本机执行连接中断：{err}"));
     }
+    report(crate::funnel::Stage::Command);
 
     let started = Instant::now();
     let mut pacer = FramePacer::default();
@@ -1521,9 +1539,24 @@ fn execute_live(
         voice_enabled,
     )?;
 
-    if let Err(err) = session.client.capture_once() {
-        *slot = None;
-        return Err(format!("无法继续捕获所选范围：{err}"));
+    let report = |stage| {
+        crate::funnel::report(
+            app,
+            profile.as_ref(),
+            &service.provider,
+            stage,
+            req["mode"].as_str().unwrap_or("drive"),
+        );
+    };
+    report(crate::funnel::Stage::Share);
+    // Windows grants access per capture target. Do not infer permission from the scope picker.
+    match session.client.capture_once() {
+        Ok(true) => report(crate::funnel::Stage::Permissions),
+        Ok(false) => {}
+        Err(err) => {
+            *slot = None;
+            return Err(format!("无法继续捕获所选范围：{err}"));
+        }
     }
     crate::log_bridge_note("INFO", "live_capture_ok", Some("live"), None, None);
     if session.client.stopped() {
@@ -1680,6 +1713,7 @@ fn execute_live(
                         *slot = None;
                         return Err(format!("实时文本发送失败：{err}"));
                     }
+                    report(crate::funnel::Stage::Command);
                 }
                 Ok(HostCmd::DismissInk { latest }) => {
                     let _ = if latest {
@@ -1873,6 +1907,9 @@ fn execute_live(
                         Speaker::Agent => "agent",
                     };
                     let is_final = tr.is_final == Some(true);
+                    if crate::funnel::final_voice(bridge.active.load(Ordering::Acquire), role, is_final, tr.after_reply) {
+                        report(crate::funnel::Stage::Command);
+                    }
                     let is_question = role == "agent" && tr.kind.as_deref() == Some("question");
                     let options = if is_question {
                         clean_options(tr.options.as_deref())
@@ -1904,6 +1941,9 @@ fn execute_live(
                     let _ = app.emit_to("island", "live", payload);
                 }
                 BrainEvent::LiveActivity(act) => {
+                    if crate::funnel::voice_end(act.who.as_deref(), act.active, act.manual_input) {
+                        report(crate::funnel::Stage::Command);
+                    }
                     if act.interrupted == Some(true) {
                         let _ = app.emit_to("island", "live", json!({"stream": stream_id, "kind": "interrupted"}));
                     } else if act.who.as_deref() == Some("user") && act.active == Some(false) {
@@ -1911,6 +1951,9 @@ fn execute_live(
                     }
                 }
                 BrainEvent::TaskUpdated(t) => {
+                    if let Some(stage) = crate::funnel::Stage::user_task(&t.state, t.origin.as_deref()) {
+                        report(stage);
+                    }
                     task_active = t.state == "active";
                     let _ = app.emit_to(
                         "island",
