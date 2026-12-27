@@ -133,7 +133,7 @@ public struct SessionEvents {
     public var stoppedInput: () -> Void = {}
     public var frame: (CapturedFrame) -> Void = { _ in }
     public var liveState: (LiveState) -> Void = { _ in }
-    public var skydiveStopped: () -> Void = {}
+    public var stardiveStopped: () -> Void = {}
     public var drainingTaskChanged: (Bool) -> Void = { _ in }
     public var liveTranscript: (LiveTranscript) -> Void = { _ in }
     public var liveActivity: (LiveActivity) -> Void = { _ in }
@@ -182,7 +182,7 @@ public final class ClientSession {
     private var seedActions: Bool { seedLive && !(hostedVoice && activeTaskID != nil) }
     private var liveBlocked: Bool {
         seedReply == .takingOver || seedReply == .interrupted || pendingLiveStops.contains {
-            $0 == LiveProviders.seedRealtime || LiveProviders.isSkydive($0)
+            $0 == LiveProviders.seedRealtime || LiveProviders.isStarDive($0)
         }
     }
     private var seedResponding: Bool {
@@ -227,6 +227,10 @@ public final class ClientSession {
         set { generationLock.withLock { _history = newValue } }
     }
     var frames: [UInt32: Mapping] = [:]
+    // Local only. A shortcut cannot acquire a different recipient while the
+    // model is looking at a frame, or while approval is outstanding.
+    private var frameRecipients: [UInt32: ProcessIdentity] = [:]
+    private var lastActivation: Double?
     var latest: Mapping?
     /// Changes on every stop. A command checks it on the executor queue right
     /// before it runs, and `halt` changes it before it waits on that queue,
@@ -266,7 +270,7 @@ public final class ClientSession {
     public private(set) var live: LiveState? {
         didSet {
             if skipsElementTables { retireElementTables() }
-            syncSkydiveSampling()
+            syncStarDiveSampling()
         }
     }
     // The brain processes these controls in order. Each tracked Live
@@ -282,7 +286,7 @@ public final class ClientSession {
     private var drainingExplicit = false
     /// Remembered briefly after an audio-only pause so an in-flight `Working`
     /// label arriving immediately after `stopLive(keepTask: true)` keeps
-    /// Skydive/Seed execution semantics (`LocalAXGuard`, `after_click`, ink).
+    /// StarDive/Seed execution semantics (`LocalAXGuard`, `after_click`, ink).
     private var lastAudioPausedProvider: String?
     private var pendingAudioPauses: [String] = []
     public var hasDrainingLive: Bool { drainingLiveProvider != nil }
@@ -292,7 +296,7 @@ public final class ClientSession {
         let wasExplicit = hasExplicitDrainingTask
         drainingLiveProvider = provider
         drainingExplicit = provider != nil && explicit
-        syncSkydiveSampling()
+        syncStarDiveSampling()
         let isExplicit = hasExplicitDrainingTask
         if isExplicit != wasExplicit {
             events.drainingTaskChanged(isExplicit)
@@ -348,21 +352,21 @@ public final class ClientSession {
     private var hasActiveLiveWork: Bool {
         planning || busy || inputUnfinished || activeTaskID != nil || seedResponding || overlay?.model.confirm != nil
     }
-    private var skydive: Bool { LiveProviders.isSkydive(effectiveLiveProvider) }
-    private var skydiveSamplingActive: Bool {
+    private var stardive: Bool { LiveProviders.isStarDive(effectiveLiveProvider) }
+    private var stardiveSamplingActive: Bool {
         guard config.linkedDisplays == nil && !closed else { return false }
-        if LiveProviders.isSkydive(live?.provider) { return true }
-        return LiveProviders.isSkydive(drainingLiveProvider) && (drainingExplicit || hasActiveLiveWork)
+        if LiveProviders.isStarDive(live?.provider) { return true }
+        return LiveProviders.isStarDive(drainingLiveProvider) && (drainingExplicit || hasActiveLiveWork)
     }
     // Paused typed Qwen turns use the same direct bridge without opening
     // a live microphone. Epoch and sensitive intent travel on the command.
     private func needsDirectReview(_ cmd: WireCommand) -> Bool {
-        skydive || cmd.epoch != nil || cmd.sensitive_intent == true
+        stardive || cmd.epoch != nil || cmd.sensitive_intent == true
     }
 
-    private func syncSkydiveSampling() {
+    private func syncStarDiveSampling() {
         guard config.linkedDisplays == nil else { return }
-        capturer?.setSkydiveSampling(skydiveSamplingActive)
+        capturer?.setStarDiveSampling(stardiveSamplingActive)
     }
     private struct PendingConfirmApproval: Sendable {
         let token: String
@@ -561,7 +565,7 @@ public final class ClientSession {
 
     func receiveMedia(_ frame: MediaFrame) {
         guard mayTalk, frame.kind == .voice, !liveBlocked, seedReply != .manual, seedReply != .playbackCanceled,
-              live != nil, !skydive, speakLive, !stopped,
+              live != nil, !stardive, speakLive, !stopped,
               overlay?.model.confirm?.voice != true else { return }
         if seedLive {
             seedAudioUntil = max(clock.now(), seedAudioUntil) + Double(frame.payload.count) / Self.seedPCMBytesPerSecond
@@ -619,7 +623,7 @@ public final class ClientSession {
             live = nil
             awaitingManualInput = false
             seedReply = .idle
-        } else if skydive {
+        } else if stardive {
             live = nil
         }
         connection.onMedia = nil
@@ -761,6 +765,7 @@ public final class ClientSession {
         lastFocus = nil
         latest = nil
         frames.removeAll()
+        frameRecipients.removeAll()
         history = FrameHistory(staleMs: config.staleMs)
         retireElementTables()
     }
@@ -794,7 +799,7 @@ public final class ClientSession {
             _surfaceEpoch = epoch
             _pendingConfirmApproval = nil
         }
-        if skydive { overlay?.model.clearInk() }
+        if stardive { overlay?.model.clearInk() }
     }
 
     private var tableEpoch = UUID()
@@ -837,7 +842,7 @@ public final class ClientSession {
             }
         }
         c.seq = max(c.seq, lastFrameSeq)
-        if skydiveSamplingActive { c.setSkydiveSampling(true) }
+        if stardiveSamplingActive { c.setStarDiveSampling(true) }
         return c
     }
 
@@ -1020,6 +1025,11 @@ public final class ClientSession {
         guard screenObservers.isEmpty else { return }
         screenObserverCenter = center
         screenObservers = [
+            center.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] _ in
+                guard let self else { return }
+                self.lastActivation = self.clock.now()
+                self.frameRecipients.removeAll()
+            },
             center.addObserver(forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main) { [weak self] _ in
                 self?.displayDidSleep()
             },
@@ -1225,6 +1235,7 @@ public final class ClientSession {
         events.willMoveCapture()
         userStop()
         frames.removeAll()
+        frameRecipients.removeAll()
         latest = nil
         retireElementTables()
         overlay?.model.showError("窗口已跨屏，请在新画面就绪后重试")
@@ -1289,7 +1300,7 @@ public final class ClientSession {
         let request = InputTextAppend(text: text, replay: replay ? true : nil, liveProvider: replay ? nil : liveProvider)
         resumeManualInput()
         send(EventType.inputTextAppend, request)
-        if skydiveSamplingActive { capturer?.noteSkydiveBoundary() }
+        if stardiveSamplingActive { capturer?.noteStarDiveBoundary() }
         return true
     }
 
@@ -1438,7 +1449,7 @@ public final class ClientSession {
         let p = Displays.pointer
         let pointer = ClientState.Point(x: p.x.rounded(), y: p.y.rounded())
         send(EventType.inputAudioEnd, End(pointer: pointer), id: id)
-        if skydiveSamplingActive { capturer?.noteSkydiveBoundary() }
+        if stardiveSamplingActive { capturer?.noteStarDiveBoundary() }
         return true
     }
 
@@ -1492,7 +1503,7 @@ public final class ClientSession {
         return "off_target_app: Private mode inserts only into \(app); switch to it and try again"
     }
 
-    public var canRecordSkydive: Bool {
+    public var canRecordStarDive: Bool {
         !closed && brainVerified && expectedBrainProof != nil && config.ownerToken?.isEmpty == false
             && BrainLaunch.localEndpoint(config.brainURL.absoluteString) != nil
     }
@@ -1500,7 +1511,7 @@ public final class ClientSession {
     /// Start Live. Send audio to the brain with `sendAudio`; no `endAudio` needed.
     public func startLive(provider: String? = nil, recordReplay: Bool = false) {
         if recordReplay {
-            guard provider == LiveProviders.qwenDirect, canRecordSkydive else { return }
+            guard provider == LiveProviders.qwenDirect, canRecordStarDive else { return }
         }
         // Switching to continuous audio retires a delayed push-to-talk retry.
         // Keep drainingLiveProvider intact until live.state(on: true) lands so
@@ -1509,10 +1520,10 @@ public final class ClientSession {
         invalidateTalk()
         resumeInput()
         lastAudioPausedProvider = nil
-        if mayTalk, LiveProviders.isDoubao(provider) || LiveProviders.isSeedStream(provider) || LiveProviders.isSkydive(provider) {
+        if mayTalk, LiveProviders.isDoubao(provider) || LiveProviders.isSeedStream(provider) || LiveProviders.isStarDive(provider) {
             requestedLiveProvider = provider
         }
-        let speak = !LiveProviders.isSkydive(provider) && (LiveProviders.isDoubao(provider) ? speaksDoubaoReplies : speakLive)
+        let speak = !LiveProviders.isStarDive(provider) && (LiveProviders.isDoubao(provider) ? speaksDoubaoReplies : speakLive)
         send(EventType.liveStart, LiveStart(provider: provider, speak: speak, record_replay: recordReplay ? true : nil))
     }
 
@@ -1528,7 +1539,7 @@ public final class ClientSession {
             decisionAudio.removeAll()
             let provider = requestedLiveProvider ?? live?.provider
             let taskActive = hasActiveLiveWork
-            let wasSpokenLive = LiveProviders.isDoubao(live?.provider) || seedLive || skydive
+            let wasSpokenLive = LiveProviders.isDoubao(live?.provider) || seedLive || stardive
             if let provider {
                 setDraining(provider: taskActive ? provider : nil, explicit: false)
                 lastAudioPausedProvider = provider
@@ -1545,19 +1556,19 @@ public final class ClientSession {
             }
             send(EventType.liveStop, LiveStop(keepTask: true))
             flushVoice()
-            syncSkydiveSampling()
+            syncStarDiveSampling()
             return
         }
-        let wasSkydive = skydive || LiveProviders.isSkydive(requestedLiveProvider)
+        let wasStarDive = stardive || LiveProviders.isStarDive(requestedLiveProvider)
         let stopProvider = requestedLiveProvider ?? live?.provider ?? drainingLiveProvider
-        let wasSpokenLive = LiveProviders.isDoubao(effectiveLiveProvider) || seedLive || skydive
+        let wasSpokenLive = LiveProviders.isDoubao(effectiveLiveProvider) || seedLive || stardive
         if !pendingAudioPauses.isEmpty {
             // Migrate unacknowledged audio-pause acks so late `on: false` frames
             // cannot kill a subsequent `startLive`.
             pendingLiveStops.append(contentsOf: pendingAudioPauses)
             pendingAudioPauses.removeAll()
         }
-        if wasSkydive { halt(nack: nil) }
+        if wasStarDive { halt(nack: nil) }
         endSeedReply()
         decisionAudio.removeAll()
         // An in-flight command can still arrive after halt() cleared the queue.
@@ -1572,7 +1583,7 @@ public final class ClientSession {
         lastAudioPausedProvider = nil
         send(EventType.liveStop, LiveStop())
         flushVoice()
-        syncSkydiveSampling()
+        syncStarDiveSampling()
     }
 
     private var userDirectoryTask = false
@@ -1776,7 +1787,15 @@ public final class ClientSession {
         history.record(seq: f.seq, ts: f.ts, changedRect: f.changedRect, grid: f.lumaGrid,
                        captured: f.captured, display: f.display)
         frames[f.seq] = f.mapping
-        if frames.count > 64, let oldest = frames.keys.min() { frames[oldest] = nil }
+        // A frame captured before activation can finish encoding afterwards.
+        if executor.mode == .drive, !executor.keysStayInApp,
+           lastActivation.map({ (f.captured ?? f.ts) > $0 }) ?? true {
+            frameRecipients[f.seq] = executor.frontmostPID().flatMap(executor.processIdentity)
+        }
+        if frames.count > 64, let oldest = frames.keys.min() {
+            frames[oldest] = nil
+            frameRecipients[oldest] = nil
+        }
         latest = f.mapping
         events.frame(f)
         refreshElements(seq: f.seq, mapping: f.mapping)
@@ -2026,7 +2045,7 @@ public final class ClientSession {
         // can use the pointer, keep its exact position fresh even at rest.
         var s = state
         var comparison = state
-        if skydive, !liveBlocked, !stopped, config.captureMode == .screen, framesHeld == nil {
+        if stardive, !liveBlocked, !stopped, config.captureMode == .screen, framesHeld == nil {
             s.pointer = .init(x: p.x, y: p.y)
             comparison.pointer = s.pointer
             if now - reports.lastSentAt >= 1 { reports.last = nil }
@@ -2084,7 +2103,7 @@ public final class ClientSession {
                             && !pendingLiveStops.contains(LiveProviders.qwenDirect)
                             && !pendingAudioPauses.contains(LiveProviders.qwenDirect)
                             && requestedLiveProvider != LiveProviders.qwenDirect {
-                            events.skydiveStopped()
+                            events.stardiveStopped()
                         }
                     }
                     ordinaryTakeover = false
@@ -2206,7 +2225,7 @@ public final class ClientSession {
                             && !pendingLiveStops.contains(provider)
                             && !pendingAudioPauses.contains(provider)
                             && requestedLiveProvider != provider {
-                            events.skydiveStopped()
+                            events.stardiveStopped()
                         }
                     }
                     return
@@ -2223,7 +2242,7 @@ public final class ClientSession {
                                 && !pendingLiveStops.contains(provider)
                                 && !pendingAudioPauses.contains(provider)
                                 && requestedLiveProvider != provider {
-                                events.skydiveStopped()
+                                events.stardiveStopped()
                             }
                         }
                     }
@@ -2241,13 +2260,13 @@ public final class ClientSession {
                 }
                 if !l.on, l.task_active == false, l.error == nil, live == nil {
                     if let draining = drainingLiveProvider, l.provider == nil || l.provider == draining {
-                        let wasSkydive = LiveProviders.isSkydive(draining)
+                        let wasStarDive = LiveProviders.isStarDive(draining)
                         let wasSeed = LiveProviders.isSeedStream(draining)
                         if wasSeed {
                             if !hostedVoice { halt(nack: nil) }
                             awaitingManualInput = false
                             seedReply = .idle
-                        } else if wasSkydive {
+                        } else if wasStarDive {
                             halt(nack: nil)
                         }
                         planning = false
@@ -2261,7 +2280,7 @@ public final class ClientSession {
                            draining == LiveProviders.qwenDirect,
                            !pendingLiveStops.contains(draining),
                            !pendingAudioPauses.contains(draining) {
-                            events.skydiveStopped()
+                            events.stardiveStopped()
                         }
                     }
                     return
@@ -2271,19 +2290,19 @@ public final class ClientSession {
                     if !l.on { self.requestedLiveProvider = nil }
                 } else if !l.on, let draining = drainingLiveProvider, l.provider == draining || l.provider == nil {
                     // Unexpected disconnect while draining an audio-paused task: let it fall through to halt & notify.
-                } else if l.provider == LiveProviders.raixisSkydive || (l.on && LiveProviders.isSeedStream(l.provider)) {
+                } else if l.provider == LiveProviders.raixisStarDive || (l.on && LiveProviders.isSeedStream(l.provider)) {
                     return
                 }
-                let wasSkydive = skydive
+                let wasStarDive = stardive
                 let wasDoubao = LiveProviders.isDoubao(effectiveLiveProvider)
                 let stoppedDraining = !l.on ? drainingLiveProvider : nil
                 if !l.on && wasDoubao { stopSpeaking() }
                 if !l.on {
                     endSeedReply()
-                    if wasSkydive { halt(nack: nil) }
+                    if wasStarDive { halt(nack: nil) }
                     setDraining(provider: nil, explicit: false)
                     lastAudioPausedProvider = nil
-                } else if wasSkydive && l.provider != live?.provider && l.provider != drainingLiveProvider {
+                } else if wasStarDive && l.provider != live?.provider && l.provider != drainingLiveProvider {
                     halt(nack: nil)
                 }
                 // A keep_task pause clears live but the server can resume
@@ -2299,12 +2318,12 @@ public final class ClientSession {
                     lastAudioPausedProvider = nil
                 }
                 if !l.on { flushVoice() }
-                syncSkydiveSampling()
+                syncStarDiveSampling()
                 if !l.on, stoppedDraining == LiveProviders.qwenDirect,
                    !pendingLiveStops.contains(LiveProviders.qwenDirect),
                    !pendingAudioPauses.contains(LiveProviders.qwenDirect),
                    requestedLiveProvider != LiveProviders.qwenDirect {
-                    events.skydiveStopped()
+                    events.stardiveStopped()
                 }
                 if !hasActiveLiveWork {
                     overlay?.model.set(state: l.on && config.sendsMicrophone ? .listening : .idle)
@@ -2322,7 +2341,7 @@ public final class ClientSession {
                 if t.role == "user" {
                     if t.final == true, t.after_reply != true {
                         linkedCapture?.prioritize(t.text)
-                        if skydiveSamplingActive { capturer?.noteSkydiveBoundary() }
+                        if stardiveSamplingActive { capturer?.noteStarDiveBoundary() }
                     }
                 } else {
                     overlay?.model.say(t.text)
@@ -2331,8 +2350,8 @@ public final class ClientSession {
             }
         case EventType.liveActivity:
             if let a = try? env.payload(LiveActivity.self) {
-                if skydiveSamplingActive, a.who == "user", !a.active {
-                    capturer?.noteSkydiveBoundary()
+                if stardiveSamplingActive, a.who == "user", !a.active {
+                    capturer?.noteStarDiveBoundary()
                 }
                 if a.manual_input == true {
                     // Stay muted until the next real voice reply. A manual
@@ -2498,7 +2517,7 @@ public final class ClientSession {
         } else {
             let x = i.params["x"]?.double ?? 0, y = i.params["y"]?.double ?? 0
             let a = mapPoint(x, y)
-            if skydive, i.shape == "circle", let radius = i.params["r"]?.double, radius > 0 {
+            if stardive, i.shape == "circle", let radius = i.params["r"]?.double, radius > 0 {
                 // Clip the ink, not its center.
                 let (rx, ry): (Double, Double)
                 if normalized {
@@ -2508,7 +2527,7 @@ public final class ClientSession {
                     (rx, ry) = m.scaleDelta(radius, radius)
                 }
                 rect = CGRect(x: a.x - rx, y: a.y - ry, width: 2 * rx, height: 2 * ry)
-            } else if skydive, i.shape == "text" {
+            } else if stardive, i.shape == "text" {
                 rect = CGRect(x: a.x, y: a.y, width: 0, height: 0)
             } else if normalized {
                 let w = i.params["w"]?.double ?? i.params["r"].map { ($0.double ?? 10) * 2 } ?? 40
@@ -2523,11 +2542,11 @@ public final class ClientSession {
             }
         }
         let text = i.params["text"]?.string ?? i.params["label"]?.string
-        let tone: BuddyModel.Ink.CalloutTone? = (skydive && i.shape == "text") ? .init(wireColor: i.color) : nil
+        let tone: BuddyModel.Ink.CalloutTone? = (stardive && i.shape == "text") ? .init(wireColor: i.color) : nil
         o.model.draw(.init(shape: i.shape, rect: rect, color: tone?.color ?? Theme.Palette.brand,
                            until: BuddyModel.now + Double(i.ttl_ms ?? 1200) / 1000, text: text,
                            end: end, clip: inkClip(m), calloutTone: tone),
-                     streaming: skydive)
+                     streaming: stardive)
     }
 
     /// A `say` line: the bubble, and the voice unless Live is talking itself.
@@ -2606,7 +2625,7 @@ public final class ClientSession {
             o.model.draw(.init(shape: "rect", rect: r, color: BuddyModel.Ink.CalloutTone.ok.color,
                                until: BuddyModel.now + 1.4, text: mark.label,
                                end: nil, clip: inkClip(mapping), calloutTone: .ok),
-                         streaming: skydive)
+                         streaming: stardive)
         }
         o.model.say(tr("已复制区域截图到剪贴板", "Copied region screenshot to clipboard"))
     }
@@ -2916,6 +2935,7 @@ public final class ClientSession {
         }
         let ticket = generation
         let original = cmd.frame_seq.flatMap { frames[$0] }
+        let frameRecipient = cmd.frame_seq.flatMap { frameRecipients[$0] }
         let explicitFrameEvicted = cmd.frame_seq != nil && original == nil
         let mapping = cmd.frame_seq != nil ? original : (seedActions ? nil : latest)
         let parsed = CommandParser.parse(cmd.line, width: mapping?.shotW, height: mapping?.shotH)
@@ -3222,7 +3242,13 @@ public final class ClientSession {
                 finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
                 return
             }
-        } else if reviewFocusKey || keyChordRisk != nil || sendChordRisk != nil || (reviewClick && isHoldMouse) {
+        } else if backend.isAppShortcut(command) || reviewFocusKey || keyChordRisk != nil
+                    || sendChordRisk != nil || (reviewClick && isHoldMouse) {
+            if backend.mode == .drive, !backend.keysStayInApp, backend.isAppShortcut(command),
+               cmd.frame_seq != nil, frameRecipient == nil {
+                finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+                return
+            }
             if let seq = cmd.frame_seq {
                 guard let original, original.display == latest?.display, framesHeld == nil,
                       invalidThrough.map({ seq > $0 }) ?? true else {
@@ -3515,6 +3541,7 @@ public final class ClientSession {
                     out = backend.execute(command, mapping: mapping, directPixels: directPixels,
                                       commandID: liveID, afterClick: cmd.after_click,
                                       folder: folder, reviewedProcess: owner, singleWindow: windowCheck,
+                                      frameRecipient: frameRecipient,
                                       preDispatchCheck: preDispatchCheck)
                 }
             }
@@ -3653,8 +3680,10 @@ public final class ClientSession {
     func finish(_ cmd: WireCommand, _ out: ExecOutcome) {
         guard inFlight?.cmd_id == cmd.cmd_id else { return }  // NACKed meanwhile
         inFlight = nil
-        // A queued keystroke may depend on focus from this click.
-        if needsDirectReview(cmd), !out.ok, !queue.isEmpty {
+        // A failed close invalidates every queued action that assumes the
+        // next window is now active, including a second close.
+        if !out.ok, !queue.isEmpty, needsDirectReview(cmd) || out.error == "effect_unknown"
+            || CommandParser.parse(cmd.line)?.command.flatMap({ executor.closeChord($0) }) != nil {
             let skipped = queue
             queue.removeAll()
             let stale = ExecOutcome(ok: false, error: "stale_target", via: "none")
@@ -3666,9 +3695,9 @@ public final class ClientSession {
         if out.ok, out.observed["open"] == "app" {
             publishState(force: true)
         }
-        if skydiveSamplingActive {
+        if stardiveSamplingActive {
             let realAction = out.ok && out.via != "noop" && out.via != "overlay" && out.via != "none"
-            capturer?.noteSkydiveBoundary(after: realAction ? (out.postedAt ?? clock.now()) : nil,
+            capturer?.noteStarDiveBoundary(after: realAction ? (out.postedAt ?? clock.now()) : nil,
                                           allowUnchanged: realAction)
         }
         // The local note may name another app: log and show it, never send it.
@@ -3784,36 +3813,16 @@ public final class ClientSession {
         DispatchQueue.main.asyncAfter(deadline: .now() + muteModifierGrace, execute: work)
     }
 
-    /// Called synchronously by `GlobalShortcutTap` when Left Shift enters lazy
-    /// deferral during Drive mode so `muteModifierGrace` (0.35s) arms and holds
-    /// `pump()` even when `GlobalShortcutTap` sits ahead of `UserInputTap`.
-    /// No-op in non-takeover modes (e.g. Background) or when idle.
-    public func noteExemptModifierPrefixDown() {
-        guard !closed, acceptsTakeover, !exemptShortcuts.isEmpty else { return }
-        guard !exemptShortcutAwaitingModifierRelease, pendingMuteModifierWork == nil else { return }
-        armExemptModifierGrace()
-    }
-
-    /// Called synchronously when `GlobalShortcutTap` swallows a shortcut chord's
-    /// modifier key-up (or resets) so `pump()` resumes immediately even if the
-    /// listen-only `UserInputTap` sits downstream and never sees that key-up.
-    public func noteExemptModifierReleased() {
-        pendingMuteModifierWork?.cancel()
-        pendingMuteModifierWork = nil
-        exemptShortcutAwaitingModifierRelease = false
-        muteModifierSuppressedUntil = 0
-        releaseExemptModifierHold()
-    }
-
     /// Called synchronously by global shortcut handlers right as an exempted
     /// shortcut fires so the preceding modifier prefix never interrupts a
     /// running foreground task, and `pump()` stays held until the modifier key
     /// releases (preventing Shift+Click) with a bounded safety cap.
     public func noteExemptShortcutTriggered(modifiersStillHeld: Bool = true) {
+        guard !closed else { return }
         pendingMuteModifierWork?.cancel()
         pendingMuteModifierWork = nil
         muteModifierSuppressedUntil = clock.now() + 2.0
-        if modifiersStillHeld {
+        if modifiersStillHeld && config.interruptsOnInput {
             exemptShortcutAwaitingModifierRelease = true
             muteModifierHoldActive = true
             exemptReleaseCapWork?.cancel()
@@ -4102,13 +4111,13 @@ public final class ClientSession {
             released = preReleased + laterReleased
         }
         guard let scope else { return }
-        if skydiveSamplingActive, !stopped {
+        if stardiveSamplingActive, !stopped {
             // Force a fresh post-interrupt frame even on a static screen so subsequent
             // actions after takeover carry a capture timestamp after `fenceTs`.
-            capturer?.noteSkydiveBoundary(after: fenceTs, allowUnchanged: true)
+            capturer?.noteStarDiveBoundary(after: fenceTs, allowUnchanged: true)
         }
         if forceNack || interruptPlan || !ids.isEmpty || scope == .escape || !released.isEmpty {
-            if mayTalk && connection.isOpen && (skydive || finalReviewGate.hasObservedEpoch) {
+            if mayTalk && connection.isOpen && (stardive || finalReviewGate.hasObservedEpoch) {
                 finalReviewGate.advanceEpochFloor()
             }
             if scope == .userInput {
