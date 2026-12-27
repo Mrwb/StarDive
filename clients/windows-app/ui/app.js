@@ -803,7 +803,15 @@ function settings(){
     }catch(e){modelNote.textContent=String(e);install.hidden=false;}
     finally{downloading=false;$("speech").disabled=$("asrModel").disabled=false;}
   };
-  let hostedVoice=false,qwenRealtime=false;
+  let hostedVoice=false,qwenRealtime=false,voiceRouteKnown=false;
+  const idlePauseSummary=()=>p.idlePauseMinutes>0?("连续静默 "+p.idlePauseMinutes+" 分钟后自动暂停聆听并关麦省积分。"):"已关闭静默自动暂停，不说话时请手动暂停聆听或连按两次 Esc。";
+  const pendingLiveNotice="开启连续语音并说话后，锐识可能按句处理录音。如使用实时通道，麦克风音频和所选画面会经锐识转发给千问或豆包。豆包可能收到开口前最多半秒的声音。使用时可能消耗锐识积分。";
+  const pendingLiveRoute=()=>p.provider==="raixis"&&p.speech==="raixis-live"&&!voiceRouteKnown;
+  function showPendingLiveRoute(){
+    if(!pendingLiveRoute())return;
+    $("speechHint").textContent="语音通道待确认，可能按句或实时处理。";
+    $("liveDisclosure").textContent=pendingLiveNotice+"前台模式可直接执行任务。"+idlePauseSummary()+"点停止或连按两次 Esc 可关麦并结束共享。";
+  }
   function render(){
     const summaryLabel=p.provider==="raixis"?"星图锐识":(providers[p.provider]||"请选择模型服务");
     $("modelSummary").textContent=summaryLabel+"　〉";
@@ -864,7 +872,7 @@ function settings(){
     $("personalVoice").hidden=false;
     $("speaker").value=p.speaker;
     if($("idlePause"))$("idlePause").value=String(p.idlePauseMinutes);
-    const idleSummary=p.idlePauseMinutes>0?("连续静默 "+p.idlePauseMinutes+" 分钟后自动暂停聆听并关麦省积分。"):"已关闭静默自动暂停，不说话时请手动暂停聆听或连按两次 Esc。";
+    const idleSummary=idlePauseSummary();
     $("liveDisclosure").textContent="点小岛麦克风开始。停顿后，"+
       (local?"仅将转写文字、所选画面和控件":"将语音、指令、所选画面和控件")+
       "交给星图锐识，可能消耗锐识积分。前台模式可直接执行任务。"+idleSummary+"点停止或连按两次 Esc 结束。";
@@ -882,6 +890,7 @@ function settings(){
       raixis:"将录音发至锐识网关，转写后直接执行，最长 30 秒。",
       "local-live":"录音留在本机，自动断句。"+(auto?"SenseVoice 预览，千问完成最终转写。":"")+"执行任务需要登录锐识。",
       "raixis-live":hostedVoice?(qwenRealtime?"星图锐识 · 千问实时语音":"星图锐识 · 实时音视频"):"停顿后按句发给星图锐识，回复由本机朗读。"}[p.speech];
+    showPendingLiveRoute();
     $("summary").textContent=(p.label||"请重新选择")+"　〉";
     [...$("modes").children].forEach(b=>b.classList.toggle("active",b.dataset.mode===p.mode));
     $("hint").textContent={
@@ -1355,6 +1364,8 @@ function settings(){
     balanceRefresh.textContent="刷新中…";
     balanceError.hidden=true;
     $("accountBannerAction").disabled=true;
+    voiceRouteKnown=false;
+    showPendingLiveRoute();
     syncSetup();
     $("cancelLogin").hidden=op!=="login";
     buttons.forEach(x=>x.disabled=true);
@@ -1368,6 +1379,7 @@ function settings(){
       $("accountBadge").textContent=a.signed?"已登录":a.expired?"已过期":"未登录";
       $("accountEmail").hidden=!a.signed||!a.email||a.email===a.name;
       $("accountEmail").textContent=a.email||"";
+      voiceRouteKnown=a.signed===true&&typeof a.realtime==="boolean";
       hostedVoice=a.signed===true&&a.realtime===true;
       qwenRealtime=hostedVoice&&a.qwenRealtime===true;
       $("recharge").hidden=!a.signed;
@@ -1876,10 +1888,15 @@ function settings(){
     const task=local?"本机 Ollama 处理指令、共享画面和控件信息。":
       "提交任务后，指令、共享画面和控件信息将发送给"+recipient+"。";
     let voice="语音在本机转写，转写文字随指令提交。";
-    if(p.speech.startsWith("raixis")){
-      voice=hostedVoice&&continuous(p)
-        ?"开启语音后，锐识会将声音和画面转发给"+(qwenRealtime?"千问":"豆包")+"，按积分计费。"
-        :"开启语音后，录音将发送给锐识，按积分计费。";
+    if(pendingLiveRoute()){
+      voice=pendingLiveNotice;
+    }else if(p.speech==="raixis-live"){
+      voice=hostedVoice
+        ?"开启连续语音并说话后，锐识会将麦克风音频和所选画面转发给"+(qwenRealtime?"千问":"豆包")+"，按积分计费。"
+        :"开启连续语音后，锐识按句处理录音，可能消耗锐识积分。";
+      if(hostedVoice&&!qwenRealtime)voice+="豆包可能收到开口前最多半秒的声音。";
+    }else if(p.speech==="raixis"){
+      voice="开启语音后，录音将发送给锐识，按积分计费。";
     }
     return task+"\n"+voice;
   }
