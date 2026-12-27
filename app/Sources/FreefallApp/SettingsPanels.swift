@@ -167,6 +167,7 @@ extension SettingsView {
     }
 
     @ViewBuilder var privacy: some View {
+        let isOfficial = RaixisAccount.isRaixisOnly(edition: state.edition)
         permissionsSection
         PreferenceGroup(tr("共享范围", "Sharing scope"), icon: "rectangle.on.rectangle") {
             SharingControls(state: state, apps: apps) {
@@ -188,7 +189,7 @@ extension SettingsView {
                         SeedInsetDivider()
                         PreferenceHint(state.disclosureText)
                         PreferenceHint(captureNote)
-                        if appNotes.answer.enabled, !appNotes.answer.apps.isEmpty {
+                        if !isOfficial, appNotes.answer.enabled, !appNotes.answer.apps.isEmpty {
                             PreferenceHint(appNotesDisclosure)
                         }
                     }
@@ -197,11 +198,15 @@ extension SettingsView {
                     .background(P.elevated)
                 }
             }
-            PreferenceSwitch(tr("让模型看到 StarDive", "Show StarDive to the model"),
-                             tr("关闭后，模型看不到浮层与指针。", "When off, the model cannot see overlays or the pointer."), $state.letModelSeeFreefall)
+            if !isOfficial {
+                PreferenceSwitch(tr("让模型看到 StarDive", "Show StarDive to the model"),
+                                 tr("关闭后，模型看不到浮层与指针。", "When off, the model cannot see overlays or the pointer."), $state.letModelSeeFreefall)
+            }
         }.onAppear { apps = preview ? ["Notes", "Safari"] : Self.appChoices(state.privateApp) }
         memorySection
-        appNotesSection
+        if !isOfficial {
+            appNotesSection
+        }
     }
 
     static func appChoices(_ saved: String) -> [String] {
@@ -619,15 +624,27 @@ extension SettingsView {
                 .disabled(!state.updateMenuEnabled)
             }
         }
-        PreferenceGroup(tr("许可与致谢", "License and acknowledgements"), icon: "doc.plaintext") {
-            PreferenceRow(tr("许可协议", "License")) {
-                Text("PolyForm Noncommercial").font(T.mono).foregroundStyle(P.ink2)
+        if RaixisAccount.isRaixisOnly(edition: state.edition) {
+            PreferenceGroup(tr("服务与法律信息", "Service and legal"), icon: "doc.plaintext") {
+                PreferenceRow(tr("发行版本", "Edition")) {
+                    Text(tr("星图锐识官方发行版", "Raixis Official Release")).font(T.callout).foregroundStyle(P.ink2)
+                }
+                HStack(spacing: 20) {
+                    Link(tr("星图锐识官网", "Raixis website"), destination: URL(string: "https://www.raixis.com")!)
+                    Link(tr("开源组件致谢", "Open-source notices"), destination: URL(string: "https://github.com/starixs/StarDive/blob/main/NOTICE.md")!)
+                }.buttonStyle(SeedActionLink())
             }
-            HStack(spacing: 20) {
-                Link(tr("项目主页", "Project"), destination: URL(string: "https://github.com/starixs/StarDive")!)
-                Link(tr("许可与来源", "Credits and licenses"), destination: URL(string: "https://github.com/starixs/StarDive/blob/main/NOTICE.md")!)
-                Link(tr("私密漏洞报告", "Security advisory"), destination: UserFeedback.GitHub.securityAdvisoryURL)
-            }.buttonStyle(SeedActionLink())
+        } else {
+            PreferenceGroup(tr("许可与致谢", "License and acknowledgements"), icon: "doc.plaintext") {
+                PreferenceRow(tr("许可协议", "License")) {
+                    Text("PolyForm Noncommercial").font(T.mono).foregroundStyle(P.ink2)
+                }
+                HStack(spacing: 20) {
+                    Link(tr("项目主页", "Project"), destination: URL(string: "https://github.com/starixs/StarDive")!)
+                    Link(tr("许可与来源", "Credits and licenses"), destination: URL(string: "https://github.com/starixs/StarDive/blob/main/NOTICE.md")!)
+                    Link(tr("私密漏洞报告", "Security advisory"), destination: UserFeedback.GitHub.securityAdvisoryURL)
+                }.buttonStyle(SeedActionLink())
+            }
         }
         PreferenceGroup(tr("反馈与故障诊断", "Feedback & troubleshooting"), icon: "waveform.path.ecg") {
             HStack(spacing: 12) {
