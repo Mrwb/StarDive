@@ -26,15 +26,15 @@ import jsonschema
 import pytest
 from PIL import Image
 
-from freefall.config import RAIXIS_SKYDIVE, Config
+from freefall.config import RAIXIS_STARDIVE, Config
 from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.server.dispatch import LiveStep
 from freefall.server.session import Session
-from freefall.skydive.adapters.base import ModelSessionAdapter, TurnTelemetry
-from freefall.skydive.dsl import ActionCommand, parse_dsl_line
-from freefall.skydive.memory_policy import ManagedMemoryPolicy, resolve_managed_memory_policy
-from freefall.skydive.readonly_guard import ReadonlyDecision, evaluate_readonly_dispatch
-from freefall.skydive.vision import scale_frame
+from freefall.stardive.adapters.base import ModelSessionAdapter, TurnTelemetry
+from freefall.stardive.dsl import ActionCommand, parse_dsl_line
+from freefall.stardive.memory_policy import ManagedMemoryPolicy, resolve_managed_memory_policy
+from freefall.stardive.readonly_guard import ReadonlyDecision, evaluate_readonly_dispatch
+from freefall.stardive.vision import scale_frame
 from freefall.types import Frame
 
 SPEC = json.loads(
@@ -238,7 +238,7 @@ def test_managed_memory_policy_is_symmetric_for_hosted_and_oss(tmp_path):
     assert isinstance(hosted_pol, ManagedMemoryPolicy)
     assert hosted_pol.use_disk is True
     assert hosted_pol.encrypt is True
-    assert hosted_pol.db_path == tmp_path / "fastbrain-memory.sqlite"
+    assert hosted_pol.db_path == tmp_path / "stardive-memory.sqlite"
 
     s.memory = ""
     off_pol = resolve_managed_memory_policy(s, explicit_db=None)
@@ -248,7 +248,7 @@ def test_managed_memory_policy_is_symmetric_for_hosted_and_oss(tmp_path):
 
 def _new_hosted_agent(session: Session) -> QwenDirectLiveAgent:
     session.voice_session_id = "offline-hosted-session"
-    agent = QwenDirectLiveAgent(session, spec=RAIXIS_SKYDIVE)
+    agent = QwenDirectLiveAgent(session, spec=RAIXIS_STARDIVE)
 
     # Keep hosted=True semantics intact while avoiding real network WS dial in offline tests.
     async def _noop_open(_prompt: str) -> None:
@@ -264,7 +264,7 @@ def _new_hosted_agent(session: Session) -> QwenDirectLiveAgent:
 
 def test_hosted_mid_session_memory_toggle_upgrades_to_encrypted_disk_and_resumes_after_restart(tmp_path, monkeypatch):
     """Official hosted edition toggling memory ON mid-session must match startup-on persistence & restart resume."""
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "lane-c-hosted-test-secret-key-32b!")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "lane-c-hosted-test-secret-key-32b!")
 
     async def run():
         ws1 = _RecordingWS()
@@ -284,7 +284,7 @@ def test_hosted_mid_session_memory_toggle_upgrades_to_encrypted_disk_and_resumes
         try:
             # Turn memory ON mid-session (via Session.set_memory, just like `memory.set` wire event).
             s1.set_memory("我偏好中文界面")
-            disk_path = tmp_path / "fastbrain-memory.sqlite"
+            disk_path = tmp_path / "stardive-memory.sqlite"
             assert agent1._managed_disk_db is True
             assert Path(agent1.context.store.path) == disk_path
             assert agent1.context.store._enc_key is not None
@@ -299,14 +299,14 @@ def test_hosted_mid_session_memory_toggle_upgrades_to_encrypted_disk_and_resumes
         finally:
             await agent1.close()
 
-        counts = _table_counts(tmp_path / "fastbrain-memory.sqlite")
+        counts = _table_counts(tmp_path / "stardive-memory.sqlite")
         assert counts["tasks"] >= 1
         assert counts["files"] >= 1
         assert counts["history_items"] >= 1
         assert counts["history_blobs"] >= 1
 
         # Verify ciphertext on disk (zero plaintext leak in raw SQLite bytes).
-        raw_db = (tmp_path / "fastbrain-memory.sqlite").read_bytes()
+        raw_db = (tmp_path / "stardive-memory.sqlite").read_bytes()
         assert b"SDENC1" in raw_db
         assert "整理季度财报给财务部".encode() not in raw_db
         assert "已定位到财务共享文件夹".encode() not in raw_db
@@ -332,7 +332,7 @@ def test_hosted_mid_session_memory_toggle_upgrades_to_encrypted_disk_and_resumes
 
 def test_hosted_mid_session_upgrade_carries_active_ram_goal_and_has_zero_write_worker_race(tmp_path, monkeypatch):
     """Upgrading `:memory:` -> disk while `_drain_writes` is running must flush active RAM goal with 0 DB errors."""
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "lane-c-hosted-race-key-32bytes!!")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "lane-c-hosted-race-key-32bytes!!")
 
     async def run():
         ws = _RecordingWS()
@@ -378,8 +378,8 @@ def test_hosted_mid_session_upgrade_carries_active_ram_goal_and_has_zero_write_w
 
 
 def test_locked_managed_store_is_not_deleted_on_clear_or_reopen(tmp_path, monkeypatch):
-    from freefall.skydive import memory_policy
-    from freefall.skydive.context import ColdMemoryStore
+    from freefall.stardive import memory_policy
+    from freefall.stardive.context import ColdMemoryStore
 
     path = tmp_path / memory_policy.MANAGED_DB_FILENAME
     store = ColdMemoryStore(path, encrypt=False)
@@ -415,8 +415,8 @@ def test_locked_managed_store_is_not_deleted_on_clear_or_reopen(tmp_path, monkey
 def test_clear_while_enabled_keeps_loop_responsive_when_reattaching_ram_agent(tmp_path, monkeypatch, queued):
     import threading
 
-    from freefall.skydive import memory_policy
-    from freefall.skydive.context import ColdMemoryStore, KeychainUnavailableError
+    from freefall.stardive import memory_policy
+    from freefall.stardive.context import ColdMemoryStore, KeychainUnavailableError
 
     async def run():
         ws = _RecordingWS()
@@ -479,8 +479,8 @@ def test_clear_while_enabled_keeps_loop_responsive_when_reattaching_ram_agent(tm
 def test_restore_while_waiting_for_a_reply_archives_only_completed_turns(tmp_path, monkeypatch, outcome):
     import threading
 
-    from freefall.skydive import memory_policy
-    from freefall.skydive.context import ColdMemoryStore
+    from freefall.stardive import memory_policy
+    from freefall.stardive.context import ColdMemoryStore
 
     async def run():
         s = Session(Config(data_dir=str(tmp_path), stt="none"), _RecordingWS())
@@ -547,8 +547,8 @@ def test_restore_while_waiting_for_a_reply_archives_only_completed_turns(tmp_pat
 
 
 def test_after_clear_migrates_finished_steps_even_with_no_reply_or_receipt(tmp_path, monkeypatch):
-    from freefall.skydive import memory_policy
-    from freefall.skydive.context import ColdMemoryStore
+    from freefall.stardive import memory_policy
+    from freefall.stardive.context import ColdMemoryStore
 
     async def run():
         s = Session(Config(data_dir=str(tmp_path), stt="none"), _RecordingWS())
@@ -580,8 +580,8 @@ def test_hosted_revocation_purges_all_four_tables_even_when_session_started_with
     tmp_path, monkeypatch, immediate
 ):
     """Revocation must wipe disk 4 tables symmetrically (even from `:memory:` session), and re-enabling resumes cleanly."""
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "lane-c-hosted-revoke-key-32byte!")
-    disk_path = tmp_path / "fastbrain-memory.sqlite"
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "lane-c-hosted-revoke-key-32byte!")
+    disk_path = tmp_path / "stardive-memory.sqlite"
     platform = "windows" if immediate else "macos"
 
     async def run():
@@ -662,8 +662,8 @@ def test_hosted_revocation_purges_all_four_tables_even_when_session_started_with
 
 def test_hosted_start_on_revoke_vacuums_and_same_session_reenable_persists(tmp_path, monkeypatch):
     """Starting with memory ON, revoking mid-session must VACUUM disk & same-session re-enable must resume writing."""
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "lane-c-hosted-vac-key-32bytes!!")
-    disk_path = tmp_path / "fastbrain-memory.sqlite"
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "lane-c-hosted-vac-key-32bytes!!")
+    disk_path = tmp_path / "stardive-memory.sqlite"
 
     async def run():
         ws = _RecordingWS()
@@ -720,7 +720,7 @@ def test_hosted_start_on_revoke_vacuums_and_same_session_reenable_persists(tmp_p
 def test_retiring_disk_writer_keeps_the_loop_available_until_close_finishes(tmp_path, monkeypatch, cancel):
     import threading
 
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "q" * 32)
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "q" * 32)
 
     async def run():
         ws = _RecordingWS()
@@ -769,7 +769,7 @@ def test_retiring_disk_writer_keeps_the_loop_available_until_close_finishes(tmp_
         assert writer.done() and not s._live_writes
         assert writer.cancelled() is cancel
         assert len(calls) == 1
-        assert _table_counts(tmp_path / "fastbrain-memory.sqlite")["tasks"] == 1
+        assert _table_counts(tmp_path / "stardive-memory.sqlite")["tasks"] == 1
 
     asyncio.run(run())
 
@@ -791,7 +791,7 @@ def test_25_frame_encrypted_async_write_event_loop_jitter_under_2ms(tmp_path, mo
         {
             "HOME": str(tmp_path),
             "USERPROFILE": str(tmp_path),
-            "SKYDIVE_MEMORY_KEY": "lane-c-jitter-bench-key-32bytes!",
+            "STARDIVE_MEMORY_KEY": "lane-c-jitter-bench-key-32bytes!",
             "JITTER_API_KEY": key,
             "https_proxy": f"http://fixture:{password}@127.0.0.1:9",
         },
@@ -869,7 +869,7 @@ def test_25_frame_encrypted_async_write_event_loop_jitter_under_2ms(tmp_path, mo
         assert callbacks == len(frames) + 2 * writes
         assert agent.stats["write_failures"] == 0
         assert writes >= len(frames)
-        counts = _table_counts(tmp_path / "fastbrain-memory.sqlite")
+        counts = _table_counts(tmp_path / "stardive-memory.sqlite")
         assert counts["history_items"] >= 25
         assert counts["history_blobs"] >= 25
         assert enqueue_max_ms < 2.0, f"synchronous enqueue step blocked event loop: {enqueue_max_ms:.3f} ms"

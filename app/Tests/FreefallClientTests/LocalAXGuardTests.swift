@@ -197,12 +197,12 @@ extension LocalAXGuardTests {
     }
 
     @MainActor @Test(arguments: ["approve", "deny", "takeover", "starting", "stopping", "restarted"])
-    func raixisSkydiveClick(_ scenario: String) async {
-        await checkClick(scenario, provider: LiveProviders.raixisSkydive)
+    func raixisStarDiveClick(_ scenario: String) async {
+        await checkClick(scenario, provider: LiveProviders.raixisStarDive)
     }
 
     @MainActor @Test(arguments: ["distant", "target", "transient", "missing", "resized", "unknown", "drift"],
-                     [LiveProviders.qwenDirect, LiveProviders.raixisSkydive])
+                     [LiveProviders.qwenDirect, LiveProviders.raixisStarDive])
     func clickChecksThePatchAcrossEveryFrame(_ change: String, provider: String) async {
         await checkClick("ordinary", provider: provider, change: change)
     }
@@ -403,7 +403,7 @@ extension LocalAXGuardTests {
         "key_chord_deny", "key_chord_approve",
         "focus_delete_deny", "focus_delete_approve", "focus_safe_enter", "focus_icon_sensitive_deny",
     ])
-    func skydiveKeyboardAndSemanticFallback(_ scenario: String) async {
+    func stardiveKeyboardAndSemanticFallback(_ scenario: String) async {
         var config = SessionConfig()
         config.mode = .drive
         config.captureEnabled = false
@@ -415,9 +415,9 @@ extension LocalAXGuardTests {
         let session = ClientSession(config: config, overlay: overlay, poster: poster)
         session.executor.stubReviewRecipient()
         session.bindOverlay()
-        session.startLive(provider: LiveProviders.raixisSkydive)
+        session.startLive(provider: LiveProviders.raixisStarDive)
         session.handle(Envelope(type: EventType.liveState, ts: 0,
-                                data: ["on": true, "provider": .string(LiveProviders.raixisSkydive)]))
+                                data: ["on": true, "provider": .string(LiveProviders.raixisStarDive)]))
         session.recordFrame(CapturedFrame(jpeg: Data(), seq: 1, ts: session.clock.now(), width: 100, height: 100,
                                    display: PointerDispatchTests.display, changedRect: nil))
         session.readClickTarget = { _ in

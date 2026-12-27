@@ -139,7 +139,7 @@ extension SettingsView {
                            "Only the input display accepts actions. The selected model can see reference screens. Mirrors share a view and the microphone is captured once.")
             return state.liveAudioNote + " " + scope
         }
-        if state.usesSeedRealtime || state.hostedSkydive {
+        if state.usesSeedRealtime || state.hostedStarDive {
             let scope = state.captureMode == .app
                 ? tr("只共享所选应用，其他区域会遮黑。", "Only the selected app is shared. Other areas are blacked out.")
                 : tr("画面附带屏幕布局和屏内鼠标位置，其他屏幕不传画面。", "Frames include display layout and pointer position on this screen. Other screens stay private.")
@@ -673,14 +673,14 @@ extension SettingsView {
                 }
                 if let reportNote { PreferenceHint(reportNote) }
             }
-            if state.canAccessSkydiveReplay {
-                SkydiveReplayTools(state: state, busy: voiceBusy)
+            if state.canAccessStarDiveReplay {
+                StarDiveReplayTools(state: state, busy: voiceBusy)
             }
         }
     }
 }
 
-private struct SkydiveReplayTools: View {
+private struct StarDiveReplayTools: View {
     @ObservedObject var state: AppState
     let busy: Bool
     @ViewState private var expanded = false
@@ -732,7 +732,7 @@ private struct SkydiveReplayTools: View {
                     .tint(P.danger)
                 if state.live {
                     Button(tr("暂停聆听", "Pause listening")) { state.pauseListening() }
-                } else if state.localSkydive {
+                } else if state.localStarDive {
                     Button(tr("恢复聆听", "Resume listening")) { state.setLive(true) }
                         .disabled(state.testScope == nil)
                 }
@@ -760,11 +760,11 @@ private struct SkydiveReplayTools: View {
     }
 
     @ViewBuilder private var start: some View {
-        if state.usesSkydive && !state.localSkydive {
+        if state.usesStarDive && !state.localStarDive {
             PreferenceHint(tr("录制仅支持由 StarDive 自动启动的本机服务。", "Recording requires the local service started by StarDive."))
         } else if state.startingLocalService {
             PreferenceHint(tr("正在连接桌面服务…", "Connecting to the desktop service…"))
-        } else if !state.usesSkydive || state.voiceKeptLocal || state.voiceStaysLocal || !state.keyIsSaved(Bailian.key) {
+        } else if !state.usesStarDive || state.voiceKeptLocal || state.voiceStaysLocal || !state.keyIsSaved(Bailian.key) {
             PreferenceHint(tr("录制前请先选择「多步任务」、保存千问密钥并允许连续语音。",
                               "To record, select Multi-step tasks, save your Qwen key and allow live voice."))
             Button(tr("前往语音设置", "Open voice settings")) { state.settingsPane = .voice }
@@ -775,7 +775,7 @@ private struct SkydiveReplayTools: View {
             PreferenceRow("\(state.mode.title) · \(state.sharingScope)") {
                 Button {
                     replayError = nil
-                    state.recordSkydive()
+                    state.recordStarDive()
                 } label: {
                     Label(tr("录制本次实测", "Record this session"), systemImage: "record.circle")
                 }.disabled(busy || state.canStop || !state.onboarded || state.firstLook)

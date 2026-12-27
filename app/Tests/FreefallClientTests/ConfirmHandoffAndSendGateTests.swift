@@ -18,9 +18,9 @@ struct ConfirmHandoffAndSendGateTests {
         config.confirmations = true
         let s = ClientSession(config: config, overlay: OverlayController(), poster: poster)
         s.bindOverlay()
-        s.startLive(provider: LiveProviders.raixisSkydive)
+        s.startLive(provider: LiveProviders.raixisStarDive)
         s.handle(Envelope(type: EventType.liveState, ts: 0,
-                          data: ["on": true, "provider": .string(LiveProviders.raixisSkydive)]))
+                          data: ["on": true, "provider": .string(LiveProviders.raixisStarDive)]))
         let endpoint = ScreenEndpoint(id: display.id, rect: CGRect(x: 0, y: 0, width: display.widthPt,
                                                                     height: display.heightPt), scale: 1)
         s.inventory = { DisplayTopology([endpoint], main: endpoint.id) }
