@@ -59,16 +59,26 @@ def test_bump_updates_local_packages_in_the_desktop_lock(tmp_path):
 
     cmd = [sys.executable, "-I", "scripts/bump_version.py"]
     lock = tmp_path / desktop / "Cargo.lock"
+    # A registry package sharing a release name is not a local path dependency.
+    with lock.open("a", encoding="utf-8") as f:
+        for name in ("stardive-desktop", "freefall-protocol"):
+            f.write(f'\n[[package]]\nname = "{name}"\nversion = "9.9.9"\nsource = "registry+fixture"\n')
     before = tomllib.loads(lock.read_text(encoding="utf-8"))["package"]
     subprocess.run([*cmd, "1.2.3"], cwd=tmp_path, check=True)
     after = tomllib.loads(lock.read_text(encoding="utf-8"))["package"]
     for old, new in zip(before, after, strict=True):
-        assert new == (old if "source" in old else dict(old, version="1.2.3"))
+        ours = "source" not in old and (old["name"] == "stardive-desktop" or old["name"].startswith("freefall-"))
+        assert new == (dict(old, version="1.2.3") if ours else old)
     subprocess.run([*cmd, "--check"], cwd=tmp_path, check=True)
     pin = 'name = "freefall-protocol"\nversion = "1.2.3"'
     text = lock.read_text(encoding="utf-8")
     assert pin in text
     lock.write_text(text.replace(pin, pin.replace("1.2.3", "1.2.2"), 1), encoding="utf-8")
+    failed = subprocess.run([*cmd, "--check"], cwd=tmp_path, capture_output=True, text=True)
+    assert failed.returncode == 1 and "clients/windows-app/src-tauri/Cargo.lock" in failed.stderr
+
+    # Workspace crates cannot stand in for the desktop package itself.
+    lock.write_text(text.replace('name = "stardive-desktop"', 'name = "other-local"', 1), encoding="utf-8")
     failed = subprocess.run([*cmd, "--check"], cwd=tmp_path, capture_output=True, text=True)
     assert failed.returncode == 1 and "clients/windows-app/src-tauri/Cargo.lock" in failed.stderr
 
@@ -133,3 +143,46 @@ def test_macos_release_scope_is_limited_to_the_selected_installer_tag(tmp_path, 
         assert (
             f"  {job}:\n    name: {job}\n    needs: version\n    if: needs.version.outputs.mode == 'full'\n" in workflow
         )
+
+
+def test_bump_version_bundle_build_number_is_monotonic_and_check_passes(tmp_path):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("bump_version", ROOT / "scripts" / "bump_version.py")
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    assert mod.bundle_build_number("0.0.26") == "26"
+    assert mod.bundle_build_number("0.1.0") == "100"
+    assert int(mod.bundle_build_number("0.1.0")) > int(mod.bundle_build_number("0.0.99"))
+    assert int(mod.bundle_build_number("1.0.0")) > int(mod.bundle_build_number("0.99.99"))
+    assert mod.check_versions(ROOT) == []
+
+    # Synthetic repo with drifted files is caught by check_versions().
+    (tmp_path / "pyproject.toml").write_text('[project]\nversion = "0.1.0"\n', encoding="utf-8")
+    (tmp_path / "src/freefall").mkdir(parents=True)
+    (tmp_path / "src/freefall/__init__.py").write_text('__version__ = "0.0.26"\n', encoding="utf-8")
+    (tmp_path / "README.md").write_text(
+        "StarDive 0.1.0 ![Release](https://img.shields.io/badge/Release-v0.0.22-blue)\n", encoding="utf-8"
+    )
+    (tmp_path / "app/Resources").mkdir(parents=True)
+    (tmp_path / "app/Resources/StarDive-Info.plist").write_bytes(
+        plistlib.dumps({"CFBundleShortVersionString": "0.1.0", "CFBundleVersion": "0"})
+    )
+    problems = mod.check_versions(tmp_path)
+    assert "src/freefall/__init__.py" in problems
+    assert "README.md" in problems
+    assert "app/Resources/StarDive-Info.plist" in problems
+
+
+def test_release_workflow_guards_oss_publish_against_non_tag_dispatch():
+    workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    assert "allow_non_tag_oss:" in workflow
+    assert "default: false" in workflow
+    for job in ("hotfix", "publish-oss"):
+        m = re.search(rf"(?ms)^  {job}:\n(.*?)(?=^  [\w-]+:\n|\Z)", workflow)
+        assert m, f"missing {job} job"
+        block = m.group(1)
+        assert "startsWith(github.ref, 'refs/tags/v')" in block
+        assert "inputs.allow_non_tag_oss == true" in block
