@@ -1,12 +1,17 @@
 import asyncio
+import json
 
 import anyio
 import httpx
 import pytest
 
 from freefall.providers import _http
+from freefall.providers.anthropic import AnthropicProvider
 from freefall.providers.base import Message, ProviderError
+from freefall.providers.gemini import GeminiProvider
+from freefall.providers.gemini_computer_use import GeminiComputerUseProvider
 from freefall.providers.openai_compatible import OpenAICompatibleProvider
+from freefall.providers.vercel import VercelProvider
 
 
 def collect(monkeypatch, body: str) -> list[str]:
@@ -18,6 +23,73 @@ def collect(monkeypatch, body: str) -> list[str]:
             return [s async for s in provider.stream([Message("user", "hello")])]
 
     return asyncio.run(stream())
+
+
+@pytest.mark.parametrize(
+    "adapter,delta",
+    [
+        (OpenAICompatibleProvider, {"choices": [{"delta": {"content": "hi"}}]}),
+        (VercelProvider, {"choices": [{"delta": {"content": "hi"}}]}),
+        (AnthropicProvider, {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "hi"}}),
+        (GeminiProvider, {"candidates": [{"content": {"parts": [{"text": "hi"}]}}]}),
+        (GeminiComputerUseProvider, {"candidates": [{"content": {"parts": [{"functionCall": {"name": "wait"}}]}}]}),
+    ],
+)
+@pytest.mark.parametrize("stop", ["error", "error-and-close", "consumer"])
+def test_adapter_releases_response_before_returning(monkeypatch, adapter, delta, stop):
+    event = delta if stop == "consumer" else {"type": "error", "error": {"message": "unavailable"}}
+    closed = []
+
+    class Reply(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield f"data: {json.dumps(event)}\n\n".encode()
+            pytest.fail("read past the last event")
+
+        async def aclose(self):
+            await asyncio.sleep(0)
+            closed.append(True)
+            if stop == "error-and-close":
+                raise httpx.CloseError("secondary close failure")
+
+    async def run():
+        transport = httpx.MockTransport(lambda _: httpx.Response(200, stream=Reply()))
+        async with httpx.AsyncClient(transport=transport) as client:
+            monkeypatch.setattr(_http, "client", lambda _: client)
+            provider = adapter("test", "fixture", "https://fixture.invalid")
+            stream = provider.stream([Message("user", "hello")])
+            if stop == "consumer":
+                assert await anext(stream)
+                await stream.aclose()
+            else:
+                with pytest.raises(ProviderError):
+                    await anext(stream)
+            # Closing at asyncio.run shutdown is too late for another request.
+            assert closed == [True]
+
+    asyncio.run(asyncio.wait_for(run(), 2))
+
+
+def test_anthropic_message_stop_closes_without_waiting_for_eof(monkeypatch):
+    class Reply(httpx.AsyncByteStream):
+        closed = False
+
+        async def __aiter__(self):
+            yield b'data: {"type":"message_stop"}\n\n'
+            pytest.fail("read past message_stop")
+
+        async def aclose(self):
+            self.closed = True
+
+    async def run():
+        body = Reply()
+        transport = httpx.MockTransport(lambda _: httpx.Response(200, stream=body))
+        async with httpx.AsyncClient(transport=transport) as client:
+            monkeypatch.setattr(_http, "client", lambda _: client)
+            provider = AnthropicProvider("test", "fixture", "https://fixture.invalid")
+            assert [v async for v in provider.stream([Message("user", "hello")])] == []
+            assert body.closed
+
+    asyncio.run(asyncio.wait_for(run(), 2))
 
 
 def test_comments_alone_are_not_stream_data(monkeypatch):

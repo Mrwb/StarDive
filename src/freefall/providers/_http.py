@@ -9,7 +9,7 @@ import ssl as _ssl
 from collections.abc import Callable
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass
-from typing import Any, AsyncIterator, Literal
+from typing import Any, AsyncGenerator, AsyncIterator, Literal
 from urllib.request import getproxies
 
 import anyio
@@ -515,6 +515,19 @@ class _StreamEnd:
             self.finished = True
 
 
+@asynccontextmanager
+async def closing_sse(events: AsyncGenerator[dict[str, Any], None]) -> AsyncIterator[None]:
+    """Release a reply before the adapter returns or starts another request."""
+    try:
+        yield
+    finally:
+        # An in-band error, terminal event or early stop can leave the HTTP
+        # stream suspended at yield. A secondary close error must not replace
+        # that outcome. Read errors and caller cancellation still propagate.
+        with suppress(httpx.HTTPError):
+            await events.aclose()
+
+
 async def sse_json(
     url: str,
     *,
@@ -529,7 +542,7 @@ async def sse_json(
     journal_request: tuple[str, int] | None = None,
     finish: Literal["finish_reason", "finishReason"] | None = None,
     timeout: httpx.Timeout | float | None = None,
-) -> AsyncIterator[dict[str, Any]]:
+) -> AsyncGenerator[dict[str, Any], None]:
     """POST `payload` and yield each SSE `data:` JSON object as it arrives.
     `model_spec` ("ollama:qwen2.5vl:7b") is named when the server answers 404."""
     c = client(base_url or _origin(url))

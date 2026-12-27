@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 from ..commands import model_space
 from ..config import _is_loopback
 from ..redact import redact_provider_text
-from ._http import sse_json
+from ._http import closing_sse, sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec, label_views
 
 OLLAMA_PORT = 11434
@@ -124,7 +124,7 @@ class OpenAICompatibleProvider:
         truncated = False
         self.timing = StreamTiming()
         received = False
-        async for ev in sse_json(
+        events = sse_json(
             _chat_completions_url(self.base_url),
             headers=self.headers(),
             payload=self.payload(messages, images, max_tokens),
@@ -133,32 +133,34 @@ class OpenAICompatibleProvider:
             base_url=self.base_url,
             model_spec=self.name,
             map_http_error=_deepseek_error if desktop_deepseek else None,
-        ):
-            # Even a tool fragment or an unfinished line is already output.
-            received = received or bool(ev.get("choices") or ev.get("usage"))
-            if "error" in ev:
-                err = ev["error"]
-                if desktop_deepseek:
-                    message = "DeepSeek stream failed"
-                else:
-                    msg = err.get("message", "") if isinstance(err, dict) else str(err)
-                    message = f"{self.vendor} error: {redact_provider_text(msg)[:200]}"
-                raise ProviderError.from_stream(
-                    message,
-                    err.get("code") if isinstance(err, dict) else None,
-                    received=received,
-                )
-            for choice in ev.get("choices") or []:
-                text = delta_text(choice.get("delta") or {})
-                if text:
-                    self.timing.mark_token()
-                    yield text
-                if choice.get("finish_reason") in ("length", "max_tokens"):
-                    truncated = True
-            usage = ev.get("usage")
-            if usage:
-                self.timing.input_tokens = usage.get("prompt_tokens")
-                self.timing.output_tokens = usage.get("completion_tokens")
+        )
+        async with closing_sse(events):
+            async for ev in events:
+                # Even a tool fragment or an unfinished line is already output.
+                received = received or bool(ev.get("choices") or ev.get("usage"))
+                if "error" in ev:
+                    err = ev["error"]
+                    if desktop_deepseek:
+                        message = "DeepSeek stream failed"
+                    else:
+                        msg = err.get("message", "") if isinstance(err, dict) else str(err)
+                        message = f"{self.vendor} error: {redact_provider_text(msg)[:200]}"
+                    raise ProviderError.from_stream(
+                        message,
+                        err.get("code") if isinstance(err, dict) else None,
+                        received=received,
+                    )
+                for choice in ev.get("choices") or []:
+                    text = delta_text(choice.get("delta") or {})
+                    if text:
+                        self.timing.mark_token()
+                        yield text
+                    if choice.get("finish_reason") in ("length", "max_tokens"):
+                        truncated = True
+                usage = ev.get("usage")
+                if usage:
+                    self.timing.input_tokens = usage.get("prompt_tokens")
+                    self.timing.output_tokens = usage.get("completion_tokens")
         self.timing.truncated = truncated
         self.timing.mark_done()
 
