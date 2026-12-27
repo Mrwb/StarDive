@@ -3,7 +3,7 @@ import Testing
 @testable import FreefallCore
 
 @Suite struct RaixisAuthTests {
-    @Test func raixisSkydiveRequiresAnExactStringArray() throws {
+    @Test func raixisStarDiveRequiresAnExactStringArray() throws {
         let model = "qwen3.8-omni-flash-realtime"
         func status(_ models: String, legacy: String = "false") throws -> RaixisAccount.Status {
             let data = Data("""
@@ -14,14 +14,14 @@ import Testing
             return .signedIn(profile)
         }
         let valid = #"["other","\#(model)"]"#
-        #expect(try status(valid).realtimeProvider == LiveProviders.raixisSkydive)
-        #expect(try status(valid, legacy: "1").realtimeProvider == LiveProviders.raixisSkydive)
+        #expect(try status(valid).realtimeProvider == LiveProviders.raixisStarDive)
+        #expect(try status(valid, legacy: "1").realtimeProvider == LiveProviders.raixisStarDive)
         for bad in ["null", "{}", "[]", #""\#(model)""#, #"["\#(model)",1]"#, #"["\#(model) "]"#] {
             #expect(try status(bad).realtimeProvider == nil)
             #expect(try status(bad, legacy: "true").realtimeProvider == LiveProviders.raixisRealtime)
         }
-        #expect(Disclosure.recipient(spec: LiveProviders.raixisSkydive) == Disclosure.raixisSkydiveRecipient)
-        #expect(!LiveProviders.isSeedStream(LiveProviders.raixisSkydive))
+        #expect(Disclosure.recipient(spec: LiveProviders.raixisStarDive) == Disclosure.raixisStarDiveRecipient)
+        #expect(!LiveProviders.isSeedStream(LiveProviders.raixisStarDive))
     }
 
     @Test func raixisProviderDefinitionAndOpenRouterCompatibility() {
@@ -371,6 +371,19 @@ import Testing
         #expect(RaixisAccount.defaultRechargeURL(testGateway: true).host == "test.raixis.com")
         #expect(RaixisAccount.validatedRechargeURL(nil, testGateway: true).host == "test.raixis.com")
         #expect(RaixisAccount.validatedRechargeURL("https://evil.example/recharge", testGateway: true).host == "test.raixis.com")
+
+        // parseRechargeURL preserves one-time #handoff fragment and falls back to custom URL on errors or untrusted hosts.
+        let customFallback = URL(string: "https://staging.raixis.com/recharge?tab=credits&from=stardive")!
+        let handoffJSON = #"{"ok": true, "url": "https://www.raixis.com/recharge?tab=credits&from=stardive#handoff=SwiftTicket_0123456789"}"#
+        let parsedHandoff = RaixisAccount.parseRechargeURL(Data(handoffJSON.utf8), fallback: customFallback)
+        #expect(parsedHandoff.absoluteString == "https://www.raixis.com/recharge?tab=credits&from=stardive#handoff=SwiftTicket_0123456789")
+        #expect(parsedHandoff.fragment == "handoff=SwiftTicket_0123456789")
+
+        let badHostJSON = #"{"ok": true, "url": "https://evil.example/recharge#handoff=abc"}"#
+        #expect(RaixisAccount.parseRechargeURL(Data(badHostJSON.utf8), fallback: customFallback) == customFallback)
+        let errorJSON = #"{"ok": false, "url": "https://www.raixis.com/recharge#handoff=abc"}"#
+        #expect(RaixisAccount.parseRechargeURL(Data(errorJSON.utf8), fallback: customFallback) == customFallback)
+        #expect(RaixisAccount.parseRechargeURL(Data(), fallback: customFallback) == customFallback)
     }
 }
 

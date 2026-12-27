@@ -17,7 +17,7 @@ from pathlib import Path
 from statistics import median
 from typing import Literal, get_args
 
-from freefall.skydive.audio import pcm_rms, pcm_zcr
+from freefall.stardive.audio import pcm_rms, pcm_zcr
 
 SensitivityMode = Literal["quiet", "auto", "nearfield"]
 IsolationGrade = Literal["high_nearfield", "moderate", "farfield_overlap"]
@@ -362,7 +362,9 @@ class AudioEvalLog:
                     with self.path.open("rb") as f:
                         f.seek(size // 2)
                         f.readline()
-                        _replace(self.path, f.read())
+                        tail = f.read()
+                    # Windows cannot replace a file while the reader is open.
+                    _replace(self.path, tail)
         except (OSError, ValueError):
             pass
 
