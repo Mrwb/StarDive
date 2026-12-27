@@ -1235,6 +1235,7 @@ function settings(){
   function resetMemory(){
     ++memoryVersion;
     stored=null;
+    $("memoryRetry").hidden=true;
     cancelClear();
     $("memoryText").value="";
     $("memoryList").replaceChildren();
@@ -1293,7 +1294,8 @@ function settings(){
     if(provider!=="raixis"&&provider!=="ark")return;
     cancelClear();
     $("memoryRoute").textContent="当前服务 · "+(provider==="raixis"?"星图锐识":providers[provider]);
-    $("memoryNote").textContent="正在读取…";
+    $("memoryRetry").hidden=true;
+    $("memoryNote").textContent=action==="read"?"正在读取…":"正在保存…";
     for(const id of ["memoryOn","memoryAdd","memoryText","memoryClear"])$(id).disabled=true;
     for(const b of $("memoryList").querySelectorAll("button"))b.disabled=true;
     try{
@@ -1304,10 +1306,14 @@ function settings(){
       $("memoryNote").textContent=action==="clear"?"记忆已清空。":"";
     }catch(e){
       if(n!==memoryVersion)return;
-      if(stored)showMemory(stored);
-      $("memoryNote").textContent=String(e);
+      if(stored)$("memoryOn").checked=stored.enabled;
+      $("memoryList").querySelectorAll("input").forEach(input=>input.disabled=true);
+      if(!stored||!$("memoryList").children.length)$("memoryList").replaceChildren();
+      $("memoryRetry").hidden=false;
+      $("memoryNote").textContent=e?.message||String(e);
     }
   }
+  $("memoryRetry").onclick=()=>memoryAction("read");
   $("memoryOn").onchange=()=>memoryAction("toggle",{enabled:$("memoryOn").checked});
   $("memoryText").oninput=()=>{$("memoryAdd").disabled=!$("memoryText").value.trim();};
   $("memoryForm").onsubmit=e=>{
@@ -1703,7 +1709,7 @@ function settings(){
       $("diagNote").textContent="已复制诊断报告（不含密钥、正文和截图）。";
     }catch(e){$("diagNote").textContent=String(e);}
   };
-  let historyItems=[], historySelected=null;
+  let historyItems=[], historySelected=null, historyError="", historyVersion=0;
   function historyGroup(ts){
     const d=new Date(ts), now=new Date();
     const start=new Date(now.getFullYear(),now.getMonth(),now.getDate()).getTime();
@@ -1715,10 +1721,11 @@ function settings(){
     const q=$("historySearch").value.trim().toLowerCase();
     const visible=q?historyItems.filter(it=>[it.title,it.result,it.scope].some(v=>String(v||"").toLowerCase().includes(q))):historyItems;
     const done=visible.filter(it=>it.status==="done").length;
-    $("historyStats").textContent=visible.length?"共 "+visible.length+" 条记录（已完成 "+done+" 条）":"暂无匹配的任务记录";
+    $("historyStats").textContent=historyError?historyError:visible.length?"共 "+visible.length+" 条记录（已完成 "+done+" 条）":"暂无匹配的任务记录";
     const list=$("historyList");
     list.replaceChildren();
     if(!visible.length){
+      if(historyError){$("historyDetail").textContent="请在恢复访问后刷新。";return;}
       $("historyDetail").innerHTML='<p class="mutedNote">还没有任务记录。按 Ctrl + Shift + Space 唤起小岛开始任务。</p>';
       return;
     }
@@ -1760,24 +1767,34 @@ function settings(){
     foot.append(copyBtn,scopeTag);
     detail.append(head,title,resBox,foot);
   }
-  async function loadHistory(){
+  async function loadHistory(action="list"){
+    const version=++historyVersion;
+    $("historyClear").disabled=$("historyRefresh").disabled=true;
     $("historyCancel").hidden=true;
     $("historyClear").textContent="清空";
     try{
-      const r=await request("history",{action:"list"});
-      historyItems=Array.isArray(r?.items)?r.items:[];
-    }catch{historyItems=[];}
+      const r=await request("history",{action});
+      if(version!==historyVersion)return;
+      if(!Array.isArray(r?.items))throw Error("无法读取任务记录，请刷新。");
+      historyItems=r.items;
+      historyError="";
+      if(action==="clear")historySelected=null;
+    }catch(e){
+      if(version!==historyVersion)return;
+      historyError=(e?.message||String(e))||"无法读取任务记录，请刷新。";
+    }
+    $("historyRefresh").disabled=false;
+    $("historyClear").disabled=!!historyError||!historyItems.length;
     renderHistory();
   }
   $("historySearch").oninput=renderHistory;
-  $("historyRefresh").onclick=loadHistory;
+  $("historyRefresh").onclick=()=>loadHistory();
   $("historyCancel").onclick=()=>{$("historyCancel").hidden=true;$("historyClear").textContent="清空";};
   $("historyClear").onclick=async()=>{
     if($("historyCancel").hidden){$("historyCancel").hidden=false;$("historyClear").textContent="确认清空全部";return;}
-    try{await request("history",{action:"clear"});historyItems=[];historySelected=null;}catch{}
-    $("historyCancel").hidden=true;$("historyClear").textContent="清空";
-    renderHistory();
+    await loadHistory("clear");
   };
+  listen("storage-warning",({payload})=>{$("service").textContent=payload;});
   function setupModelHint(){
     if(!p.provider)return "请选择模型服务";
     if(p.provider==="raixis")return accountBusy?"正在同步账号…":signedIn?"":"请先登录锐识账号";

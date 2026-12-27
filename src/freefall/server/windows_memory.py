@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import json
-import os
 import re
-import tempfile
 from pathlib import Path
 
 from freefall.raixis_auth import _windows_session_bytes
+
+from . import windows_storage as storage
 
 _LIMIT = 12
 _SENSITIVE = re.compile(
@@ -60,23 +60,22 @@ class Memory:
             raise ValueError("invalid memory provider")
         self.path = Path.home() / ".stardive" / f"memory-{provider}.bin"
         self.tag = f"stardive-memory-{provider}-v1\0".encode()
-        self.enabled = True
-        self.tasks = []
-        self.preferences = []
-        if (
-            self.path.parent.is_symlink()
-            or getattr(self.path.parent, "is_junction", lambda: False)()
-            or self.path.is_symlink()
-        ):
-            raise OSError("invalid memory location")
-        if not self.path.exists():
+        with storage.locked(self.path):
+            self._reload()
+
+    def _reload(self):
+        encrypted = storage.read_existing(self.path)
+        if encrypted is None:
+            self.enabled, self.tasks, self.preferences = True, [], []
             return
-        if self.path.stat().st_size > 65536:
-            raise ValueError("invalid memory size")
-        raw = _windows_session_bytes(self.path.read_bytes(), protect=False)
+        if not encrypted:
+            raise ValueError("empty memory")
+        raw = _windows_session_bytes(encrypted, protect=False)
         if not raw.startswith(self.tag):
             raise ValueError("invalid memory tag")
         data = json.loads(raw[len(self.tag) :])
+        if not isinstance(data, dict) or not isinstance(data.get("enabled"), bool):
+            raise ValueError("invalid memory format")
         for key in ("tasks", "preferences"):
             entries = data.get(key)
             if (
@@ -91,24 +90,21 @@ class Memory:
     def snapshot(self):
         return dict(enabled=self.enabled, tasks=self.tasks, preferences=self.preferences)
 
-    def save(self):
-        # Absence means enabled. Keep an explicit opt-out even after clearing every entry.
-        if self.enabled and not self.preferences and not self.tasks:
-            self.path.unlink(missing_ok=True)
-            return
+    def _save(self):
         payload = self.tag + json.dumps(self.snapshot(), ensure_ascii=False).encode()
-        encrypted = _windows_session_bytes(payload, protect=True)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        f = tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False)
-        tmp = Path(f.name)
-        try:
-            with f:
-                f.write(encrypted)
-            os.replace(tmp, self.path)
-        finally:
-            tmp.unlink(missing_ok=True)
+        storage.replace(self.path, _windows_session_bytes(payload, protect=True))
 
     def update(self, req):
+        with storage.locked(self.path):
+            self._reload()
+            before = self.enabled, self.tasks.copy(), self.preferences.copy()
+            try:
+                return self._update(req)
+            except Exception:
+                self.enabled, self.tasks, self.preferences = before
+                raise
+
+    def _update(self, req):
         action, text = req.get("action"), req.get("text")
         if action == "read":
             return self.snapshot()
@@ -137,16 +133,25 @@ class Memory:
             self.preferences.clear()
         else:
             raise ValueError("invalid memory change")
-        self.save()
+        self._save()
         return self.snapshot()
 
     def record(self, title):
-        if not self.enabled or not (task := clean(title)):
+        if not (task := clean(title)):
             return
-        self.tasks = _recent(self.tasks, task)
-        if value := clean(preference(title)):
-            self.preferences = _recent(self.preferences, value)
-        self.save()
+        with storage.locked(self.path):
+            self._reload()
+            if not self.enabled:
+                return
+            before = self.tasks, self.preferences
+            self.tasks = _recent(self.tasks, task)
+            if value := clean(preference(title)):
+                self.preferences = _recent(self.preferences, value)
+            try:
+                self._save()
+            except Exception:
+                self.tasks, self.preferences = before
+                raise
 
     def context(self):
         if not self.enabled:

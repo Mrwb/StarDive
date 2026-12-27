@@ -2241,9 +2241,17 @@ def run(req, extra=b""):
         if provider not in ("raixis", "ark"):
             raise Failure("当前模型服务没有本机记忆。")
         try:
-            return Memory(provider).update(req)
-        except (OSError, ValueError):
-            raise Failure("未能更新本机记忆，请检查内容是否为空或包含敏感信息，以及本机存储权限。") from None
+            store = Memory(provider)
+        except PermissionError:
+            raise Failure("没有权限访问本机记忆，请检查存储权限。") from None
+        except (OSError, ValueError, RecursionError):
+            raise Failure("本机记忆读取或解密失败，已保留原文件。") from None
+        try:
+            return store.snapshot() if req.get("action") == "read" else store.update(req)
+        except (OSError, RecursionError):
+            raise Failure("本机记忆保存失败，请检查存储权限后重试。") from None
+        except ValueError:
+            raise Failure("记忆内容无效、包含敏感信息或已有变动，请刷新后重试。") from None
     if op == "version_info":
         from freefall import __version__, hotfix
 
@@ -2364,143 +2372,123 @@ def run(req, extra=b""):
 
 WINDOWS_INSTALLER_NAME = "StarDive-windows-x64.exe"
 WINDOWS_PUBLISHER = "Beijing Starixs Technology Co., Ltd"
-HISTORY_LIMIT = 60
+HISTORY_LIMIT = 200
 
 
 def _history_path():
     return Path.home() / ".stardive" / "task-history.json"
 
 
-def _acquire_history_lock(fh):
-    deadline = time.monotonic() + 2.0
-    if sys.platform == "win32":
-        import msvcrt
-
-        while True:
-            try:
-                fh.seek(0)
-                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-                return
-            except OSError:
-                if time.monotonic() >= deadline:
-                    return
-                time.sleep(0.02)
-    else:
-        import fcntl
-
-        while True:
-            try:
-                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return
-            except OSError:
-                if time.monotonic() >= deadline:
-                    return
-                time.sleep(0.02)
-
-
-def _release_history_lock(fh):
-    try:
-        if sys.platform == "win32":
-            import msvcrt
-
-            fh.seek(0)
-            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-    except OSError:
-        pass
-
-
-class _HistoryLock:
-    def __init__(self):
-        self.fh = None
-
-    def __enter__(self):
-        lock_path = _history_path().with_suffix(".lock")
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            self.fh = lock_path.open("a+b")
-            _acquire_history_lock(self.fh)
-        except OSError:
-            self.fh = None
-        return self
-
-    def __exit__(self, *_):
-        if self.fh is not None:
-            _release_history_lock(self.fh)
-            try:
-                self.fh.close()
-            except OSError:
-                pass
-            self.fh = None
+def _history_entry(item):
+    if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not isinstance(item.get("title"), str):
+        raise ValueError("invalid history entry")
+    timestamp = item.get("startedAt", 0)
+    if type(timestamp) is not int or not 0 <= timestamp < 2**64:
+        raise ValueError("invalid history timestamp")
+    return item
 
 
 def _load_history():
-    path = _history_path()
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, list) else []
-    except (OSError, ValueError):
+    from freefall.server import windows_storage as storage
+
+    raw = storage.read_existing(_history_path())
+    if raw is None:
         return []
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, list):
+        raise ValueError("invalid history")
+    return [_history_entry(item) for item in data]
 
 
 def _save_history(entries):
+    from freefall.server import windows_storage as storage
+
+    storage.replace(_history_path(), json.dumps(entries[:HISTORY_LIMIT], ensure_ascii=False, indent=2).encode())
+
+
+def _history_transaction(action, new=None):
+    from freefall.server import windows_storage as storage
+
     path = _history_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=path.parent, prefix=".task-history-", suffix=".tmp", delete=False
-        ) as fh:
-            tmp = Path(fh.name)
-            fh.write(json.dumps(entries[:HISTORY_LIMIT], ensure_ascii=False, indent=2))
-        os.replace(tmp, path)
-    finally:
-        if tmp is not None:
-            tmp.unlink(missing_ok=True)
+    with storage.locked(path):
+        items = _load_history()
+        pending = []
+        additions = []
+        seen = {item["id"] for item in items}
+        for file in path.parent.iterdir():
+            if not (file.name.startswith(".task-pending-") and file.suffix == ".json"):
+                continue
+            raw = storage.read_existing(file)
+            if raw is None:
+                raise OSError("missing pending history")
+            item = _history_entry(json.loads(raw.decode("utf-8")))
+            if item["id"] not in seen:
+                additions.append(item)
+                seen.add(item["id"])
+            pending.append(file)
+        if action == "clear" and pending:
+            raise Failure("有待恢复的任务记录，请先刷新，核对后再清空。")
+        if new is not None:
+            additions.append(new)
+        if additions:
+            # Windows only journals terminal tasks. Active/queued runs stay in the host.
+            items = sorted(additions + items, key=lambda item: item.get("startedAt", 0), reverse=True)[:HISTORY_LIMIT]
+            _save_history(items)
+        # On a failed cleanup the next transaction de-duplicates by id. Clear
+        # only after cleanup succeeds so an old journal cannot resurrect data.
+        for file in pending:
+            file.unlink()
+        if action == "clear":
+            _save_history([])
+            return []
+        return items
 
 
 def record_history_entry(req, *, status, result, started):
-    try:
-        from freefall.redact import redact
+    import uuid
 
-        title = redact(str(req.get("text") or "").strip())[:200]
-        if not title:
-            return
-        entry = dict(
-            id=f"{int(started * 1000)}-{os.getpid()}",
-            title=title,
-            status=status,
-            mode=str(req.get("mode") or "drive"),
-            provider=str(req.get("provider") or "raixis"),
-            scope=str(req.get("label") or req.get("scope") or ""),
-            result=redact(str(result or "").strip())[:600],
-            startedAt=int(started * 1000),
-            durationMs=max(0, int((time.time() - started) * 1000)),
-        )
-        with _HistoryLock():
-            items = _load_history()
-            items.insert(0, entry)
-            _save_history(items)
-    except Exception:
-        pass
+    from freefall.redact import redact
+    from freefall.server import windows_storage as storage
+
+    title = redact(str(req.get("text") or "").strip())[:200]
+    if not title:
+        return
+    entry = dict(
+        id=uuid.uuid4().hex,
+        title=title,
+        status=status,
+        mode=str(req.get("mode") or "drive"),
+        provider=str(req.get("provider") or "raixis"),
+        scope=str(req.get("label") or req.get("scope") or ""),
+        result=redact(str(result or "").strip())[:600],
+        startedAt=int(started * 1000),
+        durationMs=max(0, int((time.time() - started) * 1000)),
+    )
+    try:
+        _history_transaction("append", entry)
+    except (OSError, ValueError, RecursionError):
+        # This bridge exits after each task. Preserve only the delta for retry.
+        pending = _history_path().with_name(f".task-pending-{entry['id']}.json")
+        try:
+            storage.replace(pending, json.dumps(entry, ensure_ascii=False).encode())
+        except OSError:
+            print("StarDive: history unavailable, could not stage task", file=sys.stderr)
 
 
 def handle_history(req):
     action = req.get("action") or "list"
-    if action == "clear":
-        try:
-            with _HistoryLock():
-                _save_history([])
-        except OSError:
-            raise Failure("无法清空任务记录，请检查本机存储权限。") from None
-        return dict(items=[])
-    if action == "list":
-        with _HistoryLock():
-            return dict(items=_load_history())
-    raise Failure("不支持的任务记录操作。")
+    if action not in ("list", "clear"):
+        raise Failure("不支持的任务记录操作。")
+    try:
+        return dict(items=_history_transaction(action))
+    except PermissionError:
+        raise Failure("没有权限访问任务记录，请检查本机存储权限后刷新。") from None
+    except TimeoutError:
+        raise Failure("任务记录正在使用中，请稍后刷新。") from None
+    except (ValueError, RecursionError):
+        raise Failure("任务记录格式异常，已保留原文件。") from None
+    except OSError:
+        raise Failure("任务记录读写失败，请稍后刷新。") from None
 
 
 def _verify_windows_installer(file_path, expected_version):

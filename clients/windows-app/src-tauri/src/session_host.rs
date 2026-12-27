@@ -20,11 +20,10 @@
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::Write as _;
+use std::fs;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -51,7 +50,7 @@ use windows::Win32::Security::Cryptography::{
 
 use crate::brain_manager::{BrainFingerprint, BrainManager, BrainRuntimePaths};
 use crate::confirmation::{self, Card};
-use crate::{desktop_enum, island, journal};
+use crate::{desktop_enum, island, journal, storage};
 
 const RAIXIS_SEED: &str = "raixis:doubao-seed-2-2-turbo";
 const RAIXIS_QWEN_LIVE: &str = "raixis-realtime:qwen3.8-omni-flash-realtime";
@@ -62,15 +61,11 @@ const LIVE_STOP_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_millis(1500);
 const TASK_TIMEOUT: Duration = Duration::from_secs(150);
 const ACTION_IDLE_CONFIRM: Duration = Duration::from_millis(80);
-const HISTORY_LIMIT: usize = 60;
+const HISTORY_LIMIT: usize = 200;
 const MEMORY_ENTRY_LIMIT: usize = 12;
-const MAX_DPAPI_MEMORY_BYTES: u64 = 256 * 1024;
-const MAX_TASK_HISTORY_BYTES: u64 = 512 * 1024;
 const MAX_SPEAKER_PROFILE_BYTES: u64 = 64 * 1024;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const WINDOWS_SPEAKER_PROFILE_FILE: &str = "speaker-eres2netv2-v1.bin";
-
-static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Fail-closed hard defense ensuring `local-live` (on-device offline transcription)
 /// can NEVER enter `SessionHost::execute_live` and stream raw audio to the cloud.
@@ -777,7 +772,9 @@ fn run_session_worker(
                     ),
                 };
                 if let Ok(paths) = BrainRuntimePaths::discover_desktop() {
-                    record_task_history(&paths.service_home, &req, status_str, &result_str, started);
+                    if let Err(message) = record_task_history(&paths.service_home, &req, status_str, &result_str, started) {
+                        let _ = app.emit_to("main", "storage-warning", message);
+                    }
                 }
                 let _ = app.emit_to("main", "memory-changed", ());
                 let _ = reply.send(res);
@@ -1401,12 +1398,17 @@ fn execute_task(
     // Record completed user task into local DPAPI memory so Settings UI stays in sync.
     if let Ok(paths) = BrainRuntimePaths::discover_desktop()
         && matches!(service.provider.as_str(), "raixis" | "ark")
-        && let Ok(mut mem) = load_dpapi_memory(&paths.service_home, &service.provider)
-        && mem.record_task(&text)
     {
-        let _ = save_dpapi_memory(&paths.service_home, &service.provider, &mem);
-        if let Some(ref mut s) = *slot {
-            let _ = s.client.send_memory_set(&mem.format_context(), Some(mem.enabled), None);
+        match record_memory(&paths.service_home, &service.provider, &text) {
+            Ok(Some(mem)) => {
+                if let Some(ref mut s) = *slot {
+                    let _ = s.client.send_memory_set(&mem.format_context(), Some(mem.enabled), None);
+                }
+            }
+            Err(_) => {
+                let _ = app.emit_to("main", "storage-warning", "本机记忆未保存，请检查存储权限。");
+            }
+            Ok(None) => {}
         }
     }
 
@@ -2568,68 +2570,20 @@ fn clean_memory_text(text: &str, limit: usize) -> String {
     words.join(" ").chars().take(limit).collect()
 }
 
-fn unique_temp_path(dir: &Path, stem: &str) -> PathBuf {
-    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
-    dir.join(format!(".{stem}-{}-{seq}.tmp", std::process::id()))
+fn memory_path(home: &Path, provider: &str) -> PathBuf {
+    home.join(".stardive").join(format!("memory-{provider}.bin"))
 }
 
-fn atomic_write_file_no_symlink(dir: &Path, path: &Path, stem: &str, bytes: &[u8]) -> Result<(), String> {
-    if dir.parent().is_some_and(is_symlink_or_reparse) || is_symlink_or_reparse(dir) || is_symlink_or_reparse(path) {
-        return Err("目标路径包含符号链接，已拒绝写入".into());
-    }
-    fs::create_dir_all(dir).map_err(|_| "无法创建数据目录".to_string())?;
-    if dir.parent().is_some_and(is_symlink_or_reparse) || is_symlink_or_reparse(dir) || is_symlink_or_reparse(path) {
-        return Err("目标路径包含符号链接，已拒绝写入".into());
-    }
-    let tmp = unique_temp_path(dir, stem);
-    if is_symlink_or_reparse(&tmp) {
-        return Err("临时路径异常".into());
-    }
-    let write_res = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp)
-        .and_then(|mut f| {
-            f.write_all(bytes)?;
-            f.flush()
-        });
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp);
-        return Err("无法写入临时文件".into());
-    }
-    if is_symlink_or_reparse(path) {
-        let _ = fs::remove_file(&tmp);
-        return Err("目标路径包含符号链接，已拒绝替换".into());
-    }
-    if fs::rename(&tmp, path).is_err() {
-        if is_symlink_or_reparse(path) {
-            let _ = fs::remove_file(&tmp);
-            return Err("目标路径包含符号链接，已拒绝替换".into());
-        }
-        let _ = fs::remove_file(path);
-        if fs::rename(&tmp, path).is_err() {
-            let _ = fs::remove_file(&tmp);
-            return Err("无法替换目标文件".into());
-        }
-    }
-    Ok(())
+fn load_dpapi_memory(home: &Path, provider: &str) -> Result<LocalMemory, String> {
+    let path = memory_path(home, provider);
+    let _guard = storage::lock(&path).map_err(|_| "无法锁定本机记忆")?;
+    read_memory_locked(&path, provider)
 }
 
-fn load_dpapi_memory(service_home: &Path, provider: &str) -> Result<LocalMemory, String> {
-    let dir = service_home.join(".stardive");
-    let path = dir.join(format!("memory-{provider}.bin"));
-    if is_symlink_or_reparse(service_home) || is_symlink_or_reparse(&dir) || is_symlink_or_reparse(&path) {
-        return Err("记忆目录或文件异常".into());
-    }
-    let meta = match fs::symlink_metadata(&path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(LocalMemory::default()),
-        Err(_) => return Err("无法读取本机记忆".into()),
+fn read_memory_locked(path: &Path, provider: &str) -> Result<LocalMemory, String> {
+    let Some(bytes) = storage::read(path).map_err(|_| "无法读取本机记忆")? else {
+        return Ok(LocalMemory::default());
     };
-    if !meta.is_file() || meta.len() > MAX_DPAPI_MEMORY_BYTES {
-        return Err("本机记忆文件异常或超出大小上限".into());
-    }
-    let bytes = fs::read(&path).map_err(|_| "无法读取本机记忆".to_string())?;
     let mut raw = dpapi_unprotect(&bytes)?;
     let tag = format!("stardive-memory-{provider}-v1\0");
     let parsed = raw
@@ -2638,32 +2592,25 @@ fn load_dpapi_memory(service_home: &Path, provider: &str) -> Result<LocalMemory,
         .and_then(|body| serde_json::from_slice::<Value>(body).map_err(|_| "记忆格式异常".to_string()));
     zeroize_bytes(&mut raw);
     let val = parsed?;
-    let to_vec = |arr: &Value| -> Vec<String> {
-        arr.as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
-                    .take(MEMORY_ENTRY_LIMIT)
-                    .collect()
-            })
-            .unwrap_or_default()
+    let entries = |arr: &Value| -> Result<Vec<String>, String> {
+        let items = arr.as_array().filter(|a| a.len() <= MEMORY_ENTRY_LIMIT).ok_or("记忆列表异常")?;
+        items.iter().map(|v| v.as_str()
+            .filter(|t| !t.is_empty() && t.chars().count() <= 200)
+            .map(str::to_owned).ok_or_else(|| "记忆内容异常".to_owned())).collect()
     };
     Ok(LocalMemory {
-        enabled: val["enabled"].as_bool().unwrap_or(true),
-        tasks: to_vec(&val["tasks"]),
-        preferences: to_vec(&val["preferences"]),
+        enabled: val["enabled"].as_bool().ok_or("记忆开关异常")?,
+        tasks: entries(&val["tasks"])?,
+        preferences: entries(&val["preferences"])?,
     })
 }
 
-fn save_dpapi_memory(service_home: &Path, provider: &str, mem: &LocalMemory) -> Result<(), String> {
-    let dir = service_home.join(".stardive");
-    let path = dir.join(format!("memory-{provider}.bin"));
-    if is_symlink_or_reparse(service_home) || is_symlink_or_reparse(&dir) || is_symlink_or_reparse(&path) {
-        return Err("记忆目录或文件异常".into());
-    }
-    if mem.enabled && mem.tasks.is_empty() && mem.preferences.is_empty() {
-        let _ = fs::remove_file(&path);
-        return Ok(());
+fn record_memory(home: &Path, provider: &str, text: &str) -> Result<Option<LocalMemory>, String> {
+    let path = memory_path(home, provider);
+    let _guard = storage::lock(&path).map_err(|_| "无法锁定本机记忆")?;
+    let mut mem = read_memory_locked(&path, provider)?;
+    if !mem.record_task(text) {
+        return Ok(None);
     }
     let mut payload = format!("stardive-memory-{provider}-v1\0").into_bytes();
     let mut json_bytes = serde_json::to_vec(&json!({
@@ -2677,10 +2624,8 @@ fn save_dpapi_memory(service_home: &Path, provider: &str, mem: &LocalMemory) -> 
     let encrypted = dpapi_protect(&payload);
     zeroize_bytes(&mut payload);
     let encrypted = encrypted?;
-    if encrypted.len() as u64 > MAX_DPAPI_MEMORY_BYTES {
-        return Err("本机记忆超出大小上限".into());
-    }
-    atomic_write_file_no_symlink(&dir, &path, &format!("memory-{provider}"), &encrypted)
+    storage::replace(&path, &encrypted).map_err(|_| "无法保存本机记忆")?;
+    Ok(Some(mem))
 }
 
 // ---------------------------------------------------------------------------
@@ -2857,15 +2802,16 @@ fn fail_closed_confirm(app: &AppHandle, client: &mut Client<PrioritizedWsTranspo
     }
 }
 
-fn record_task_history(service_home: &Path, req: &Value, status: &str, result: &str, started: SystemTime) {
+fn record_task_history(service_home: &Path, req: &Value, status: &str, result: &str, started: SystemTime) -> Result<(), String> {
     let title = req["text"].as_str().unwrap_or("").trim();
     if title.is_empty() {
-        return;
+        return Ok(());
     }
     let started_ms = started.duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
     let duration_ms = started.elapsed().unwrap_or_default().as_millis() as u64;
+    let id = format!("{:?}", windows::core::GUID::new().map_err(|_| "无法生成任务记录编号")?);
     let entry = json!({
-        "id": format!("{started_ms}-{}", std::process::id()),
+        "id": id,
         "title": title.chars().take(200).collect::<String>(),
         "status": status,
         "mode": req["mode"].as_str().unwrap_or("drive"),
@@ -2876,24 +2822,55 @@ fn record_task_history(service_home: &Path, req: &Value, status: &str, result: &
         "durationMs": duration_ms,
     });
     let dir = service_home.join(".stardive");
+    if append_history(&dir, &entry).is_err() {
+        let pending = dir.join(format!(".task-pending-{id}.json"));
+        storage::replace(&pending, &serde_json::to_vec(&entry).map_err(|_| "无法编码任务记录")?)
+            .map_err(|_| "任务记录未保存，请检查存储权限。")?;
+        return Err("任务记录已暂存，恢复访问后刷新任务记录即可合并。".into());
+    }
+    Ok(())
+}
+
+fn append_history(dir: &Path, entry: &Value) -> std::io::Result<()> {
+    use std::io::ErrorKind::InvalidData;
     let path = dir.join("task-history.json");
-    if is_symlink_or_reparse(service_home) || is_symlink_or_reparse(&dir) || is_symlink_or_reparse(&path) {
-        return;
-    }
-    let mut items: Vec<Value> = match fs::symlink_metadata(&path) {
-        Ok(meta) if meta.is_file() && meta.len() <= MAX_TASK_HISTORY_BYTES => fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default(),
-        _ => Vec::new(),
+    let _guard = storage::lock(&path)?;
+    let mut items: Vec<Value> = match storage::read(&path)? {
+        None => Vec::new(),
+        Some(bytes) => serde_json::from_slice(&bytes)?,
     };
-    items.insert(0, entry);
-    items.truncate(HISTORY_LIMIT);
-    if let Ok(bytes) = serde_json::to_vec_pretty(&items)
-        && bytes.len() as u64 <= MAX_TASK_HISTORY_BYTES
-    {
-        let _ = atomic_write_file_no_symlink(&dir, &path, "task-history", &bytes);
+    let valid = |item: &Value| item["id"].is_string() && item["title"].is_string()
+        && (item.get("startedAt").is_none() || item["startedAt"].is_u64());
+    if !items.iter().all(valid) {
+        return Err(InvalidData.into());
     }
+    let mut pending = Vec::new();
+    for file in fs::read_dir(dir)? {
+        let file = file?;
+        let name = file.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(".task-pending-") && name.ends_with(".json") {
+            let file = file.path();
+            let item: Value = serde_json::from_slice(&storage::read(&file)?.ok_or(InvalidData)?)?;
+            if !valid(&item) {
+                return Err(InvalidData.into());
+            }
+            if !items.iter().any(|old| old["id"] == item["id"]) {
+                items.push(item);
+            }
+            pending.push(file);
+        }
+    }
+    // Only terminal tasks are persisted. Current active/queued tasks live in the host.
+    items.insert(0, entry.clone());
+    items.sort_by_key(|item| std::cmp::Reverse(item["startedAt"].as_u64().unwrap_or(0)));
+    items.truncate(HISTORY_LIMIT);
+    storage::replace(&path, &serde_json::to_vec_pretty(&items)?)?;
+    for file in pending {
+        // If cleanup fails, id-based merging will ignore duplicates next time.
+        let _ = fs::remove_file(file);
+    }
+    Ok(())
 }
 
 fn clean_options(raw: Option<&[String]>) -> Vec<String> {
@@ -3275,14 +3252,43 @@ mod tests {
         let protected_empty = dpapi_protect(&[]).unwrap();
         assert!(dpapi_unprotect(&protected_empty).unwrap().is_empty());
 
-        // Oversized memory file is rejected cleanly.
-        let temp = std::env::temp_dir().join(format!("stardive-sh-mem-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&temp);
-        fs::create_dir_all(temp.join(".stardive")).unwrap();
-        let huge = vec![0u8; MAX_DPAPI_MEMORY_BYTES as usize + 16];
-        fs::write(temp.join(".stardive").join("memory-ark.bin"), huge).unwrap();
-        assert!(load_dpapi_memory(&temp, "ark").is_err());
-        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn private_storage_round_trip_and_failed_replacement() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let home = std::env::temp_dir().join(format!("storage-{:?}", windows::core::GUID::new().unwrap()));
+        fs::create_dir(&home).unwrap();
+        let dir = home.join(".stardive");
+        record_memory(&home, "ark", "first").unwrap();
+        let path = memory_path(&home, "ark");
+        let old = fs::read(&path).unwrap();
+        let hold = fs::File::options().read(true).share_mode(1).open(&path).unwrap();
+        assert!(record_memory(&home, "ark", "second").is_err());
+        assert_eq!(fs::read(&path).unwrap(), old);
+        drop(hold);
+        assert_eq!(load_dpapi_memory(&home, "ark").unwrap().tasks, ["first"]);
+        let corrupt = dpapi_protect(b"stardive-memory-ark-v1\0{}").unwrap();
+        fs::write(&path, &corrupt).unwrap();
+        assert!(record_memory(&home, "ark", "third").is_err());
+        assert_eq!(fs::read(&path).unwrap(), corrupt);
+        let history = dir.join("task-history.json");
+        let old: Vec<_> = (0..50).map(|i| json!({"id":i.to_string(),"title":"old","startedAt":i})).collect();
+        let bytes = serde_json::to_vec(&old).unwrap();
+        fs::write(&history, &bytes).unwrap();
+        let hold = fs::File::options().read(true).share_mode(0).open(&history).unwrap();
+        let record = || record_task_history(&home, &json!({"text":"new"}), "done", "ok", SystemTime::now());
+        assert!(record().is_err());
+        drop(hold);
+        assert_eq!(fs::read(&history).unwrap(), bytes);
+        record().unwrap();
+        let items: Vec<Value> = serde_json::from_slice(&fs::read(&history).unwrap()).unwrap();
+        assert_eq!(items.len(), 52);
+        assert!(old.iter().all(|item| items.contains(item)));
+        fs::write(&history, b"{}").unwrap();
+        assert!(record().is_err());
+        assert_eq!(fs::read(&history).unwrap(), b"{}");
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

@@ -6,6 +6,7 @@ mod desktop_enum;
 mod island;
 mod journal;
 mod session_host;
+mod storage;
 mod voice_shortcut;
 
 use freefall_windows::draw as native_draw;

@@ -80,6 +80,7 @@ const assets=path.resolve(__dirname,"../ui");
         if(req.action==="toggle")state.enabled=req.enabled;
         return {...state,modelReady:window.modelReady};
       }
+      if(window.denyStorage&&["memory","history"].includes(req.op))throw Error("没有权限访问");
       if(req.op==="memory"){
         const m=window.memory??={enabled:true,tasks:["测试任务"],preferences:[]};
         if(req.action==="toggle")m.enabled=req.enabled;
@@ -633,6 +634,16 @@ const assets=path.resolve(__dirname,"../ui");
   await page.click("#memoryClear");
   await page.click("#memoryCancel");
   assert.match(await page.innerText("#memoryList"),/测试任务/);
+  await page.evaluate(()=>{window.denyStorage=true;});
+  await page.click("#memoryOn");
+  await page.waitForSelector("#memoryRetry:visible");
+  assert.equal(await page.isChecked("#memoryOn"),true);
+  assert.match(await page.innerText("#memoryNote"),/没有权限/);
+  assert.match(await page.innerText("#memoryList"),/测试任务/);
+  assert.equal(await page.isDisabled("#memoryClear"),true);
+  await page.evaluate(()=>{window.denyStorage=false;});
+  await page.click("#memoryRetry");
+  await page.waitForSelector("#memoryOn:enabled");
   await page.click("#memoryClear");
   await page.click("#memoryClear");
   assert.match(await page.innerText("#memoryList"),/还没有/);
@@ -902,7 +913,19 @@ const assets=path.resolve(__dirname,"../ui");
     if(tab)await page.click("#tabs button:last-child");
     if(group===2&&!tab)await page.waitForSelector("#memoryOn:enabled");
     if(group===3)await page.waitForSelector("#feedbackQrStatus:not(:empty)");
-    if(group===4)await page.waitForSelector(".historyItem");
+    if(group===4){
+      await page.waitForSelector(".historyItem");
+      const old=await page.innerText("#historyList");
+      await page.evaluate(()=>{window.denyStorage=true;});
+      await page.click("#historyRefresh");
+      await page.waitForFunction(()=>document.querySelector("#historyStats").textContent.includes("没有权限"));
+      assert.equal(await page.innerText("#historyList"),old);
+      assert.equal(await page.isDisabled("#historyClear"),true);
+      await snap("history-denied");
+      await page.evaluate(()=>{window.denyStorage=false;});
+      await page.click("#historyRefresh");
+      await page.waitForSelector("#historyClear:enabled");
+    }
     await page.evaluate(()=>document.querySelector("article").scrollTop=0);
     await snap("page-"+name);
     const extra=await page.evaluate(()=>{const a=document.querySelector("article");return a.scrollHeight-a.clientHeight;});
