@@ -2703,9 +2703,11 @@ function island(){
         cursor=Math.max(cursor,ctx.currentTime+.025);s.start(cursor);cursor+=buffer.duration;
       }
     }
-    live=call;state(true);panel("clear");stopSpeech();
-    voiceSignal("loading");say("正在加载语音",destination(p));
+    live=call;
     try{
+      if(!state(true)){say("通话未开始","无法保存任务状态，请稍后重试。","failure_visible");return;}
+      panel("clear");stopSpeech();
+      voiceSignal("loading");say("正在加载语音",destination(p));
       if(!await attachMicCapture())return;
       unlisten=await listen("live",receive);
       if(!current())return;
@@ -2729,7 +2731,7 @@ function island(){
     }
     finally{
       close(true);
-      if(submitted)localStorage.setItem("raixisBalanceRefresh",String(Date.now()));
+      if(submitted)notifyBalance();
     }
   }
   addEventListener("storage",e=>{
@@ -2759,14 +2761,26 @@ function island(){
   function publishActivity(){
     const active=busy||!!recording;
     Promise.resolve(invoke("island_activity",{active})).catch(()=>{});
-    localStorage.setItem("state",active?"处理中":"待命");
+    // Settings also read this flag. Do not start a new stage on failure, but always finish cleanup.
+    try{localStorage.setItem("state",active?"处理中":"待命");return true;}
+    catch{return false;}
+  }
+  function notifyBalance(){
+    try{localStorage.setItem("raixisBalanceRefresh",String(Date.now()));}catch{}
   }
   function state(value){
     if(busy!==value)resetEscape();
     // Ignore progress from a stopped request while it still owns the busy state.
     progressGeneration=value?generation:null;
     busy=value;$("mic").disabled=busy&&!live?.connected;$("keyboard").disabled=busy;
-    publishActivity();
+    return publishActivity();
+  }
+  function taskNotSubmitted(text){
+    journalId="";
+    edit(false);
+    if(!input.value.trim())input.value=text;
+    say("指令未提交",input.value.trim()===text?"内容已保留，请稍后重试。":"请稍后重试。","failure_visible");
+    return false;
   }
   function openInput(){
     if(busy||recording)return;
@@ -2785,9 +2799,10 @@ function island(){
     const gen=++generation;
     clearChoices();
     stopSpeech();input.blur?.();
-    state(true);edit(false);say("正在准备",p.label);panel("clear");
     let submitted=false;
     try{
+      if(!state(true))return taskNotSubmitted(cleaned);
+      edit(false);say("正在准备",p.label);panel("clear");
       startLog("submitted",originDraftId||draftId);draftId="";
       const model=effectiveModel(p), baseUrl=effectiveBaseUrl(p);
       const taskReq={...p,text:cleaned,journalId,...(model?{model}:{}),...(baseUrl?{baseUrl}:{})};
@@ -2803,6 +2818,7 @@ function island(){
       });
       return true;
     }catch(e){
+      if(!submitted)return taskNotSubmitted(cleaned);
       const note=String(e);
       if(gen===generation && note.startsWith("已尝试提交")){
         if(clearInput)input.value="";
@@ -2814,7 +2830,7 @@ function island(){
     }
     finally{
       state(false);
-      if(submitted&&p.provider==="raixis")localStorage.setItem("raixisBalanceRefresh",String(Date.now()));
+      if(submitted&&p.provider==="raixis")notifyBalance();
     }
   }
   async function send(event){
@@ -2935,14 +2951,22 @@ function island(){
       take.cancel();
       say("录音中断","未提交指令，请检查麦克风后重试。");
     }
-    recording=take;publishActivity();
+    recording=take;
+    if(!publishActivity()){
+      release();journalId="";
+      say("录音未开始","无法保存任务状态，请稍后重试。","failure_visible");
+      return;
+    }
     function release(){
-      if(recording!==take)return;
-      recording=null;publishActivity();clearTimeout(timer);
+      if(recording!==take)return false;
+      recording=null;
+      const published=publishActivity();
+      clearTimeout(timer);
       track?.removeEventListener("ended",interrupted);
       if(signal)signal.close();else voiceSignal("idle");
       stream?.getTracks().forEach(t=>t.stop());
       $("mic").classList.remove("recording");
+      return published;
     }
     try{
       voiceSignal("loading");say("正在加载语音","正在连接麦克风");
@@ -2958,13 +2982,16 @@ function island(){
         if(recording!==take)return;
         // An error or source loss can still deliver a decodable final chunk and stop.
         if(!finishing||track.readyState!=="live"||!parts.length)return interrupted();
-        stamp("recording_stop");release();
+        stamp("recording_stop");
+        const released=release();
         if(gen!==generation)return;
+        if(!released){say("录音未转写","无法保存任务状态，请稍后重新录音。","failure_visible");return;}
         const {speech,speechLanguage,asrModel}=recordingPrefs;
         if(speech!==prefs().speech||asrModel!==prefs().asrModel){say("语音设置已变化","请重新录音");return;}
-        state(true);say("语音转写",speech==="raixis"?"正在识别语音":"正在本机识别");
-        let spokenText="", spokenDraftId="";
+        let spokenText="", spokenDraftId="",idlePublished=false;
         try{
+          if(!state(true)){say("录音未转写","无法保存任务状态，请稍后重新录音。","failure_visible");return;}
+          say("语音转写",speech==="raixis"?"正在识别语音":"正在本机识别");
           const ctx=new OfflineAudioContext(1,1,24000);
           const data=await ctx.decodeAudioData(await new Blob(parts).arrayBuffer());
           const pcm=Int16Array.from(data.getChannelData(0).subarray(0,720000),v=>Math.max(-1,Math.min(1,v))*32767);
@@ -2978,8 +3005,9 @@ function island(){
             if(spokenText)say("正在执行",spokenText,"transcript_visible");
           }
         }catch(e){if(gen===generation)say("转写失败",String(e));}
-        finally{state(false);}
+        finally{idlePublished=state(false);}
         if(gen!==generation||!spokenText)return;
+        if(!idlePublished)return taskNotSubmitted(spokenText);
         const currentPrefs=prefs();
         if(["scope","target","provider","ollamaModel","mode","confirmRisky"].some(k=>recordingPrefs[k]!==currentPrefs[k])
           || effectiveModel(recordingPrefs)!==effectiveModel(currentPrefs) || effectiveBaseUrl(recordingPrefs)!==effectiveBaseUrl(currentPrefs)){

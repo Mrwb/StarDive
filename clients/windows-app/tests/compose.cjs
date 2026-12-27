@@ -3,7 +3,7 @@ const {readFileSync}=require("node:fs");
 const vm=require("node:vm");
 const assert=require("node:assert/strict");
 const src=readFileSync(require.resolve("../ui/app.js"),"utf8");
-function island(prefs,reply,official=true,media={}){
+function island(prefs,reply,official=true,media={},setItem=()=>{}){
   const events={}, ids={}, tasks=[], focusCalls=[], panels=[];
   const getElementById=id=>id==="settings"?null:(ids[id]??={
     value:"",firstElementChild:{},lastElementChild:{},focus(){},closest(){return {dataset:{}};},
@@ -25,7 +25,7 @@ function island(prefs,reply,official=true,media={}){
   vm.runInNewContext(src,{
     crypto:require("node:crypto"),requestAnimationFrame(){},setTimeout(){},clearTimeout(){},
     window:{__TAURI__:tauri},document:{getElementById},addEventListener(name,fn){events[name]=fn;},...media,
-    localStorage:{getItem:key=>key===(official?"prefs":"prefs-oss")?JSON.stringify(prefs):null,setItem(){}}
+    localStorage:{getItem:key=>key===(official?"prefs":"prefs-oss")?JSON.stringify(prefs):null,setItem}
   });
   return {events,ids,tasks,focusCalls,panels};
 }
@@ -203,6 +203,34 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.equal(ids.caption.lastElementChild.textContent,note.slice(4));
     assert.equal(tasks.length,1);
   }
+  // A failed busy notification must not leave a task waiting for a reply that can never arrive.
+  {
+    let fail="start",finish;
+    const {ids,tasks,events}=island(p,()=>new Promise(resolve=>{finish=resolve;}),true,{},(key,value)=>{
+      if(fail==="end"||(fail==="start"&&key==="state"&&value==="处理中"))throw new Error("storage unavailable");
+    });
+    ids.keyboard.onclick();
+    ids.prompt.value="保留本次指令";
+    await ids.keyboard.onclick({isTrusted:true});
+    assert.equal(tasks.length,0);
+    assert.equal(ids.caption.firstElementChild.textContent,"指令未提交");
+    assert.equal(ids.keyboard.disabled,false);
+    assert.equal(ids.mic.disabled,false);
+    fail="";
+    events.input({});
+    assert.equal(ids.prompt.value,"保留本次指令");
+    const retry=ids.keyboard.onclick({isTrusted:true});
+    assert.equal(tasks.length,1);
+    assert.equal(tasks[0].text,"保留本次指令");
+    events.cancel();
+    assert.equal(ids.keyboard.disabled,true);
+    fail="end";
+    finish({text:"迟到回执"});
+    await retry;
+    assert.equal(ids.caption.firstElementChild.textContent,"已停止");
+    assert.equal(ids.keyboard.disabled,false);
+    assert.equal(ids.prompt.value,"保留本次指令");
+  }
   // Resolve microphone acquisition explicitly. A cancelled request may still
   // return a live track after the next recording has started.
   const pending=[], started=[];
@@ -271,6 +299,48 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
   assert.equal(sample.tasks[1].text,"样例");
   assert.equal(sample.ids.prompt.hidden,true,"voice dictation executes directly without pausing in the text editor");
   console.log("PASS pending microphone cancellation, stale permission result and direct voice execution");
+
+  // Never advance to a new stage when its activity notice cannot be stored.
+  function failStage(stage,active){
+    let count=0;
+    return (key,value)=>{
+      if(key!=="state")return;
+      const busy=value==="处理中";
+      if(busy)count++;
+      if(stage===count&&busy===active)throw new Error("storage unavailable");
+    };
+  }
+  {
+    let opens=0;
+    const live=island(p,null,true,{AudioContext:class{constructor(){opens++;}}},failStage(1,true));
+    await live.ids.mic.onclick({isTrusted:true});
+    assert.equal(opens,0);
+    assert.equal(live.tasks.length,0);
+    assert.equal(live.ids.caption.firstElementChild.textContent,"通话未开始");
+    live.events.input({});
+    assert.equal(live.ids.prompt.hidden,false);
+  }
+  for(const [stage,active,expected] of [
+    [1,true,"录音未开始"],[1,false,"录音未转写"],[2,true,"录音未转写"],
+    [2,false,"指令未提交"],[3,true,"指令未提交"]
+  ]){
+    let opens=0;
+    const stream=microphone();
+    const fake={...media,navigator:{mediaDevices:{getUserMedia:async()=>{opens++;return stream;}}}};
+    const take=island({...p,speech:"local"},async()=>({text:"合成转写"}),false,fake,failStage(stage,active));
+    await take.ids.mic.onclick({isTrusted:true});
+    assert.equal(opens,stage===1&&active?0:1);
+    if(opens){
+      await take.ids.mic.onclick({isTrusted:true});
+      await started.at(-1).stopped;
+      assert.equal(stream.track.readyState,"ended");
+    }
+    assert.equal(take.ids.caption.firstElementChild.textContent,expected);
+    assert.deepEqual(take.tasks.map(t=>t.op),expected==="指令未提交"?["voice"]:[]);
+    take.events.input({});
+    assert.equal(take.ids.prompt.hidden,false);
+    if(expected==="指令未提交")assert.equal(take.ids.prompt.value,"合成转写");
+  }
   // A failed recorder can still deliver a decodable last chunk and stop.
   for(const reason of ["error","ended","automatic","error-during-stop","ended-during-stop","empty"]){
     const opening=click(), mic=microphone();
