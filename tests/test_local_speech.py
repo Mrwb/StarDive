@@ -437,6 +437,54 @@ def test_without_the_extra_install_says_so_and_installs_nothing(files, no_extra,
     assert out.startswith("error On-device speech is not part of this brain") and "make app" in out
 
 
+@pytest.mark.parametrize("queued_spec", [SPEC, "qwen3-asr:1.7b"])
+def test_cancelled_local_transcription_waiting_for_the_model_does_no_work(monkeypatch, queued_spec):
+    async def run():
+        loop = asyncio.get_running_loop()
+        queued, finished = asyncio.Event(), asyncio.Event()
+        release = Event()
+        calls = []
+
+        class BusyModelLock:
+            def __enter__(self):
+                loop.call_soon_threadsafe(queued.set)
+                assert release.wait(timeout=5)
+
+            def __exit__(self, exc_type, *_):
+                if exc_type is not None:
+                    calls.append(exc_type)
+                loop.call_soon_threadsafe(finished.set)
+
+        def recognize(pcm, rate, language):
+            calls.append((pcm, rate, language))
+            return "ready"
+
+        def unexpected_check(spec):
+            calls.append(("check", spec))
+            return "unexpected model switch"
+
+        monkeypatch.setattr(local_speech, "problem", unexpected_check)
+        monkeypatch.setattr(local_speech, "_lock", BusyModelLock())
+        monkeypatch.setattr(local_speech, "_model", SimpleNamespace(spec=SPEC, transcribe=recognize))
+        stt = local_speech.LocalTranscription(SPEC, "en")
+        audio = bytes(3200)
+        pending = stt if queued_spec == SPEC else local_speech.LocalTranscription(queued_spec)
+        task = asyncio.create_task(pending.transcribe(audio, 16000))
+        try:
+            await asyncio.wait_for(queued.wait(), timeout=3)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            release.set()
+        await asyncio.wait_for(finished.wait(), timeout=3)
+        assert not calls
+        assert await stt.transcribe(audio, 16000) == "ready"
+        assert calls == [(audio, 16000, "en")]
+
+    asyncio.run(run())
+
+
 def test_preload_checks_the_runtime_in_the_background(monkeypatch):
     from threading import Event, current_thread
     from types import SimpleNamespace
