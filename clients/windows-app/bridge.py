@@ -1872,15 +1872,11 @@ class Task:
             if (
                 not island
                 or route[0] != "raixis"
-                or route[1] not in ("raixis-live", "local-live")
+                or route[1] != "raixis-live"
                 or req.get("mode") not in ("drive", "background")
                 or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", str(req.get("stream")))
             ):
                 raise Failure("StarDive 仅支持通过锐识网关使用连续语音，请从小岛使用前台或后台模式。")
-            if is_official_build() and route[1] != "raixis-live":
-                raise Failure("官方发行版仅支持星图锐识实时语音。")
-            if req["speech"] == "local-live":
-                local_model(req)
             self.live_id = req["stream"]
             self.reply_voice = False
             req = dict(req, provider="raixis", text="Raixis-Live")
@@ -2018,8 +2014,6 @@ class Task:
             if speaker == "saved" and not default_windows_profile_path().is_file():
                 raise Failure("请先在语音设置里录入声纹，或改为仅本次通话。")
             env["STARDIVE_SPEAKER"] = speaker
-            if req.get("speech") == "local-live":
-                env["STARDIVE_WINDOWS_ASR"] = local_model(req)
         options = dict(creationflags=sp.CREATE_NO_WINDOW, stdout=sp.PIPE, stdin=sp.PIPE, stderr=sp.DEVNULL)
         emit("status", text="正在连接本机服务")
         previous = None
@@ -3287,12 +3281,9 @@ if __name__ == "__main__":
             private_row(
                 dict(
                     event="route",
-                    speech=route
-                    if route in ("local", "local-live", "whisper-local", "raixis", "raixis-live")
-                    else None,
+                    speech=route if route in ("local", "whisper-local", "raixis", "raixis-live") else None,
                     model=model
-                    if route in ("local", "local-live")
-                    and model in ("sensevoice:small", "qwen3-asr:0.6b", "qwen3-asr:1.7b")
+                    if route == "local" and model in ("sensevoice:small", "qwen3-asr:0.6b", "qwen3-asr:1.7b")
                     else None,
                 )
             )

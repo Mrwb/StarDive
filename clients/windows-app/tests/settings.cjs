@@ -449,6 +449,15 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.selectOption("#speaker","session");
   assert.match(await page.innerText("#speakerHint"),/通话结束即清除/);
   await snap("speaker-session");
+  await page.evaluate(()=>{window.modelReady=false;window.finishModel=null;});
+  await page.click("#tabs button:first-child");
+  await page.click("#tabs button:last-child");
+  await page.click("#sessionModel",{timeout:4000});
+  await page.waitForFunction(()=>!!window.finishModel);
+  await page.evaluate(()=>window.finishModel());
+  await page.waitForSelector("#sessionModel",{state:"hidden"});
+  assert.equal(await page.evaluate(()=>owner.enrolled),false);
+  assert.equal(await page.inputValue("#speaker"),"session");
   assert.equal(await page.isVisible("#personalVoice"),true);
   assert.equal(await page.locator("#speakerSetup").count(),0);
   await page.selectOption("#speaker","saved");
@@ -491,7 +500,7 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   await page.click("#vwStart");
   assert.equal(await page.isChecked("#ownerOnly"),true);
   assert.equal(await page.inputValue("#speaker"),"saved");
-  assert.equal(await page.evaluate(()=>Number(sessionStorage.prepareCount)),2,"no new download after the initial failure and retry");
+  assert.equal(await page.evaluate(()=>Number(sessionStorage.prepareCount)),3,"saved enrollment reuses the model downloaded for session lock");
   await snap("voice-profile");
   await page.click("#voiceRecord");
   await page.click("#vwCancel");

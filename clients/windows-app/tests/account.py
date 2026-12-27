@@ -85,7 +85,7 @@ class AccountTests(unittest.TestCase):
                 patch.dict(os.environ, STARDIVE_ISLAND_INPUT="1", STARDIVE_DESKTOP_UI="1"),
                 patch.object(bridge.threading, "Thread"),
             ):
-                with self.assertRaisesRegex(bridge.Failure, "官方发行版仅支持星图锐识实时语音"):
+                with self.assertRaisesRegex(bridge.Failure, "仅支持通过锐识网关使用连续语音"):
                     bridge.Task().run(
                         dict(
                             op="live",

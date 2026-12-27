@@ -258,6 +258,8 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
   await click();
   await started[1].stopped;
   assert.deepEqual(sample.tasks.map(t=>t.op),["voice","task"]);
+  assert.equal(sample.tasks[0].speech,"local");
+  assert.equal(sample.tasks[0].asrModel,"sensevoice:small");
   assert.equal(sample.tasks[1].text,"样例");
   assert.equal(sample.ids.prompt.hidden,true,"voice dictation executes directly without pausing in the text editor");
   console.log("PASS pending microphone cancellation, stale permission result and direct voice execution");

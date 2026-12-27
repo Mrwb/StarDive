@@ -600,6 +600,7 @@ function voiceProfile(hooks={}){
     openWizard,
     setEnabled,
     isEnabled,
+    prepare:()=>change("prepare"),
     modelReady:()=>status.modelReady,
     hasSpeaker:isEnrolled,
     stop:reset,
@@ -784,6 +785,7 @@ function settings(){
   const needsRepair=()=>profileState?.loaded&&!profileState.enrolled&&
     (profileState.migrated||profileState.broken);
   function renderSpeakerHint(){
+    $("sessionModel").hidden=p.speaker!=="session"||profileState?.modelReady!==false;
     $("speakerHint").textContent=profileState?.loaded&&!profileState.enrolled&&p.speaker==="saved"?
       (needsRepair()?"当前声纹不可用，请重新录制。":"请先录制个人声纹。"):{
       session:"请先独自说一句完整指令。仅识别首位说话人，通话结束即清除。",
@@ -849,6 +851,12 @@ function settings(){
     },
   });
   const calibration=micCalibration(p,voiceCtrl);
+  $("sessionModel").onclick=async e=>{
+    if(!e.isTrusted)return;
+    $("sessionModel").disabled=true;
+    try{await voiceCtrl.prepare();}
+    finally{$("sessionModel").disabled=false;renderSpeakerHint();}
+  };
   let deviceVersion=0;
   async function listInputs(){
     const version=++deviceVersion, box=$("micDevice");
@@ -2557,6 +2565,7 @@ function island(){
   }
   let live=null;
   async function liveCall(p){
+    if(!continuous(p)||p.provider!=="raixis")return;
     edit(false);
     let gateway=true;
     if(!continuous(p)||p.provider!=="raixis"){
@@ -2944,8 +2953,6 @@ function island(){
         const s=ctx.createBufferSource();s.buffer=buffer;s.connect(ctx.destination);sources.add(s);
         s.onended=()=>{
           sources.delete(s);s.disconnect();
-          if(m.last&&current()&&connected&&ctx.state==="running")
-            invoke("voice_played",{stream:id}).catch(()=>{});
         };
         cursor=Math.max(cursor,ctx.currentTime+.025);s.start(cursor);cursor+=buffer.duration;
       }
@@ -3186,7 +3193,9 @@ function island(){
           let s="";const bytes=new Uint8Array(pcm.buffer);
           for(let i=0;i<bytes.length;i+=4096)s+=String.fromCharCode(...bytes.subarray(i,i+4096));
           if(gen!==generation)return;
-          const answer=await request("voice",{pcm:btoa(s),speech,speechLanguage,asrModel,journalId});
+          const model=effectiveModel(recordingPrefs),baseUrl=effectiveBaseUrl(recordingPrefs);
+          const answer=await request("voice",{...recordingPrefs,pcm:btoa(s),speech,speechLanguage,asrModel,journalId,
+            ...(model?{model}:{}),...(baseUrl?{baseUrl}:{})});
           if(gen===generation){
             spokenText=String(answer?.text||"").trim();
             spokenDraftId=journalId;
@@ -3196,7 +3205,7 @@ function island(){
         finally{state(false);}
         if(gen!==generation||!spokenText)return;
         const currentPrefs=prefs();
-        if(["scope","target","provider","ollamaModel","mode","confirmRisky"].some(k=>recordingPrefs[k]!==currentPrefs[k])
+        if(["scope","target","provider","ollamaModel","mode","confirmRisky","speech","asrModel","speechLanguage"].some(k=>recordingPrefs[k]!==currentPrefs[k])
           || effectiveModel(recordingPrefs)!==effectiveModel(currentPrefs) || effectiveBaseUrl(recordingPrefs)!==effectiveBaseUrl(currentPrefs)){
           input.value=spokenText;
           say("设置已变化","指令已保留，请确认后再试");
