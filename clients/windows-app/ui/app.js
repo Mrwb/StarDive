@@ -1322,10 +1322,25 @@ function settings(){
     if(!$("memoryOn").closest("section").hidden)memoryAction("read");
   });
   const buttons=["login","whoami","logout","recharge"].map($);
-  let accountBusy=false;
+  let accountBusy=false,lowCredits=false;
+  const balanceRefresh=$("balanceRefresh"),balanceError=$("balanceError");
+  async function recharge(){
+    try{await request("recharge");}
+    catch(e){
+      $("accountNote").textContent=String(e);
+      if(lowCredits){
+        balanceError.textContent="未能打开充值页，请稍后重试。";
+        balanceError.hidden=false;
+      }
+    }
+  }
   async function accountAction(op){
     if(accountBusy)return;
     accountBusy=true;
+    balanceRefresh.disabled=true;
+    balanceRefresh.textContent="刷新中…";
+    balanceError.hidden=true;
+    $("accountBannerAction").disabled=true;
     syncSetup();
     $("cancelLogin").hidden=op!=="login";
     buttons.forEach(x=>x.disabled=true);
@@ -1333,6 +1348,8 @@ function settings(){
     try{
       const a=await request(op);
       signedIn=a.signed===true;
+      lowCredits=signedIn&&(a.debt>0||a.credits<=0);
+      balanceRefresh.hidden=!official||!lowCredits;
       $("accountDescription").hidden=signedIn;
       $("accountBadge").textContent=a.signed?"已登录":a.expired?"已过期":"未登录";
       $("accountEmail").hidden=!a.signed||!a.email||a.email===a.name;
@@ -1362,16 +1379,20 @@ function settings(){
         $("accountBannerText").textContent=a.expired?"锐识账号登录已过期，请重新登录":"未登录锐识账号";
         $("accountBannerAction").textContent="立即登录";
         $("accountBannerAction").onclick=()=>{page(2);accountAction("login");};
-      }else if(official&&(a.debt>0||a.credits<=0)){
+      }else if(official&&lowCredits){
         $("accountBanner").hidden=false;
         $("accountBannerText").textContent=a.debt>0?a.name+" · 欠费 "+a.debt+" 积分":a.name+" · 积分余额不足";
         $("accountBannerAction").textContent="立即充值";
-        $("accountBannerAction").onclick=()=>request("recharge").catch(e=>{$("accountNote").textContent=String(e);});
+        $("accountBannerAction").onclick=recharge;
       }else{
         $("accountBanner").hidden=true;
       }
     }catch(e){
-      if(op==="whoami"){
+      if(op==="whoami"&&lowCredits){
+        // Keep the last known balance until the server confirms recovery or sign-out.
+        balanceError.textContent="刷新失败，显示上次余额。请检查网络后重试。";
+        balanceError.hidden=false;
+      }else if(op==="whoami"){
         signedIn=false;
         $("accountBadge").textContent="未同步";
         $("accountEmail").hidden=$("recharge").hidden=true;
@@ -1383,6 +1404,9 @@ function settings(){
       $("accountNote").textContent=String(e);
     }finally{
       accountBusy=false;
+      balanceRefresh.disabled=false;
+      balanceRefresh.textContent="刷新余额";
+      $("accountBannerAction").disabled=false;
       $("cancelLogin").hidden=true;
       buttons.forEach(x=>x.disabled=false);
       if(op==="login"&&signedIn)loginPending=true;
@@ -1392,9 +1416,11 @@ function settings(){
     }
   }
   buttons.filter(b=>b.id!=="recharge").forEach(b=>b.onclick=()=>accountAction(b.id));
-  $("recharge").onclick=async()=>{
-    try{await request("recharge");}catch(e){$("accountNote").textContent=String(e);}
-  };
+  $("recharge").onclick=recharge;
+  balanceRefresh.onclick=()=>accountAction("whoami");
+  window.addEventListener("focus",()=>{
+    if(lowCredits&&p.provider==="raixis")accountAction("whoami");
+  });
   $("cancelLogin").onclick=()=>panel("cancel-login");
   addEventListener("storage",e=>{if(e.key==="raixisBalanceRefresh"&&p.provider==="raixis")accountAction("whoami");});
   // Keys are submitted only to the native settings channel. Never store them in preferences or task requests.
