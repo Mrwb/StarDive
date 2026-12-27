@@ -931,6 +931,7 @@ import Testing
         c.bound = ProcessIdentity.of(getpid())
         c.display = SecureFieldMaskTests.area
         c.fullDisplay = SecureFieldMaskTests.area
+        c.displays = { [SecureFieldMaskTests.area] }
         c.secureFields = { _ in .mask([]) }
         var windows: [(x: Double, y: Double, w: Double, h: Double)] = [(-230, 50, 40, 30)]
         c.appWindows = { _ in windows }
@@ -951,7 +952,7 @@ import Testing
             now = 1.00
             c.quietTick()
         }
-        #expect(snapCallbacks.count == 1)
+        try #require(snapCallbacks.count == 1)
 
         // Newer complete frame arrives at 1.02 -> deferred recapture intent.
         windows = [(-230, 50, 40, 30)]
@@ -972,7 +973,7 @@ import Testing
         now = 1.05
         c.noteStarDiveBoundary()
         c.queue.sync {}
-        #expect(snapCallbacks.count == 2)
+        try #require(snapCallbacks.count == 2)
         snapCallbacks[1](try Self.buffer(fill: Self.grayBGRA(220)))
         await box.waitForCount(2)
         let last = try #require(box.frames.last)

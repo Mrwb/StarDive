@@ -38,6 +38,11 @@ import Testing
             ) else { continue }
             for case let url as URL in enumerator {
                 let rel = url.path.replacingOccurrences(of: root.path + "/", with: "")
+                // Both Windows packages copy third-party notices and Python resources into the checkout.
+                if rel == "clients/windows-app/out" || rel == "clients/windows/packaging/out" {
+                    enumerator.skipDescendants()
+                    continue
+                }
                 if rel.contains("/.build/") || rel.contains("/target/") || rel.contains("/node_modules/") {
                     continue
                 }
