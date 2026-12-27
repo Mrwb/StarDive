@@ -1,4 +1,5 @@
 import AppKit
+import CoreServices
 import FreefallClient
 import FreefallCore
 
@@ -39,6 +40,32 @@ final class UpdateController: NSObject {
     weak var activeAlertWindow: NSWindow?
     /// Injectable modal runner for tests; production builds run a floating NSAlert on the main RunLoop.
     var alertRunner: ((String, String, [String], Int?) -> NSApplication.ModalResponse)?
+    /// True only when running inside a real `.app` host outside XCTest / Swift Testing,
+    /// so unit tests never leak throwaway bundle paths into the Mac's LaunchServices DB.
+    static func shouldRegisterBundle(
+        url: URL,
+        hostBundleURL: URL = Bundle.main.bundleURL,
+        processName: String = ProcessInfo.processInfo.processName,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        guard url.pathExtension.lowercased() == "app",
+              hostBundleURL.pathExtension.lowercased() == "app",
+              environment["XCTestConfigurationFilePath"] == nil,
+              environment["XCTestBundlePath"] == nil,
+              environment[AppInstallGuard.skipEnvKey] != "1",
+              processName != "swiftpm-testing-helper",
+              !processName.lowercased().contains("xctest")
+        else { return false }
+        return true
+    }
+
+    /// Injectable LaunchServices registration hook for tests; production builds
+    /// refresh LaunchServices right after replacing the bundle so macOS binds
+    /// updated metadata and TCC records to the installed app path.
+    var bundleRegistrar: (URL) -> Void = { url in
+        guard UpdateController.shouldRegisterBundle(url: url) else { return }
+        LSRegisterURL(url as CFURL, true)
+    }
     /// Injectable relaunch hook for tests; production builds spawn open + terminate.
     var relauncher: (() -> Void)?
     private var timer: Timer?
@@ -64,8 +91,14 @@ final class UpdateController: NSObject {
         self.current = current
         self.installer = installer ?? UpdateInstaller(profile: Self.profile)
         super.init()
+        if self.installer.backupPruner == nil {
+            let workQueue = self.work
+            self.installer.backupPruner = { action in workQueue.async(execute: action) }
+        }
         syncState()
     }
+
+    var availableRollbackVersion: String? { installer.rollbackVersion(for: current) }
 
     /// Mirror current update action label, enabled state and rollback target into AppState
     /// so Settings buttons stay in lockstep with the menu bar item.
@@ -73,7 +106,7 @@ final class UpdateController: NSObject {
         let apply = {
             self.state.updateMenuTitle = self.menuTitle
             self.state.updateMenuEnabled = self.menuEnabled
-            self.state.updateRollbackVersion = self.installer.rollbackVersion
+            self.state.updateRollbackVersion = self.availableRollbackVersion
         }
         if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
     }
@@ -199,7 +232,7 @@ final class UpdateController: NSObject {
                 let deferred = self.rollbackAfterCheck
                 self.rollbackAfterCheck = nil
                 // A daily check is silent. Defer the question, never the decision.
-                if trigger == .daily, let deferred, self.installer.rollbackVersion == deferred {
+                if trigger == .daily, let deferred, self.availableRollbackVersion == deferred {
                     self.askToRollback()
                 }
             }
@@ -425,14 +458,25 @@ final class UpdateController: NSObject {
         }
     }
 
-    /// Open the app again once this process has exited, so the new build
-    /// never meets this one's brain or shortcuts, then quit.
+    static func relaunchArguments(pid: Int32, appPath: String) -> [String] {
+        [
+            "-c",
+            "while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; /usr/bin/open -n \"$2\"",
+            "sh",
+            String(pid),
+            appPath,
+        ]
+    }
+
+    /// Refresh LaunchServices and cold-open the replaced app once this process
+    /// has exited, so the new build never meets this one's brain or shortcuts,
+    /// then quit.
     func relaunch() {
+        bundleRegistrar(appURL)
         if let relauncher { relauncher(); return }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/sh")
-        p.arguments = ["-c", "while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; /usr/bin/open \"$2\"", "sh",
-                       String(ProcessInfo.processInfo.processIdentifier), appURL.path]
+        p.arguments = Self.relaunchArguments(pid: ProcessInfo.processInfo.processIdentifier, appPath: appURL.path)
         try? p.run()
         NSApp.terminate(nil)
     }
@@ -446,7 +490,7 @@ final class UpdateController: NSObject {
             changed()
             if phase == .checking {
                 rollbackAfterCheck = version
-            } else if installer.rollbackVersion == version {
+            } else if availableRollbackVersion == version {
                 askToRollback()
             }
         }
@@ -460,7 +504,9 @@ final class UpdateController: NSObject {
                 guard let self else { return }
                 self.state.updateNote = tr("小版本更新未能正常启动，已自动回退到内置版本 \(bundled)。",
                                            "The quick update could not start and was reverted to \(bundled).")
-                if !self.taskRunning {
+                // When ok == true, boot.py already fell back and started the bundled brain cleanly;
+                // only restart when the brain itself failed to start.
+                if !ok && !self.taskRunning {
                     self.detachSessionForRestart()
                     let brain = self.state.brain
                     self.work.async { [weak self] in
@@ -473,7 +519,7 @@ final class UpdateController: NSObject {
     }
 
     func askToRollback() {
-        guard menuEnabled, let old = installer.rollbackVersion else { return }
+        guard menuEnabled, let old = availableRollbackVersion else { return }
         presentAlert(tr("返回 StarDive \(old)？", "Go back to StarDive \(old)?"),
                      tr("StarDive \(current) 的本机服务已连续两次无法启动。回退会恢复上个版本。", "The local service failed to start twice. Going back restores your previous version."),
                      buttons: [tr("返回 \(old)", "Go back to \(old)"), tr("保留 \(current)", "Keep \(current)")], safeDefault: 1, rollbackVersion: old) { [weak self] a in
@@ -485,7 +531,7 @@ final class UpdateController: NSObject {
 
     private func rollback(to offered: String) {
         // A nested modal run loop can deliver check results or a healthy launch.
-        guard menuEnabled, !state.recordingOrSaving, installer.rollbackVersion == offered else { return }
+        guard menuEnabled, !state.recordingOrSaving, availableRollbackVersion == offered else { return }
         guard !appURL.path.contains("/AppTranslocation/") else {
             return fail(tr("当前使用系统临时副本。请将 StarDive 移到应用程序文件夹，从那里打开后重试。", "Move StarDive to Applications, open it there and try again."), releases: nil)
         }
@@ -555,7 +601,7 @@ final class UpdateController: NSObject {
             guard let self else { return }
             defer { if rollbackVersion != nil { self.rollbackPromptQueued = false } }
             if let rollbackVersion {
-                guard self.menuEnabled, self.installer.rollbackVersion == rollbackVersion else { return }
+                guard self.menuEnabled, self.availableRollbackVersion == rollbackVersion else { return }
             }
             if self.focusActiveAlert() { return }
             let response = self.alertRunner?(title, info, buttons, safeDefault)

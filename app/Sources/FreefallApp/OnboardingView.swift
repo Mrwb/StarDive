@@ -54,6 +54,7 @@ struct OnboardingView: View {
             mic.refresh()
             apps = SettingsView.appChoices(state.privateApp)
             if state.edition.supportsChatGPTPlan && flow.step == .share && state.useChatGPTPlan { state.checkChatGPTPlan() }
+            if grantedCount == 3 { state.reportActivationFunnel("permissions_granted") }
             remember(flow.step)
         }
         .onDisappear {
@@ -67,6 +68,7 @@ struct OnboardingView: View {
         .onChange(of: grantedCount) { _, count in
             guard !isStatic, count == 3 else { return }
             state.clearPersistedPermissionFlowResume()
+            state.reportActivationFunnel("permissions_granted")
         }
         // Back from System Settings: pick up a switch turned on there and any newly opened apps.
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -110,6 +112,7 @@ struct OnboardingView: View {
         state.clearPermissionFlowResume()
         state.onboarded = true
         state.onboardingResumeStep = nil
+        state.reportActivationFunnel("share_selected", mode: state.mode.rawValue)
         finish()
     }
 
@@ -261,7 +264,7 @@ struct OnboardingView: View {
                 : tr("请返回检查模型和密钥", "Go back to check your model and key")
         }
         if !primaryEnabled { return tr("请先选择共享应用", "Choose an app to share") }
-        if (state.usesDoubaoLive || state.hostedSkydive) && state.automaticIslandVoice && grantedCount == 3 {
+        if (state.usesDoubaoLive || state.hostedStarDive) && state.automaticIslandVoice && grantedCount == 3 {
             if let key = state.workingPrimaryVoiceShortcut {
                 return tr("按 \(key.display) 唤醒并开麦，直接说话。", "Press \(key.display) to wake and start talking.")
             }
