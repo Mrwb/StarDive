@@ -117,6 +117,7 @@ public struct SessionEvents {
     /// Local capture only. A remote error message is never permission evidence.
     public var captureInterrupted: (ScreenCaptureInterruption) -> Void = { _ in }
     /// Local overlay only. Policy replies never represent a user decision.
+    public var confirmationUnavailable: () -> Void = {}
     public var confirmationShown: (ConfirmRequest) -> Void = { _ in }
     /// Declarative micro-surface created/updated by the brain (`ui.surface`).
     public var uiSurface: (UISurface) -> Void = { _ in }
@@ -386,7 +387,7 @@ public final class ClientSession {
         get { generationLock.withLock { _pendingConfirmApproval } }
         set { generationLock.withLock { _pendingConfirmApproval = newValue } }
     }
-    private var localReview: (id: String, resolve: (Bool) -> Void)?
+
     var readClickOutcome: (CGPoint) -> AXReadOutcome = LocalAXGuard.systemAXReadOutcome
     var readAppClickOutcome: (pid_t, CGPoint) -> AXReadOutcome = LocalAXGuard.appAXReadOutcome
     var readFocusedOutcome: () -> AXReadOutcome = LocalAXGuard.systemFocusedOutcome
@@ -584,11 +585,6 @@ public final class ClientSession {
         overlay?.model.onConfirm = { [weak self] id, ok in
             self?.decisionAudio.removeAll()
             self?.events.confirmationAnswered(id, ok)
-            if let self, let review = self.localReview, review.id == id {
-                self.localReview = nil
-                review.resolve(ok)
-                return
-            }
             self?.send(EventType.confirmReply, ConfirmReply(confirmID: id, approved: ok))
         }
         overlay?.drawing.store.hasDrawingTask = { [weak self] in self?.activeTaskID != nil }
@@ -2455,10 +2451,25 @@ public final class ClientSession {
             && microphoneCapturing && overlay?.islandMode == true
     }
 
+    // Only complete, affirmative final utterances. A verb-specific answer must
+    // match the pending action. Never strip question marks or negations.
+    static func agrees(_ text: String, with summary: String) -> Bool {
+        let phrase = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch phrase {
+        case "允许本次", "同意", "确认", "确定", "可以", "确定执行", "确认执行", "继续吧",
+             "allow once", "yes", "confirm", "go ahead": return true
+        case "删掉吧", "删除吧", "确认删除", "确定删除", "确定，删掉吧", "确定,删掉吧", "确定删掉吧", "delete it":
+            return summary.range(of: "删除|删掉|废纸篓|回收站|delete|trash", options: [.regularExpression, .caseInsensitive]) != nil
+        case "确认支付", "确定支付", "支付吧", "付款吧", "pay now":
+            return summary.range(of: "支付|付款|pay", options: [.regularExpression, .caseInsensitive]) != nil
+        default: return false
+        }
+    }
+
     private func receiveSpokenDecision(_ t: LiveTranscript) {
         guard canHearDecision, let model = overlay?.model, let card = model.confirm, card.voice,
               t.confirm_id == card.id, t.role == "user", t.final == true,
-              t.text == "允许本次" || t.text == "allow once",
+              Self.agrees(t.text, with: card.summary),
               let seq = t.audio_seq, decisionAudio.remove(seq) != nil else { return }
         let now = model.clock()
         guard card.remaining(at: now) > 0, now < card.start + 60 else { return }
@@ -2466,10 +2477,21 @@ public final class ClientSession {
     }
 
     func confirm(_ r: ConfirmRequest) {
-        if localReview != nil { overlay?.model.answerConfirm(false) }
+        // A new question supersedes the previous action, including a pending direct handoff.
+        pendingConfirmApproval = nil
+        if let previous = overlay?.model.confirm, previous.id != r.confirm_id {
+            overlay?.model.answerConfirm(false)
+        }
         decisionAudio.removeAll()
         if let o = overlay {
             let spoken = r.voice == true && canHearDecision
+            if o.islandMode && !spoken {
+                // No trusted microphone for this request. Never wait for a button
+                // that does not exist or turn a manual-only request into a grant.
+                send(EventType.confirmReply, ConfirmReply(confirmID: r.confirm_id, approved: false))
+                events.confirmationUnavailable()
+                return
+            }
             if spoken {
                 stopSpeaking()
                 flushVoice()
@@ -3269,28 +3291,11 @@ public final class ClientSession {
                 ? backend.targetPID(at: nil, waitForLaunch: false) : backend.frontmostPID()
             return pid.flatMap(backend.processIdentity)
         }
-        enum LocalReviewState { case unchecked, approved(AXTargetSnapshot?), tokenApproved(AXTargetSnapshot?) }
-        // Keep the original ticket and frame across the prompt. No command
-        // has entered Executor yet, and neither queue waits for the user.
-        @Sendable func dispatch(_ reviewState: LocalReviewState, process: ProcessIdentity? = nil) {
+        @Sendable func dispatch() {
             guard self.generation == ticket else { return }
-            let approvedSnapshot: AXTargetSnapshot?
-            let wasApproved: Bool
-            let isTokenApproval: Bool
-            switch reviewState {
-            case .unchecked:
-                wasApproved = false
-                approvedSnapshot = nil
-                isTokenApproval = false
-            case .approved(let snap):
-                wasApproved = true
-                approvedSnapshot = snap
-                isTokenApproval = false
-            case .tokenApproved(let snap):
-                wasApproved = true
-                approvedSnapshot = snap
-                isTokenApproval = true
-            }
+            let wasApproved = preApproved != nil
+            let approvedSnapshot = preApproved?.snapshot
+            let process = preApproved?.recipient
             let scopedClick = backend.mode == .background || self.config.isPrivate
             let recipient = reviewClick || reviewFocusKey || keyChordRisk != nil || sendChordRisk != nil ? reviewRecipient() : nil
             let owner = scopedClick && clickTargetCommand && command.point != nil ? (recipient ?? reviewRecipient()) : nil
@@ -3304,12 +3309,8 @@ public final class ClientSession {
                 return self.readClickOutcome(targetPt)
             }
             let axOutcome: AXReadOutcome
-            // Legacy modal approval of a timeout or delete chord skips a redundant second 50 ms stall.
-            // Token approvals (where user may have paused for seconds/minutes) always re-verify AX so
-            // recovered controls (e.g. timeout -> "永久删除") or same-process focus switches cannot slip through.
-            if wasApproved && !isTokenApproval && approvedSnapshot == nil {
-                axOutcome = .empty
-            } else if reviewClick, let point {
+            // Re-read the target even after an earlier timeout.
+            if reviewClick, let point {
                 let primaryOutcome = inspectPointer(point)
                 if let dropPoint = dragDropPoint {
                     let primaryIsRisky: Bool = {
@@ -3351,7 +3352,7 @@ public final class ClientSession {
                 hasHighRiskDialog: knownHighRiskDialog && (focusPID == nil || recipient?.pid == focusPID)
                     && focusReadAt.map { self.clock.now() - $0 <= Self.focusHintLifetime } == true
             )
-            // Keep patch freshness enabled for tokenApproved too: cmd.frame_seq is the fresh post-approval
+            // Keep patch freshness enabled after confirmation: cmd.frame_seq is the fresh post-approval
             // frame, so pre-pause caret blinks are unaffected while mouseMove->mouseDown hover hijacks are caught.
             let validatePatch = checkPatch || (frameDeadline != nil && directPixels)
             var checkedSeq: UInt32?
@@ -3370,9 +3371,9 @@ public final class ClientSession {
             }
             func requireConfirm(summary: String, refusalError: String = "local_ax_guard_cancelled",
                                 snapshot: AXTargetSnapshot?) {
-                if cmd.confirm_handoff == true {
+                if cmd.confirm_handoff == true, cmd.confirm_token == nil {
                     let token = "cfm_" + UUID().uuidString.replacingOccurrences(of: "-", with: "")
-                    self.pendingConfirmApproval = PendingConfirmApproval(
+                    let pending = PendingConfirmApproval(
                         token: token,
                         verb: command.verb,
                         line: cmd.line,
@@ -3396,21 +3397,22 @@ public final class ClientSession {
                         ]
                     )
                     self.onMainIfCurrent(ticket) { session in
+                        session.overlay?.model.answerConfirm(false)
+                        session.pendingConfirmApproval = pending
                         session.finish(cmd, handoff)
                     }
                     return
                 }
                 self.onMainIfCurrent(ticket) { session in
-                    session.askForLocalReview(cmd, summary: summary, surface: surface, ticket: ticket,
-                                              refusalError: refusalError) {
-                        session.work.async { dispatch(.approved(snapshot), process: recipient) }
-                    }
+                    session.finalReviewGate.recordVeto(.gate4HighRiskSemantic)
+                    session.finish(cmd, ExecOutcome(ok: false, error: refusalError, via: "none", observed: ["posted": "0"]))
+                    if session.overlay?.islandMode == true { session.events.confirmationUnavailable() }
                 }
             }
             // If an earlier AX timeout (nil snapshot) has now resolved to a newly revealed high-risk target
             // (e.g. "永久删除") that the user never saw in the timeout prompt, refuse to execute under the old token.
             let resolvedToUnseenHighRisk: Bool = {
-                guard isTokenApproval, approvedSnapshot == nil, (reviewClick || reviewFocusKey),
+                guard wasApproved, approvedSnapshot == nil, (reviewClick || reviewFocusKey),
                       let target else { return false }
                 return LocalAXGuard.matchRiskKeyword(in: target, forReturnSubmit: isReturnSubmit) != nil
             }()
@@ -3551,11 +3553,7 @@ public final class ClientSession {
                 session.finish(cmd, out)
             }
         }
-        if let preApproved {
-            work.async { dispatch(.tokenApproved(preApproved.snapshot), process: preApproved.recipient) }
-        } else {
-            work.async { dispatch(.unchecked) }
-        }
+        work.async { dispatch() }
     }
 
     // A stop can retire the command between the worker's check and the UI callback.
@@ -3563,45 +3561,6 @@ public final class ClientSession {
         DispatchQueue.main.async {
             guard self.generation == ticket else { return }
             apply(self)
-        }
-    }
-
-    private func askForLocalReview(_ cmd: WireCommand, summary: String, surface: UUID, ticket: UUID,
-                                   refusalError: String = "local_ax_guard_cancelled",
-                                   proceed: @escaping () -> Void) {
-        let refusal = ExecOutcome(ok: false, error: refusalError, via: "none")
-        guard let model = overlay?.model, model.confirm == nil, needsDirectReview(cmd) else {
-            finalReviewGate.recordVeto(.gate4HighRiskSemantic)
-            finish(cmd, refusal)
-            return
-        }
-        let id = UUID().uuidString
-        let seconds = max(1, Self.confirmWait(requested: LocalAXGuard.defaultCountdown, limit: confirmCountdown))
-        localReview = (id, { [weak self] ok in
-            guard let self, self.generation == ticket else { return }
-            let frameMatches: Bool
-            if let seq = cmd.frame_seq {
-                frameMatches = self.frames[seq].map { $0.display == self.latest?.display } ?? false
-            } else {
-                frameMatches = self.surfaceEpoch == surface
-            }
-            if ok, self.needsDirectReview(cmd), frameMatches {
-                proceed()
-            } else {
-                self.finalReviewGate.recordVeto(.gate4HighRiskSemantic)
-                self.finish(cmd, refusal)
-            }
-        })
-        model.requestConfirm(id: id, summary: summary, countdown: seconds, manualOnly: true)
-        events.confirmationShown(ConfirmRequest(confirmID: id, cmdID: cmd.cmd_id, summary: summary, countdown: seconds))
-        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
-            guard let self, self.localReview?.id == id else { return }
-            if self.overlay?.model.confirm?.id == id {
-                self.overlay?.model.answerConfirm(false)
-            } else {
-                self.localReview = nil
-                self.finish(cmd, refusal)
-            }
         }
     }
 
@@ -3762,17 +3721,6 @@ public final class ClientSession {
         return false
     }
 
-    // The listen-only tap runs before AppKit delivers the approval click.
-    // While waiting, allow pointing at the card and clicking our own UI.
-    // Outside clicks, drags, scrolling, typing and Escape still interrupt.
-    func isReviewInteraction(_ decision: InputArbiter.Decision, _ input: ObservedInput) -> Bool {
-        guard decision == .interrupt, let review = localReview,
-              overlay?.model.confirm?.id == review.id else { return false }
-        if input.kind == .mouseMove { return true }
-        guard input.kind == .mouseDown, let x = input.x, let y = input.y else { return false }
-        return isOwnIslandWindowPoint(x: x, y: y)
-    }
-
     /// Clicking (or nudging the pointer inside) StarDive's own island controls
     /// such as Mute/Unmute must not count as taking over the target app.
     /// Moving or clicking outside the island (including Settings/History) still interrupts immediately.
@@ -3841,7 +3789,7 @@ public final class ClientSession {
     }
 
     func handleTakeoverDecision(_ decision: InputArbiter.Decision, _ input: ObservedInput, dispatchAsync: Bool = false) {
-        if isReviewInteraction(decision, input) || isOwnIslandInteraction(decision, input) {
+        if isOwnIslandInteraction(decision, input) {
             return
         }
         if decision == .interrupt, !exemptShortcuts.isEmpty {
@@ -4061,12 +4009,9 @@ public final class ClientSession {
         inFlight = nil
         busy = false
         generation = UUID()
-        if let review = localReview, overlay?.model.confirm?.id == review.id {
-            overlay?.model.answerConfirm(false)
-        } else if scope != nil, overlay?.model.confirm != nil {
+        if scope != nil, overlay?.model.confirm != nil {
             overlay?.model.answerConfirm(false)
         }
-        localReview = nil
         if !preservePendingConfirm || scope != nil {
             pendingConfirmApproval = nil
         }

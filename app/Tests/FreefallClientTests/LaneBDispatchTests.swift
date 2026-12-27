@@ -64,19 +64,14 @@ import Testing
     }
 
     @Test(arguments: ["click 640 400", "press return", "press cmd+delete"])
-    func pausedTypedTurnStillNeedsLocalReview(_ line: String) async throws {
+    func pausedTypedTurnCannotFallBackToLocalApproval(_ line: String) async throws {
         let poster = RecordingPoster()
         let s = session(poster, provider: nil)
         s.sendText("删除所选项目", liveProvider: LiveProviders.raixisStarDive)
         var shown = 0
-        s.events.confirmationShown = { _ in
-            shown += 1
-            s.overlay?.model.answerConfirm(true, source: .voice)
-            #expect(s.overlay?.model.confirm != nil)
-            s.overlay?.model.answerConfirm(false, source: .click)
-        }
+        s.events.confirmationShown = { _ in shown += 1 }
         let result = try await send(line, to: s, sensitive: true, epoch: 3)
-        #expect(shown == 1)
+        #expect(shown == 0)
         #expect(result.error == "local_ax_guard_cancelled")
         #expect(poster.log.isEmpty)
     }
@@ -89,7 +84,6 @@ import Testing
         s.readFocusedOutcome = {
             line == "press return" ? .empty : .resolved(AXTargetSnapshot(role: "AXButton", title: "永久删除"))
         }
-        s.events.confirmationShown = { _ in s.overlay?.model.answerConfirm(false) }
         let result = try await send(line, to: s)
         #expect(result.error == "local_ax_guard_cancelled")
         #expect(poster.log.isEmpty)
@@ -160,7 +154,6 @@ import Testing
             #expect(s.lastFocus == nil)
         }
         s.readFocusedOutcome = { .timedOut }
-        s.events.confirmationShown = { _ in s.overlay?.model.answerConfirm(false) }
         let out = try await send("press return", to: s, seq: kind == "differentDisplay" ? 2 : 1)
         #expect(out.ok == (kind != "fresh"))
         #expect(poster.log.isEmpty == (kind == "fresh"))
@@ -177,19 +170,14 @@ import Testing
         s.executor.targetAlive = { $0 == current }
         s.executor.preferAX = false
         s.readAppClickOutcome = { _, _ in kind == "timeout" ? .timedOut : .empty }
-        var now = 0.0
-        s.overlay?.model.clock = { now }
-        s.overlay?.model.injectedReason = { nil }
-        var shown = 0
-        s.events.confirmationShown = { _ in
-            shown += 1
-            now = 1
-            current = ProcessIdentity(pid: current.pid, startSec: 11, startUsec: 0)
-            s.overlay?.model.answerConfirm(true, source: .click)
-        }
-        let result = try await send(kind == "shortcut" ? "press cmd+delete" : "click 640 400",
-                                    to: s, sensitive: true)
-        #expect(shown == 1)
+        let item: [String: JSONValue] = [
+            "cmd_id": "first", "line": kind == "shortcut" ? "press cmd+delete" : "click 640 400",
+            "mode": "background", "frame_seq": 1, "epoch": 0, "sensitive_intent": true, "confirm_handoff": true
+        ]
+        let first = try await sendReviewCommand(item, to: s)
+        let token = try #require(first.observed["confirm_token"])
+        current = ProcessIdentity(pid: current.pid, startSec: 11, startUsec: 0)
+        let result = try await sendReviewCommand(item, to: s, token: token)
         #expect(result.error == "stale_target")
         #expect(poster.log.isEmpty)
     }
@@ -337,7 +325,6 @@ import Testing
         let poster = RecordingPoster()
         let s = session(poster)
         s.readFocusedOutcome = { .resolved(AXTargetSnapshot(role: "AXButton", title: "取消", defaultButton: "确定")) }
-        s.events.confirmationShown = { _ in s.overlay?.model.answerConfirm(false) }
         let result = try await send("press return", to: s, sensitive: true)
         #expect(result.error == "local_ax_guard_cancelled")
         #expect(poster.log.isEmpty)
