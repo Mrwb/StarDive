@@ -170,6 +170,15 @@ def _native_environment_views() -> (
     binary = getattr(os, "environb", None)
     if binary is None:
         return None
+    # The host can replace the text environment *before* importing us.
+    # Weak references alone cannot establish that these are paired views.
+    # Without a verified native pair, classify the current text keys.
+    native = getattr(os, "_Environ", None)
+    if not all(type(view) is native for view in (os.environ, binary)):
+        return None
+    backing = getattr(binary, "_data", None)
+    if type(backing) is not dict or backing is not getattr(os.environ, "_data", None):
+        return None
     try:
         return weakref.ref(os.environ), weakref.ref(binary)
     except TypeError:

@@ -376,6 +376,37 @@ def test_missing_or_non_weakref_environment_uses_current_text_mapping(monkeypatc
     assert redaction.batch_redactor(proxy_snapshot=())("sample-one sample-two") == "sample-one [redacted]"
 
 
+@pytest.mark.skipif(not hasattr(os, "environb"), reason="POSIX has a separate binary environment view")
+@pytest.mark.parametrize("detached_native", [False, True])
+def test_custom_text_environment_present_before_import_cannot_hide_credentials(monkeypatch, detached_native):
+    from collections import UserDict
+    from copy import copy
+
+    import freefall.redact as redaction
+
+    # A weak-referenceable application environment can already have replaced
+    # os.environ before the brain is imported. environb still belongs to the OS.
+    if detached_native:
+        settings = copy(os.environ)
+        settings._data = {}
+    else:
+        settings = UserDict()
+    monkeypatch.setattr(os, "environ", settings)
+    monkeypatch.setattr(redaction, "_native_views", redaction._native_environment_views())
+    if sys.platform == "darwin":
+        monkeypatch.setattr(urllib.request, "getproxies_macosx_sysconf", lambda: {})
+    for suffix in ("one", "two"):
+        token, password = f"fixture-key-{suffix}", f"fixture-proxy-{suffix}"
+        values = {"LOCAL_ROOM_TOKEN": token, "https_proxy": f"http://fixture:{password}@localhost"}
+        if detached_native:
+            # Avoid mutating the real process environment via os.putenv.
+            settings._data.update({k.encode(): v.encode() for k, v in values.items()})
+        else:
+            settings.update(values)
+        for scrub in (redaction.batch_redactor(), redaction.batch_redactor(proxy_snapshot=())):
+            assert scrub(token + " " + password) == "[redacted] [redacted]"
+
+
 def test_uncredentialed_proxy_lists_do_not_need_url_parsing(monkeypatch):
     import urllib.parse
 
