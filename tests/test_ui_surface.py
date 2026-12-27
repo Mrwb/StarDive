@@ -230,7 +230,8 @@ def test_countdown_finish_never_supersedes_work_in_progress(state):
     from freefall.live.qwen_direct import QwenDirectLiveAgent
 
     async def run():
-        s = Session(Config(provider="fake:demo", decider="fake", stt="fake:ok"), FakeWS())
+        ws = FakeWS()
+        s = Session(Config(provider="fake:demo", decider="fake", stt="fake:ok"), ws)
         await s.create({"mode": "drive", "modes": ["drive"], "capabilities": [CAP_UI_SURFACE, CAP_UI_PINNED]})
         pending = asyncio.get_running_loop().create_future()
         live = Mock(spec=QwenDirectLiveAgent)
@@ -247,7 +248,8 @@ def test_countdown_finish_never_supersedes_work_in_progress(state):
             pending.set_result(None)
             live._has_queued_task.return_value = False
             await s.handle_ui_action(event)
-            assert live.submit_text.call_count == int(state == "idle")
+            assert sum(f["type"] == "say" for f in ws.frames) == int(state == "idle")
+            live.submit_text.assert_not_called()
             s.start.assert_not_awaited()
         finally:
             s.live = s.job = None
@@ -294,10 +296,12 @@ def test_replacing_a_timer_rejects_late_events_from_its_previous_instance(close_
             assert current > old
             action = {"surface_id": "tea", "action": "tea_ready"}
             await s.handle_ui_action(dict(action, epoch=old))
+            assert not any(f["type"] == "say" for f in ws.frames)
             s.start.assert_not_awaited()
             await s.handle_ui_action(dict(action, epoch=current))
             await s.handle_ui_action(dict(action, epoch=current))
-            s.start.assert_awaited_once()
+            assert sum(f["type"] == "say" for f in ws.frames) == 1
+            s.start.assert_not_awaited()
         finally:
             await s.close()
 
@@ -339,6 +343,58 @@ def test_pinned_eviction_rechecks_the_registry_after_a_delayed_close(overlap):
             else:
                 assert not result["ok"] and "d" not in s.active_surfaces
                 assert not any(f["type"] == "ui.surface" and f["data"]["surface_id"] == "d" for f in ws.frames)
+        finally:
+            resume.set()
+            await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("next_step", ["replace", "close", "clear", "escape"])
+def test_moving_a_card_rechecks_fifo_after_the_old_window_closes(next_step):
+    async def run():
+        ws = FakeWS()
+        s = Session(Config(provider="fake:demo", decider="fake", stt="fake:ok"), ws)
+        await s.create({"mode": "drive", "modes": ["drive"], "capabilities": [CAP_UI_SURFACE, CAP_UI_PINNED]})
+        sent, resume = asyncio.Event(), asyncio.Event()
+        emit = s.emit
+
+        async def delayed(kind, **data):
+            await emit(kind, **data)
+            if kind == "ui.surface.close" and data.get("reason") == "moved":
+                sent.set()
+                await resume.wait()
+
+        s.emit = delayed
+        try:
+            card = {"preset": "checklist", "items": ["Review"], "surface_id": "notes"}
+            await s.dispatch_ui_tool(dict(card, pinned=False))
+            for name in ("a", "b", "c"):
+                await s.emit_surface(build_countdown_surface(5000, surface_id=name))
+            pending = asyncio.create_task(s.dispatch_ui_tool(dict(card, pinned=True)))
+            async with asyncio.timeout(2):
+                await sent.wait()
+                if next_step == "replace":
+                    await s.close_surface("a", include_pinned=True)
+                    await s.emit_surface(build_countdown_surface(3000, surface_id="a"))
+                elif next_step == "close":
+                    await s.close_surface("notes", include_pinned=True)
+                elif next_step == "clear":
+                    await s.close_surface("*", include_pinned=True)
+                else:
+                    await s.invalidate_surfaces_on_interrupt()
+                resume.set()
+                result = await pending
+            if next_step == "replace":
+                assert result["ok"] and list(s.active_surfaces) == ["c", "a", "notes"]
+                assert not any(
+                    f["type"] == "ui.surface.close"
+                    and f["data"]["surface_id"] == "a"
+                    and f["data"].get("reason") == "limit"
+                    for f in ws.frames
+                )
+            else:
+                assert not result["ok"] and "notes" not in s.active_surfaces
         finally:
             resume.set()
             await s.close()
@@ -393,10 +449,13 @@ def test_surface_move_closes_old_window_and_patches_follow_current_location(init
             assert [f["type"] for f in events] == ["ui.surface"] * 2 + ["ui.surface.close"] + ["ui.surface"] * 2
             assert events[2]["data"]["surface_id"] == "route"
             count = len(ws.frames)
-            for field in ("placement", "lifecycle", "epoch"):
+            for field in ("placement", "lifecycle"):
                 conflicting = dict(patch, **{field: events[0]["data"][field]})
                 assert not (await s.dispatch_ui_tool(conflicting))["ok"]
             assert len(ws.frames) == count
+            # The server owns the epoch. A data patch inherits the current instance.
+            assert (await s.dispatch_ui_tool(dict(patch, epoch=issued[0])))["ok"]
+            assert ws.frames[-1]["data"]["epoch"] == issued[-1]
         finally:
             await s.close()
 
@@ -407,10 +466,10 @@ def test_escape_keeps_pinned_surface_but_invalidates_on_finish_and_clears_epheme
     async def run():
         ws = FakeWS()
         s = Session(Config(provider="fake:demo", decider="fake", stt="fake:ok"), ws)
-        started_prompts: list[str] = []
+        started_prompts: list[tuple[str, dict[str, Any]]] = []
 
         async def fake_start(text: str, **kwargs):
-            started_prompts.append(text)
+            started_prompts.append((text, kwargs))
             return {"task_id": 1}
 
         s.start = fake_start  # type: ignore[method-assign]
@@ -487,12 +546,13 @@ def test_escape_keeps_pinned_surface_but_invalidates_on_finish_and_clears_epheme
             "id": "evt_act2",
             "session": s.id,
             "ts": 3.0,
-            "data": {"surface_id": "card_2", "action": "confirm_go", "context": {"choice": "微信"}},
+            "data": {"surface_id": "card_2", "action": "confirm_go", "epoch": 1, "context": {"choice": "微信"}},
         }
         await s.receive(json.dumps(valid_action))
         assert len(started_prompts) == 1
-        assert "card_2:confirm_go" in started_prompts[0]
-        assert "微信" in started_prompts[0]
+        assert "card_2:confirm_go" in started_prompts[0][0]
+        assert "微信" in started_prompts[0][0]
+        assert started_prompts[0][1].get("user") is False
         assert "card_2" not in s.active_surfaces
         await s.close()
 
@@ -598,10 +658,10 @@ def test_phase2_presets_validate_and_choice_list_action_routes():
     async def run():
         ws = FakeWS()
         s = Session(Config(provider="fake:demo", decider="fake", stt="fake:ok"), ws)
-        prompts: list[str] = []
+        prompts: list[tuple[str, dict[str, Any]]] = []
 
         async def fake_start(text: str, **kwargs):
-            prompts.append(text)
+            prompts.append((text, kwargs))
             return {"task_id": 1}
 
         s.start = fake_start  # type: ignore[method-assign]
@@ -628,14 +688,16 @@ def test_phase2_presets_validate_and_choice_list_action_routes():
                     "data": {
                         "surface_id": "pick_1",
                         "action": "pick_contact",
+                        "epoch": 0,
                         "context": {"id": "c1", "index": 1, "title": "张明"},
                     },
                 }
             )
         )
         assert len(prompts) == 1
-        assert "pick_1:pick_contact" in prompts[0]
-        assert "张明" in prompts[0]
+        assert "pick_1:pick_contact" in prompts[0][0]
+        assert "张明" in prompts[0][0]
+        assert prompts[0][1].get("user") is False
         assert "pick_1" not in s.active_surfaces
         await s.close()
 
