@@ -296,6 +296,8 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
   await click();
   await started[1].stopped;
   assert.deepEqual(sample.tasks.map(t=>t.op),["voice","task"]);
+  assert.equal(sample.tasks[0].speech,"local");
+  assert.equal(sample.tasks[0].asrModel,"sensevoice:small");
   assert.equal(sample.tasks[1].text,"样例");
   assert.equal(sample.ids.prompt.hidden,true,"voice dictation executes directly without pausing in the text editor");
   console.log("PASS pending microphone cancellation, stale permission result and direct voice execution");
@@ -363,8 +365,8 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.equal(mic.track.readyState,"ended",reason);
   }
 
-  // voice-toggle shortcut in non-Raixis single-shot mode uses single recording (start + stop -> voice -> task), never live.
-  {
+  // Both the shortcut and the island keep local preferences on single-shot ASR.
+  for(const [provider,speech] of [["ollama","local"],["raixis","local"],["raixis","local-live"],["raixis","whisper-local"]]){
     const startedRec=[];
     const toggleMedia={
       ...media,
@@ -373,15 +375,16 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
         start(){this.state="recording";startedRec.push(this);}
       }
     };
-    const oss=island({...p,provider:"ollama",ollamaModel:"qwen3-vl:4b-instruct",speech:"local"},async()=>{
+    const oss=island({...p,provider,ollamaModel:"qwen3-vl:4b-instruct",speech},async()=>{
       return oss.tasks.at(-1)?.op==="voice"?{text:"单次快捷键指令"}:{text:"完成"};
     },false,toggleMedia);
     await oss.events["voice-toggle"]();
     assert.equal(startedRec.length,1,"first voice-toggle must start single-shot MediaRecorder");
-    assert.equal(oss.tasks.length,0,"must not invoke live op on non-Raixis single-shot mode");
+    assert.equal(oss.tasks.length,0,"local transcription must not invoke Live");
     await oss.events["voice-toggle"]();
     await startedRec[0].stopped;
     assert.deepEqual(oss.tasks.map(t=>t.op),["voice","task"]);
+    assert.equal(oss.tasks[0].speech,speech==="local-live"?"local":speech);
     assert.equal(oss.tasks[1].text,"单次快捷键指令");
     await oss.events["voice-toggle"]();
     const interrupted=startedRec.at(-1);
@@ -391,7 +394,7 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.deepEqual(oss.tasks.map(t=>t.op),["voice","task"]);
     assert.equal(oss.ids.caption.firstElementChild.textContent,"录音中断");
   }
-  console.log("PASS voice-toggle single-shot recording for non-Raixis providers");
+  console.log("PASS local voice-toggle stays single-shot, including legacy local-live");
   for(const [title,reply] of [
     ["回复",()=>Promise.resolve({text:"任务结束"})],
     ["待核对",()=>Promise.reject("已尝试提交，未核实新增消息。")]
@@ -573,7 +576,7 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.equal(ids.caption.firstElementChild.children?.[0]?.textContent || " · 麦克风已关"," · 麦克风已关");
   }
   // Native WASAPI path: mute calls native_mic_stop without panel("stop"), unmute re-starts native mic & gate.
-  for(const pending of ["listener","permission","reply","reopen"]){
+  for(const pending of ["profile","listener","permission","reply","reopen"]){
     const makeEl=()=>{
       const classes=new Set();
       const children=[];
@@ -597,7 +600,10 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     const pill=makeEl();
     const getElementById=id=>id==="settings"?null:(ids[id]??=(()=>{const e=makeEl();e.closest=()=>pill;return e;})());
     vm.runInNewContext(src,{
-      crypto:require("node:crypto"),requestAnimationFrame(){},
+      crypto:{randomUUID:require("node:crypto").randomUUID,subtle:{async digest(){
+        if(hold&&pending==="profile")await new Promise(resolve=>{release=resolve;});
+        return Uint8Array.of(1);
+      }}},TextEncoder,requestAnimationFrame(){},
       setTimeout(fn,ms){timers.set(fn,ms);return fn;},clearTimeout(fn){timers.delete(fn);},
       window:{__TAURI__:{
         core:{invoke(name,payload){
@@ -606,7 +612,7 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
           if(name==="island_focus")return Promise.resolve();
           if(name==="native_mic_start"){
             nativeCalls.push(["start",payload.stream]);
-            return Promise.resolve({ok:!(hold&&pending==="permission")});
+            return Promise.resolve({ok:!(hold&&pending==="permission"),deviceId:"fixture"});
           }
           if(name==="native_mic_stop"){nativeCalls.push(["stop",payload.stream]);return Promise.resolve();}
           if(name==="native_mic_gate"){nativeCalls.push(["gate",payload.open]);return Promise.resolve();}
@@ -641,6 +647,7 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     await new Promise(resolve=>setImmediate(resolve));
     const stream=tasks.at(-1).stream;
     events.live({payload:{stream,kind:"state",on:true}});
+    assert.equal(tasks.at(-1).micProfile,"01");
     assert.ok(ids.mic.classList.contains("listening"));
     events["native-mic"]({payload:{stream,kind:"level",rms:0.03}});
     assert.equal(ids.voiceSignal.dataset.phase,"listening","speech must keep the microphone visible");
@@ -661,7 +668,7 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.equal(tasks.length,1,"idle pause must preserve the live session");
 
     events.live({payload:{stream,kind:"audio_paused",paused:true}});
-    // End the call while a resume is waiting for the native listener, browser mic or host reply.
+    // End the call while a resume is waiting for the device profile, native listener, browser mic or host reply.
     hold=true;
     const resuming=ids.mic.onclick({isTrusted:true});
     await new Promise(resolve=>setImmediate(resolve));
