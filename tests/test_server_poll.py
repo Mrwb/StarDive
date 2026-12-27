@@ -107,8 +107,35 @@ def test_nonblocking_probe_preserves_read_write_eof_and_rearm():
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS kqueue scheduling")
+def test_drained_wakeup_socket_does_not_trigger_a_second_empty_kevent(monkeypatch):
+    from freefall.server.event_loop import _ServerKqueue
+
+    calls = []
+    original = selectors.KqueueSelector.select
+
+    def record(selector, timeout=None):
+        events = original(selector, timeout)
+        calls.append((timeout, len(events)))
+        return events
+
+    monkeypatch.setattr(selectors.KqueueSelector, "select", record)
+    source, peer = socket.socketpair()
+    with source, peer, _ServerKqueue() as poll:
+        key = poll.register(source, selectors.EVENT_READ)
+        for number in range(16):
+            peer.sendall(bytes([number]))
+            assert poll.select(0) == [(key, selectors.EVENT_READ)]
+            assert source.recv(1) == bytes([number])
+            assert poll.select(0) == []
+        assert calls == [(0, 1)] * 16
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS kqueue scheduling")
 @pytest.mark.parametrize("error", [ValueError, OSError])
-def test_probe_is_not_used_for_waits_and_failure_never_hides_input(monkeypatch, error):
+@pytest.mark.parametrize("extra_readers", [0, 16])
+def test_probe_is_not_used_for_waits_and_failure_never_hides_input(monkeypatch, error, extra_readers):
+    from contextlib import ExitStack
+
     from freefall.server.event_loop import _ServerKqueue
 
     attempts = []
@@ -118,8 +145,13 @@ def test_probe_is_not_used_for_waits_and_failure_never_hides_input(monkeypatch, 
         raise error("unavailable")
 
     source, peer = socket.socketpair()
-    with source, peer, _ServerKqueue() as poll:
+    with source, peer, ExitStack() as stack, _ServerKqueue() as poll:
         key = poll.register(source, selectors.EVENT_READ)
+        for _ in range(extra_readers):
+            reader, writer = socket.socketpair()
+            stack.enter_context(reader)
+            stack.enter_context(writer)
+            poll.register(reader, selectors.EVENT_READ)
         monkeypatch.setattr(select, "select", unsupported)
         peer.sendall(b"x")
         for timeout in (None, 0.25):
@@ -127,7 +159,8 @@ def test_probe_is_not_used_for_waits_and_failure_never_hides_input(monkeypatch, 
         assert not attempts
         for _ in range(2):
             assert poll.select(0) == [(key, selectors.EVENT_READ)]
-        assert attempts == [((poll.fileno(),), (), (), 0)]
+        expected = poll.fileno() if extra_readers else source.fileno()
+        assert attempts == [((expected,), (), (), 0)]
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS kqueue scheduling")

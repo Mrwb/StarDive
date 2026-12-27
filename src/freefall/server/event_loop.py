@@ -20,17 +20,35 @@ if sys.platform == "darwin" and hasattr(selectors, "KqueueSelector"):
 
         _can_probe = True
 
-        def select(self, timeout=None):
-            # On Darwin even a zero-timeout kevent on an empty queue can
-            # deschedule this thread for milliseconds. The queue descriptor
-            # itself is readable when events are pending. Probe that one fd,
-            # not the possibly much larger set of registered sockets.
+        def _pending(self) -> bool:
+            # A level-triggered event can leave the kqueue descriptor readable
+            # after asyncio has drained the wakeup socket. Check the actual
+            # interests for the desktop server's small set of connections.
+            entries = self.get_map()
+            if entries is None or len(entries) > 16:
+                # Bound the scan even for a large server. A stale notification
+                # here costs an ordinary kevent, never a discarded event.
+                return bool(select.select((self.fileno(),), (), (), 0)[0])
+            reads, writes = [], []
+            for key in entries.values():
+                if key.events & selectors.EVENT_READ:
+                    reads.append(key.fd)
+                if key.events & selectors.EVENT_WRITE:
+                    writes.append(key.fd)
+            if not reads and not writes:
+                return False
+            readable, writable, _ = select.select(reads, writes, (), 0)
+            return bool(readable or writable)
+
+        def select(self, timeout: float | None = None) -> list[tuple[selectors.SelectorKey, int]]:
+            # A zero-timeout kevent on an empty queue can deschedule the
+            # event-loop thread for milliseconds on Darwin.
             if timeout == 0 and self._can_probe:
                 try:
-                    if not select.select((self.fileno(),), (), (), 0)[0]:
+                    if not self._pending():
                         return []
                 except (OSError, ValueError):
-                    # For example the kqueue fd itself can exceed FD_SETSIZE.
+                    # For example a descriptor can exceed FD_SETSIZE.
                     # Fall through for this call as well as subsequent calls.
                     self._can_probe = False
             return super().select(timeout)
