@@ -9,8 +9,7 @@ use windows::Win32::{
     UI::WindowsAndMessaging::{
         GA_ROOT, GW_HWNDNEXT, GWL_EXSTYLE, GetAncestor, GetCursorPos, GetForegroundWindow, GetShellWindow,
         GetTopWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindow,
-        IsWindowVisible, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow,
-        SetWindowLongPtrW, SetWindowPos, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        IsWindowVisible, SW_SHOWNOACTIVATE, SetForegroundWindow, ShowWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     },
 };
 
@@ -43,11 +42,6 @@ pub(crate) struct HitArea(Mutex<Option<Shape>>);
 
 #[derive(Default)]
 pub(crate) struct FocusTracker(Mutex<Option<isize>>);
-
-fn apply_no_activate_style(style: isize, no_activate: bool) -> isize {
-    let bit = WS_EX_NOACTIVATE.0 as isize;
-    if no_activate { style | bit } else { style & !bit }
-}
 
 fn should_remember_style(ex_style: isize) -> bool {
     let skip = (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW).0 as isize;
@@ -183,24 +177,22 @@ impl FocusTracker {
 }
 
 pub(crate) fn set_no_activate(window: &WebviewWindow, no_activate: bool) {
-    let Ok(raw) = window.hwnd() else { return };
+    // Tao rebuilds GWL_EXSTYLE on every cursor pass-through change. Set its
+    // focusable flag so a hover cannot silently drop WS_EX_NOACTIVATE.
+    let _ = window.set_focusable(!no_activate);
+}
+
+pub(crate) fn show_passive(window: &WebviewWindow) -> bool {
+    set_no_activate(window, true);
+    let Ok(raw) = window.hwnd() else { return false };
     let hwnd = HWND(raw.0 as _);
-    // SAFETY: updating our own window's WS_EX_NOACTIVATE style bit.
+    // SAFETY: only restore our own floating control. Showing an already
+    // visible window with SW_SHOW can activate it even without a click.
     unsafe {
-        let current = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        let updated = apply_no_activate_style(current, no_activate);
-        if updated != current {
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, updated);
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
+        IsWindowVisible(hwnd).as_bool()
     }
 }
 
@@ -306,13 +298,39 @@ mod tests {
     };
 
     #[test]
-    fn no_activate_style_bit_toggles_cleanly() {
-        let base = (WS_EX_TOPMOST | WS_EX_LAYERED).0 as isize;
-        let with = apply_no_activate_style(base, true);
-        assert_ne!(with & WS_EX_NOACTIVATE.0 as isize, 0);
-        assert_eq!(with & base, base);
-        let without = apply_no_activate_style(with, false);
-        assert_eq!(without, base);
+    #[ignore = "run alone with WebView2: one Tao event loop per process"]
+    fn island_activation_survives_hover_and_editor_transitions() {
+        let app = tauri::Builder::default()
+            .any_thread()
+            .build(tauri::generate_context!())
+            .unwrap();
+        let config = app.config().app.windows.iter().find(|w| w.label == "island").unwrap();
+        let mut config = config.clone();
+        config.url = tauri::WebviewUrl::External("about:blank".parse().unwrap());
+        let dir = std::env::temp_dir().join(format!("island-test-{}", std::process::id()));
+        let window = tauri::WebviewWindowBuilder::from_config(&app, &config)
+            .unwrap()
+            .data_directory(dir)
+            .visible(false)
+            .build()
+            .unwrap();
+        let hwnd = HWND(window.hwnd().unwrap().0 as _);
+        let check = |passive: bool| {
+            for ignore in [true, false, true, false] {
+                window.set_ignore_cursor_events(ignore).unwrap();
+                // SAFETY: read the actual extended style on this hidden test window.
+                let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+                assert_eq!(style & WS_EX_TRANSPARENT.0 as isize != 0, ignore);
+                assert_eq!(style & WS_EX_NOACTIVATE.0 as isize != 0, passive);
+                // SAFETY: only read the foreground handle for comparison.
+                assert_ne!(unsafe { GetForegroundWindow() }, hwnd);
+            }
+        };
+        check(true);
+        for passive in [false, true] {
+            set_no_activate(&window, passive);
+            check(passive);
+        }
     }
 
     #[test]

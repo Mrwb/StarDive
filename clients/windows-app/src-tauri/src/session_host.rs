@@ -2808,16 +2808,9 @@ fn begin_island_confirm(
         .run_on_main_thread(move || {
             let visible = Instant::now() < deadline
                 && !ui_run.stopped()
-                && app_ui.get_webview_window("island").is_some_and(|win| {
-                    use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
-                    crate::island::set_no_activate(&win, true);
-                    let Ok(hwnd) = win.hwnd() else { return false };
-                    // SAFETY: the owned island is shown without activating it.
-                    unsafe {
-                        let _ = ShowWindow(windows::Win32::Foundation::HWND(hwnd.0 as _), SW_SHOWNOACTIVATE);
-                    }
-                    win.is_visible().unwrap_or(false)
-                });
+                && app_ui
+                    .get_webview_window("island")
+                    .is_some_and(|win| crate::island::show_passive(&win));
             let _ = tx.send(visible);
         })
         .is_ok()

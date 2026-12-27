@@ -11,7 +11,8 @@ from test_protocol_spec import DEFS, FakeWS, client_says, errors, jpeg
 
 
 @pytest.mark.parametrize("decision", ["approve", "cancel", "timeout", "scope", "invalid"])
-def test_windows_local_review_waits_for_one_card(decision, monkeypatch):
+@pytest.mark.parametrize("line", ["click 12 10", "press return"])
+def test_windows_local_review_waits_for_one_card(decision, line, monkeypatch):
     from brain_host import as_brain_host
 
     as_brain_host(monkeypatch, "windows")
@@ -42,7 +43,7 @@ def test_windows_local_review_waits_for_one_card(decision, monkeypatch):
         cards = []
 
         async def dispatch():
-            return await s.call("act", lines=["click 12 10"])
+            return await s.call("act", lines=[line])
 
         work = asyncio.create_task(dispatch())
         try:
@@ -69,10 +70,17 @@ def test_windows_local_review_waits_for_one_card(decision, monkeypatch):
                         else:
                             assert len(commands) == 2 and decision == "approve"
                             assert item["confirm_token"] == token and "confirm_handoff" not in item
-                            assert item["line"] == commands[0]["line"]
+                            assert item["line"] == commands[0]["line"] == line
                         await client_says(s, "computer.command.results", sent, results=[result])
                     elif ev["type"] == "confirm.request":
                         assert not errors(ev)
+                        if not commands:
+                            # Return may submit. The initial risk prompt does not
+                            # authorize a later local retry on a changed target.
+                            assert line == "press return" and data["summary"].startswith(line)
+                            assert not data["confirm_id"].startswith("local-")
+                            await client_says(s, "confirm.reply", sent, confirm_id=data["confirm_id"], approved=True)
+                            continue
                         cards.append(data)
                         assert s.status == "Waiting for you" and not work.done()
                         assert token not in json.dumps(data) and data["summary"] == summary
@@ -98,7 +106,7 @@ def test_windows_local_review_waits_for_one_card(decision, monkeypatch):
 
 
 @pytest.mark.parametrize("phrase", ["确认", "取消", "不确认"])
-def test_local_voice_never_approves_on_server(phrase):
+def test_local_voice_never_approves_on_server(phrase, monkeypatch):
     from freefall.skydive.adapters import qwen_realtime
     from freefall.live.qwen_direct import QwenDirectLiveAgent
     from test_qwen_direct_session import _pcm24k_tone
@@ -111,6 +119,16 @@ def test_local_voice_never_approves_on_server(phrase):
             s, adapter=qwen_realtime.QwenRealtimeAdapter("offline"), stream_audio_live=True
         )
         agent.duplex.gate = speech_gate()
+        s.platform = "windows"
+        verify = agent.duplex.speaker.feed_16k
+        final_checks = []
+
+        async def track(*args, **kwargs):
+            if kwargs.get("final"):
+                final_checks.append(kwargs.get("retry_short"))
+            return await verify(*args, **kwargs)
+
+        monkeypatch.setattr(agent.duplex.speaker, "feed_16k", track)
 
         async def transcribe(pcm, **kwargs):
             assert pcm
@@ -128,6 +146,7 @@ def test_local_voice_never_approves_on_server(phrase):
             await agent.duplex.events.join()
             assert not s.pending[key].done()
             assert client.answers == ([] if phrase == "不确认" else [phrase])
+            assert final_checks == [False]
             assert not client.commands
         finally:
             s.pending.pop(key, None)

@@ -257,6 +257,98 @@ def test_windows_eou_fast_speculation_and_short_silence():
     assert abort.kind == "commit_utterance" and not abort.released_actions and c3.run.status == "aborted"
 
 
+@pytest.mark.parametrize(
+    "first,second,ms,prefix,retry,accepted,calls",
+    [
+        (0.39, 0.51, 680, True, True, True, 2),
+        (0.343, 0.47, 940, True, True, True, 2),
+        (0.39, 0.43, 680, True, True, False, 2),  # Retry needs the full threshold.
+        (0.30, 0.46, 680, True, True, False, 2),  # Combined evidence still insufficient.
+        (0.10, 0.99, 680, True, True, False, 1),
+        (0.39, 0.99, 220, True, True, False, 0),
+        (0.39, 0.99, 680, False, True, False, 1),
+        (0.39, 0.99, 680, True, False, False, 1),
+        (0.43, 0.99, 1100, True, True, False, 1),
+        (0.42, 0.10, 680, True, True, True, 1),
+    ],
+)
+def test_short_voice_recheck(first, second, ms, prefix, retry, accepted, calls):
+    profile = SpeakerProfileStore(MemoryProfileBackend()).save_enrollment(
+        OWNER, model_sha256=emb.MODEL_SHA256, enabled=True
+    )
+    seen = []
+
+    class Encoder:
+        def extract_16k(self, audio, **kwargs):
+            seen.append(audio)
+            score = first if len(seen) == 1 else second
+            return OWNER * score + OTHER * np.sqrt(1 - score**2)
+
+    async def run():
+        lock = SpeakerExecutionLock("s", profile, encoder=Encoder(), threshold=0.45)
+        key = (1, "1")
+        lock.begin_utterance(*key)
+        noise = b"ab" * 2560 if prefix else b""
+        speech = b"cd" * (ms * 16)
+        if noise:
+            await lock.feed_16k(*key, noise, voiced=False)
+        # Include an interword pause that must not be trimmed.
+        await lock.feed_16k(*key, speech[:3200], voiced=True)
+        await lock.feed_16k(*key, b"ef" * 640, voiced=False)
+        await lock.feed_16k(*key, speech[3200:], voiced=True, final=True, retry_short=retry)
+        assert lock.can_dispatch_action(*key) is accepted
+        assert lock.can_upload(*key) is accepted
+        assert len(seen) == calls
+        full = speech[:3200] + b"ef" * 640 + speech[3200:]
+        if calls:
+            assert seen[0] == noise + full
+        if calls == 2:
+            assert seen[1] == full
+        assert lock.take_buffered_audio(*key) == (noise + full if accepted else b"")
+        assert not lock.take_buffered_audio(*key)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("change", ["new_utterance", "revoke"])
+def test_short_voice_recheck_never_grants_a_stale_permit(change):
+    import threading
+
+    store = SpeakerProfileStore(MemoryProfileBackend())
+    profile = store.save_enrollment(OWNER.copy(), model_sha256=emb.MODEL_SHA256, enabled=True)
+    started, release = threading.Event(), threading.Event()
+
+    class Encoder:
+        def extract_16k(self, audio, **kwargs):
+            if audio.startswith(b"ab"):
+                return 0.39 * OWNER + np.sqrt(1 - 0.39**2) * OTHER
+            started.set()
+            assert release.wait(4)
+            return OWNER
+
+    async def run():
+        lock = SpeakerExecutionLock("s", profile, encoder=Encoder(), threshold=0.45)
+        lock.begin_utterance(1, "1")
+        await lock.feed_16k(1, "1", b"ab" * 2560, voiced=False)
+        pending = asyncio.create_task(lock.feed_16k(1, "1", b"cd" * 9600, voiced=True, final=True, retry_short=True))
+        try:
+            assert await asyncio.to_thread(started.wait, 3)
+            assert not lock.can_dispatch_action(1, "1")
+            assert not lock.can_upload(1, "1")
+            if change == "new_utterance":
+                lock.begin_utterance(1, "2")
+            else:
+                profile.vector.fill(0)
+        finally:
+            release.set()
+        assert await pending == "cancel_to_closed"
+        for utterance in ("1", "2"):
+            assert not lock.can_dispatch_action(1, utterance)
+            assert not lock.take_buffered_audio(1, utterance)
+
+    asyncio.run(run())
+
+
 def test_windows_ws_eou_speculation_respects_speaker_lock(monkeypatch, tmp_path):
     """Windows WS fast-brain enables 450 ms EOU + 300 ms speculation while NEVER bypassing SpeakerExecutionLock."""
     from brain_host import as_brain_host

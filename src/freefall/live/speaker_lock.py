@@ -81,6 +81,7 @@ class SpeakerExecutionLock:
         self._speech = bytearray()
         self._unvoiced = bytearray()
         self._voiced_bytes = 0
+        self._preroll_bytes = 0
         self._mid_checked = False
         self._inflight_done: asyncio.Event | None = None
         self._pending = bytearray()
@@ -100,6 +101,7 @@ class SpeakerExecutionLock:
         self._speech.clear()
         self._unvoiced.clear()
         self._voiced_bytes = 0
+        self._preroll_bytes = 0
         self._mid_checked = False
         if self._inflight_done is not None:
             self._inflight_done.set()
@@ -192,7 +194,7 @@ class SpeakerExecutionLock:
             return "fast_stop"
         return "pending"
 
-    def _start_verify(self, *, final: bool, minimum_s: float):
+    def _start_verify(self, *, final: bool, minimum_s: float, retry_short: bool = False):
         # Publish the ticket before scheduling extraction so even a queued final frame joins it.
         self._state = ticket = replace(self.state, status="verifying")
         self._inflight_done = done = asyncio.Event()
@@ -201,17 +203,18 @@ class SpeakerExecutionLock:
             done,
             bytes(self._speech),
             voiced_bytes=self._voiced_bytes,
+            trim=self._preroll_bytes if retry_short else 0,
             final=final,
             minimum_s=minimum_s,
         )
 
     async def _run_verify(
-        self, ticket, done, audio: bytes, *, voiced_bytes: int, final: bool, minimum_s: float
+        self, ticket, done, audio: bytes, *, voiced_bytes: int, trim: int, final: bool, minimum_s: float
     ) -> Decision:
         t0 = time.perf_counter()
 
         # The worker owns the serial lock until native inference actually ends.
-        async def extract():
+        async def extract(pcm):
             async with self._serial:
                 if self.state is not ticket:
                     return None
@@ -219,11 +222,11 @@ class SpeakerExecutionLock:
                     if isinstance(self._encoder, SpeakerEncoder):
                         return await asyncio.to_thread(
                             self._encoder.extract_16k,
-                            audio,
+                            pcm,
                             minimum_s=minimum_s,
                             allow_untrimmed_short=final,
                         )
-                    return await asyncio.to_thread(self._encoder.extract_16k, audio, minimum_s=minimum_s)
+                    return await asyncio.to_thread(self._encoder.extract_16k, pcm, minimum_s=minimum_s)
                 except Exception:
                     if self.state is ticket:
                         raise
@@ -231,7 +234,25 @@ class SpeakerExecutionLock:
 
         try:
             try:
-                vector = await asyncio.shield(extract())
+                vector = await asyncio.shield(extract(audio))
+                # Windows short commands can contain up to 160 ms of pre-onset
+                # sound. Only recheck a borderline final sample, once, without
+                # that prefix. Preserve interword pauses and the upload buffer.
+                if (
+                    trim
+                    and final
+                    and voiced_bytes < RATE * 2
+                    and vector is not None
+                    and self.state is ticket
+                    and self._valid()
+                ):
+                    first = cosine_similarity(self._profile.vector, vector)
+                    if self._defer_floor <= first < self._short_threshold:
+                        clean = await asyncio.shield(extract(audio[trim:]))
+                        if clean is not None and self.state is ticket and self._valid():
+                            second = cosine_similarity(self._profile.vector, clean)
+                            if second >= self._threshold and (first + second) / 2 >= self._short_threshold:
+                                vector = clean
             except asyncio.CancelledError:
                 if self.state is ticket:
                     self._reject("cancelled")
@@ -303,7 +324,7 @@ class SpeakerExecutionLock:
                 self._inflight_done = None
 
     async def feed_16k(
-        self, epoch, utterance_id, pcm16: bytes, *, voiced: bool, final=False, background=False
+        self, epoch, utterance_id, pcm16: bytes, *, voiced: bool, final=False, background=False, retry_short=False
     ) -> Decision | asyncio.Task[Decision]:
         """Feed each frame in order. In background mode only the first extraction returns a task.
         Final verification joins it. Drain take_buffered_audio once before forwarding live frames.
@@ -327,11 +348,14 @@ class SpeakerExecutionLock:
         if pcm16:
             if voiced:
                 if self._unvoiced:
+                    if not self._voiced_bytes:
+                        self._preroll_bytes = len(self._unvoiced)
                     self._speech.extend(self._unvoiced)
                     self._unvoiced.clear()
                 self._voiced_bytes += len(pcm16)
                 self._speech.extend(pcm16)
                 if len(self._speech) > _MAX_VERIFY_BYTES:
+                    self._preroll_bytes = 0
                     del self._speech[: len(self._speech) - _MAX_VERIFY_BYTES]
             else:
                 limit = _MAX_INTERWORD_SILENCE_BYTES if self._voiced_bytes else _MAX_PREROLL_BYTES
@@ -366,4 +390,4 @@ class SpeakerExecutionLock:
         if self.too_short(epoch, utterance_id):
             return self._reject("too_short")
         min_s = min(0.28, self._min_final_s)
-        return await self._start_verify(final=True, minimum_s=min_s)
+        return await self._start_verify(final=True, minimum_s=min_s, retry_short=retry_short)

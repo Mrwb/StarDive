@@ -1809,11 +1809,14 @@ fn main() {
             }
             let voice_handle = handle.clone();
             voice_shortcut::start(move || {
-                if let Some(island) = voice_handle.get_webview_window("island") {
-                    let _ = island.unminimize();
-                    let _ = island.show();
-                }
-                let _ = voice_handle.emit_to("island", "voice-toggle", ());
+                let ui = voice_handle.clone();
+                let _ = voice_handle.run_on_main_thread(move || {
+                    if let Some(window) = ui.get_webview_window("island") {
+                        island::show_passive(&window);
+                    }
+                    // A failed restore must not block the shortcut from stopping a session.
+                    let _ = ui.emit_to("island", "voice-toggle", ());
+                });
             });
             sync_overlay_visibility(&handle);
             island::start(island.clone())?;
@@ -1827,8 +1830,9 @@ fn main() {
                 if window.label() == "island" {
                     stop(window.app_handle());
                     // Closing the floating control stops the job. Keep the control reachable.
-                    let _ = window.unminimize();
-                    let _ = window.show();
+                    if let Some(island) = window.get_webview_window("island") {
+                        island::show_passive(&island);
+                    }
                     return;
                 } else if window.label() == "main" {
                     let _ = window.emit("cancel-recording", ());

@@ -1045,7 +1045,15 @@ class QwenDuplex:
             text = c.transcript or ""
             fast = self.speaker.check_fast_stop(*c.key, text, duration_s=duration_s) == "fast_stop"
             if not fast:
-                if await self.speaker.feed_16k(*c.key, b"", voiced=False, final=True) == "cancel_to_closed":
+                # A spoken approval must pass the original verification path.
+                retry_short = (
+                    getattr(a.s, "platform", None) == "windows"
+                    and not c.local_card
+                    and not getattr(a.s, "pending", None)
+                    and getattr(a, "_pending_confirm", None) is None
+                )
+                verdict = await self.speaker.feed_16k(*c.key, b"", voiced=False, final=True, retry_short=retry_short)
+                if verdict == "cancel_to_closed":
                     await self.discard(c, "speaker_rejected")
                     return
                 if self.finishing is not c:
