@@ -11,14 +11,14 @@ import pytest
 
 from freefall.config import Config
 from freefall.server.session import Session
-from freefall.skydive.context import CHECKPOINT_VFS_PATH
+from freefall.stardive.context import CHECKPOINT_VFS_PATH
 from test_lane_c_readonly_and_memory import _new_hosted_agent, _RecordingWS
 from test_live_write_latency import _agent
 
 
 @pytest.mark.parametrize("size", [0, 1, 31, 32, 33, 95, 96, 127, 128, 129, 255, 256, 257, 4095, 65536, 183872])
 def test_disk_format_compatible_with_existing_records(size, monkeypatch):
-    from freefall.skydive import context
+    from freefall.stardive import context
 
     # The original SDENC1 implementation is the independent byte-for-byte
     # oracle. No key derivation, authentication or format change is allowed.
@@ -40,7 +40,7 @@ def test_disk_format_compatible_with_existing_records(size, monkeypatch):
 
 
 def test_large_write_uses_one_native_batch_for_the_existing_record_format(monkeypatch):
-    from freefall.skydive import context
+    from freefall.stardive import context
 
     bulk = hashlib.pbkdf2_hmac
     sizes = []
@@ -60,7 +60,7 @@ def test_large_write_uses_one_native_batch_for_the_existing_record_format(monkey
 
 
 def test_out_of_order_proxy_discovery_cannot_replace_a_newer_snapshot(tmp_path, monkeypatch):
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
 
     async def run():
         agent = _agent(tmp_path)
@@ -140,7 +140,7 @@ def test_memory_only_writer_never_calls_system_proxy_discovery(tmp_path, monkeyp
 
 
 def test_queued_checkpoint_uses_fresh_settings_and_a_stable_snapshot(tmp_path, monkeypatch):
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
     secret = 'fixture-value-"two"'
     owner = threading.get_ident()
 
@@ -184,7 +184,7 @@ def test_queued_checkpoint_uses_fresh_settings_and_a_stable_snapshot(tmp_path, m
 
 @pytest.mark.parametrize("memory_only", [False, True])
 def test_shutdown_does_not_reenter_proxy_discovery_on_the_live_loop(tmp_path, monkeypatch, memory_only):
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
     owner = threading.get_ident()
     calls = []
     password = "synthetic-last-reply"

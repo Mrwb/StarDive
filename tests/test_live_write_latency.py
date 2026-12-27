@@ -27,7 +27,7 @@ def _agent(tmp_path):
 
 
 def test_no_os_proxy_discovery_during_enqueue_or_compaction(tmp_path, monkeypatch):
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
     loop_thread = threading.get_ident()
     lookups = []
     active = False
@@ -61,13 +61,13 @@ def test_no_os_proxy_discovery_during_enqueue_or_compaction(tmp_path, monkeypatc
             assert any(not on_loop for on_loop, _ in lookups)
         finally:
             await agent.close()
-        assert _table_counts(tmp_path / "fastbrain-memory.sqlite")["history_items"] == 25
+        assert _table_counts(tmp_path / "stardive-memory.sqlite")["history_items"] == 25
 
     asyncio.run(run())
 
 
 def test_live_redaction_refreshes_credentials_and_keeps_producer_and_writer_independent(tmp_path, monkeypatch):
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
     os_password = "system-pass-alpha"
     monkeypatch.setattr(urllib.request, "getproxies", lambda: {"https": "http://demo:" + os_password + "@localhost"})
 
@@ -125,7 +125,7 @@ def test_live_redaction_refreshes_credentials_and_keeps_producer_and_writer_inde
 
 
 def test_delayed_lookup_cannot_restore_a_revoked_snapshot(tmp_path, monkeypatch):
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
 
     async def run():
         agent = _agent(tmp_path)
@@ -164,7 +164,7 @@ def test_delayed_lookup_cannot_restore_a_revoked_snapshot(tmp_path, monkeypatch)
 def test_first_typed_local_action_does_not_query_proxies_before_dispatch_or_on_loop(
     tmp_path, monkeypatch, revoke_on_ack
 ):
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
 
     async def run():
         agent = _agent(tmp_path)
@@ -207,7 +207,7 @@ def test_first_typed_local_action_does_not_query_proxies_before_dispatch_or_on_l
 
 
 def test_late_transcript_uses_live_scrubber(tmp_path, monkeypatch):
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
     password = "synthetic-transcript-secret"
     on_loop = []
     owner = threading.get_ident()
@@ -290,7 +290,7 @@ def test_live_scrubber_decodes_non_ascii_names_and_respects_custom_environments(
 
 
 def test_masking_preserves_prefixes_spacing_and_repeated_matches():
-    from freefall.skydive.context import sanitize_memory_text
+    from freefall.stardive.context import sanitize_memory_text
 
     scrub = redaction.batch_redactor(proxy_snapshot=())
     assert scrub("Bearer    demo-value Basic second-value") == "Bearer [redacted] Basic [redacted]"
@@ -304,7 +304,7 @@ def test_masking_preserves_prefixes_spacing_and_repeated_matches():
 
 def test_backlogged_writer_runs_ready_callbacks_before_next_handoff(tmp_path, monkeypatch):
     """A queued store operation must not jump ahead of an already-ready callback."""
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
 
     async def run():
         agent = _agent(tmp_path)
@@ -335,7 +335,7 @@ def test_backlogged_writer_runs_ready_callbacks_before_next_handoff(tmp_path, mo
 
 
 def test_purge_counts_cannot_be_used_as_frame_row_ids(tmp_path, monkeypatch):
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
 
     async def run():
         agent = _agent(tmp_path)
@@ -358,7 +358,7 @@ def test_purge_counts_cannot_be_used_as_frame_row_ids(tmp_path, monkeypatch):
 
 def test_blocked_disk_write_cannot_starve_confirmation_preparation(tmp_path, monkeypatch):
     """Model the last available default worker on a busy host."""
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
     calls = []
 
     def settings():
@@ -409,7 +409,7 @@ def test_blocked_disk_write_cannot_starve_confirmation_preparation(tmp_path, mon
 
 def test_disk_queue_and_close_do_not_depend_on_the_default_executor(tmp_path, monkeypatch):
     """One serial worker with a fresh context per job, retired after SQLite closes."""
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
     context = ContextVar("writer_probe", default="missing")
 
     async def run():
@@ -461,7 +461,7 @@ def test_disk_queue_and_close_do_not_depend_on_the_default_executor(tmp_path, mo
 
 
 def test_disk_close_waits_for_an_inflight_job_even_if_its_await_is_cancelled(tmp_path, monkeypatch):
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
 
     async def run():
         agent = _agent(tmp_path)
