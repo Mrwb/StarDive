@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import ssl as _ssl
 from collections.abc import Callable
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
@@ -395,6 +396,9 @@ async def _drain_refusal(stream: httpx.AsyncByteStream) -> None:
                 return
 
 
+_SSE_EOL = re.compile(r"\r\n?|\n")
+
+
 async def _sse_lines(resp: httpx.Response) -> AsyncIterator[str]:
     """Yield SSE lines split only on CR, LF and CRLF.
 
@@ -419,30 +423,22 @@ async def _sse_lines(resp: httpx.Response) -> AsyncIterator[str]:
             raise
         if text is None:
             break
-        start = 0
-        i = 0
-        n = len(text)
-        while i < n:
-            if pending_lf:
-                pending_lf = False
-                if text[i] == "\n":  # the LF half of a CRLF: not a line ending
-                    i += 1
-                    start = i
-                    continue
-            ch = text[i]
-            if ch == "\r":
-                buffer.append(text[start:i])
-                yield "".join(buffer)
-                buffer = []
-                pending_lf = True
-                start = i + 1
-            elif ch == "\n":
-                buffer.append(text[start:i])
-                yield "".join(buffer)
-                buffer = []
-                start = i + 1
-            i += 1
-        if start < n:
+        if not text:
+            continue
+        if "\n" not in text and "\r" not in text:
+            # A non-empty fragment breaks adjacency with a preceding CR.
+            pending_lf = False
+            buffer.append(text)
+            continue
+        start = 1 if pending_lf and text[0] == "\n" else 0
+        pending_lf = text[-1] == "\r"
+        # Search lazily so a consumer stopping at the first event need not split the tail.
+        while ending := _SSE_EOL.search(text, start):
+            buffer.append(text[start : ending.start()])
+            yield "".join(buffer)
+            buffer = []
+            start = ending.end()
+        if start < len(text):
             buffer.append(text[start:])
 
     if buffer:

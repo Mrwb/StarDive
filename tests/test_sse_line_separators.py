@@ -130,3 +130,25 @@ def test_drained_stream_still_closes_lines_on_a_trailing_cr():
     lines = asyncio.run(_drain_lines(httpx.Response(200, stream=stream)))
     # the trailing non-empty chunk becomes a final partial line, as before
     assert lines == ['data: {"x": "ok"}', "", "# sentinel-comment"]
+
+
+def test_lf_is_skipped_only_immediately_after_cr():
+    class TextChunks(httpx.Response):
+        async def aiter_text(self, chunk_size=None):
+            for text in ("a\r", "b", "\n", "c\r", "", "\n", "\n", "tail"):
+                yield text
+
+    assert asyncio.run(_drain_lines(TextChunks(200))) == ["a", "b", "c", "", "tail"]
+
+
+def test_unicode_sse_lines_survive_every_byte_split():
+    line = "data: 甲\u0085乙\u2028丙\u2029📝"
+    payload = (line + "\r\n\r\ndata: 后续\n").encode()
+
+    async def check():
+        for split in range(len(payload) + 1):
+            stream = _CountingStream([payload[:split], payload[split:]])
+            response = httpx.Response(200, stream=stream)
+            assert await _drain_lines(response) == [line, "", "data: 后续", "# sentinel-comment"], split
+
+    asyncio.run(check())
