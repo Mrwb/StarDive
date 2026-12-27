@@ -251,7 +251,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async { [weak self] in
                 guard sender.isActive, NSWorkspace.shared.frontmostApplication?.processIdentifier == getpid(),
                       let previous = self?.previousApplication, previous.processIdentifier != getpid(),
-                      !previous.isTerminated, sender.modalWindow == nil else { return }
+                      !previous.isTerminated, sender.modalWindow == nil, sender.keyWindow == nil else { return }
                 sender.yieldActivation(to: previous)
                 previous.activate()
             }

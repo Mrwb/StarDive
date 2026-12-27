@@ -165,6 +165,8 @@ def test_normal_launch_and_reopen_preserve_keyboard_focus():
     assert "app.setActivationPolicy(.regular)" in launch
     reopen = main.split("func applicationShouldHandleReopen", 1)[1].split("return false", 1)[0]
     assert "openCommandBox()" not in reopen
+    deferred = reopen.split("DispatchQueue.main.async", 1)[1].split("sender.yieldActivation(to:", 1)[0]
+    assert "sender.keyWindow == nil" in deferred and "sender.modalWindow == nil" in deferred
     assert "yieldActivation(to:" in reopen
     assert "frontmostApplication" in reopen
     assert "existing.activate()" not in read(app / "AppInstallLifecycle.swift")
