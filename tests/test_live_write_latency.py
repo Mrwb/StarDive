@@ -360,6 +360,26 @@ def test_custom_scrubber_result_cannot_hide_field_labels():
     assert sanitize_memory_text("pwd:123456", scrub=CustomString) == "pwd:[redacted]"
 
 
+def test_symbol_only_log_still_masks_configured_values_and_url_credentials(monkeypatch):
+    from freefall.stardive.context import sanitize_memory_text
+
+    def unexpected(*_args):
+        pytest.fail("ran labelled credential rules over an unlabelled symbol stream")
+
+    raw = "0123456789" * 160
+    scrub = redaction.batch_redactor(["9876543210"], proxy_snapshot=())
+    with monkeypatch.context() as m:
+        m.setattr(redaction, "_PATTERNS", [(SimpleNamespace(sub=unexpected), "")])
+        assert scrub(raw) == raw
+        assert scrub("示例数值，" * 100) == "示例数值，" * 100
+    assert scrub(raw + " 9876543210") == raw + " [redacted]"
+    assert scrub(raw + " 1://1:111111@2") == raw + " 1://[redacted]@2"
+    assert sanitize_memory_text(raw + " otp=1234", scrub=scrub) == raw + " otp=[redacted]"
+    assert scrub(raw + " ?key=abc") == raw + " ?key=[redacted]"
+    assert scrub(raw + " Authorization: Bearer abcdef") == raw + " Authorization: Bearer [redacted]"
+    assert scrub(raw + " ?ſİg=abc") == raw + " ?ſİg=[redacted]"
+
+
 def test_masking_preserves_prefixes_spacing_and_repeated_matches():
     from freefall.stardive.context import sanitize_memory_text
 

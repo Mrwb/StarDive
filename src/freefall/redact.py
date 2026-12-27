@@ -62,6 +62,11 @@ def _mask_scheme(match: re.Match[str]) -> str:
     return match[1] + " " + MARK
 
 
+# Every rule below requires at least two adjacent letters in a scheme,
+# field name or token prefix. Include the same Unicode case equivalences
+# as the rules. Literal secrets and URL userinfo have no such restriction.
+_LETTER_PAIR = re.compile(r"[a-z][a-z]", re.I)
+
 # Callables avoid preparing backreference templates on every field, even
 # when the line contains no credentials. The matching rules stay identical.
 _PATTERNS: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
@@ -345,6 +350,8 @@ def batch_redactor(
                 text = text.replace(value, MARK)
         if "://" in text:
             text = _TOKEN.sub(_scrub_url_credentials, text)
+        if type(text) is str and len(text) >= 256 and not _LETTER_PAIR.search(text):
+            return text
         for pattern, repl in _PATTERNS:
             text = pattern.sub(repl, text)
         return text
