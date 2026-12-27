@@ -22,7 +22,7 @@ DEFAULT_LOG_LIMIT = 300
 DEFAULT_LINE_LIMIT = 400
 
 AGENTS = frozenset({"stardive", "planner", "seed"})
-EVENTS = frozenset({"session_start", "step", "tool", "turn_end", "session_end", "speaker_rejected"})
+EVENTS = frozenset({"session_start", "step", "timing", "tool", "turn_end", "session_end", "speaker_rejected"})
 SPEAKER_REASONS = frozenset(
     {
         "too_short",
@@ -238,7 +238,15 @@ _KEY_ORDER: tuple[str, ...] = (
     "barge",
     "ws_roll",
     "compactions",
+    "fseq",
+    "cap_send_ms",
+    "frame_age_ms",
+    "prep_ms",
     "ttft_ms",
+    "tok_ready_ms",
+    "disp_ack_ms",
+    "send_inj_ms",
+    "cap_inj_ms",
     "dur_ms",
     "in_tok",
     "out_tok",
@@ -269,7 +277,15 @@ _INT_KEYS = frozenset(
         "barge",
         "ws_roll",
         "compactions",
+        "fseq",
+        "cap_send_ms",
+        "frame_age_ms",
+        "prep_ms",
         "ttft_ms",
+        "tok_ready_ms",
+        "disp_ack_ms",
+        "send_inj_ms",
+        "cap_inj_ms",
         "dur_ms",
         "in_tok",
         "out_tok",

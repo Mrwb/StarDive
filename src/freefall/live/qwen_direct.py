@@ -64,6 +64,8 @@ from ..server.action_approval import sensitive_intent as is_sensitive_intent
 from ..stardive.action_barrier import (
     PostActionBarrier,
     ReplayLockState,
+    StepDispatchClock,
+    compute_step_stage_timing,
     is_proven_post_action_frame as _is_proven_post_action_frame,
 )
 from ..stardive.arbiter import matches_option
@@ -1073,6 +1075,7 @@ class QwenDirectLiveAgent:
             "barge_ins": 0,
             "takeovers": 0,
             "ttfts_ms": deque(maxlen=200),
+            "stage_timings": deque(maxlen=200),
             "last_error": "",
             "ws_rollovers": 0,
         }
@@ -3683,6 +3686,7 @@ class QwenDirectLiveAgent:
                 is_realtime_ws = self.adapter.arch == "realtime_ws"
                 in_place_ws = bool(getattr(self.adapter, "max_hot_ws_turns", None))
                 step_t0 = time.monotonic()
+                step_session_t = self.s.clock.now()
                 frame_ts = step_t0
                 step_remapped_lines: list[str] = []
                 step_verbs: list[str] = []
@@ -3732,6 +3736,7 @@ class QwenDirectLiveAgent:
                                 next_tier, next_inspect_src, next_inspect_focus = "cruise", "none", None
                     pending_click = None
                     step_t0 = time.monotonic()
+                    step_session_t = self.s.clock.now()
                     frame_ts = step_t0
                     # Trace v1 reserves "other" for sources outside INSPECT_SOURCES.
                     step_inspect_src = "other" if next_inspect_src == "watchdog" else next_inspect_src
@@ -3894,6 +3899,10 @@ class QwenDirectLiveAgent:
                 defer_barge_in = interrupted and bool(step_pcm)
                 terminal_event: StreamActionEvent | None = None
                 last_action: ActionCommand | None = None
+                first_tok_t: float | None = None
+                first_ready_t: float | None = None
+                model_submit_t: float | None = None
+                step_dispatch_clock = StepDispatchClock()
 
                 async def consume(
                     events,
@@ -3910,6 +3919,7 @@ class QwenDirectLiveAgent:
                     step_crop_box=step_crop_box,
                     step_crop_src_dim=step_crop_src_dim,
                     step_remapped_lines=step_remapped_lines,
+                    step_dispatch_clock=step_dispatch_clock,
                 ):
                     nonlocal \
                         control, \
@@ -3922,10 +3932,12 @@ class QwenDirectLiveAgent:
                         last_action, \
                         step_pixel_changed
                     nonlocal terminal_event, input_hint, unverified_typing, replied_this_step
-                    nonlocal turn_model_inspect, sensitive_intent, pending_confirm_for_turn
+                    nonlocal turn_model_inspect, sensitive_intent, pending_confirm_for_turn, first_ready_t
                     for ev in events:
                         if control != "continue" or self._cancel_event.is_set():
                             return
+                        if ev.kind == "ready" and ev.command is not None and first_ready_t is None:
+                            first_ready_t = time.monotonic()
                         if ev.kind == "ready" and ev.verb not in _SPEECH_SAFE_VERBS:
                             await self.wait_for_speech()
                         # response.done may revoke a queued action during the hold.
@@ -4008,6 +4020,7 @@ class QwenDirectLiveAgent:
                                     generation=_turn_write_gen(),
                                     confirm_token=approved_item.token,
                                     barrier=barrier,
+                                    dispatch_clock=step_dispatch_clock,
                                 )
                             else:
                                 rcpt, control = "ignored", "continue"
@@ -4054,6 +4067,7 @@ class QwenDirectLiveAgent:
                                     progress=progress,
                                     generation=_turn_write_gen(),
                                     barrier=barrier,
+                                    dispatch_clock=step_dispatch_clock,
                                 )
                         if control == "authority_blocked":
                             blocked_reason = rcpt
@@ -4228,6 +4242,7 @@ class QwenDirectLiveAgent:
                             has_voice=bool(step_pcm),
                         )
                     started = time.monotonic()
+                    model_submit_t = started
                     turn_ws = getattr(self.adapter, "_ws", None)
                     stream = (
                         self.duplex.stream(stream_kwargs, turn_authority)
@@ -4243,10 +4258,11 @@ class QwenDirectLiveAgent:
                                 blocked_reason = reason
                                 break
                             if not raw_chunks:
+                                first_tok_t = time.monotonic()
                                 self._trace(
                                     "first_output",
                                     step=turn_rec.step_id,
-                                    ttft_ms=round((time.monotonic() - started) * 1000, 1),
+                                    ttft_ms=round((first_tok_t - started) * 1000, 1),
                                 )
                             raw_chunks.append(delta)
                             if defer_barge_in:
@@ -4637,6 +4653,7 @@ class QwenDirectLiveAgent:
                     )
                 if tel.error:
                     turn_err = tel.error
+                step_end_t = time.monotonic()
                 step_trace_fields: dict[str, Any] = {
                     "turn": self.stats["turns"],
                     "step": turn_rec.step_id,
@@ -4654,7 +4671,7 @@ class QwenDirectLiveAgent:
                     "verbs": step_verbs or ["none"],
                     "ctrl": control,
                     "rcpt": executed or ([f"error:{tel.error}"] if tel.error else ["no_command"]),
-                    "dur_ms": round((time.monotonic() - step_t0) * 1000),
+                    "dur_ms": round((step_end_t - step_t0) * 1000),
                 }
                 if scaled is not None and scaled.jpeg_quality > 0:
                     step_trace_fields["jpeg_q"] = scaled.jpeg_quality
@@ -4677,6 +4694,31 @@ class QwenDirectLiveAgent:
                 if tel.error:
                     step_trace_fields["err"] = tel.error
                 self._emit_diag_trace(**step_trace_fields)
+                stage_timing = compute_step_stage_timing(
+                    frame=raw_frame,
+                    step_session_t=step_session_t,
+                    step_t0=step_t0,
+                    model_submit_t=model_submit_t,
+                    first_tok_t=first_tok_t,
+                    first_ready_t=first_ready_t,
+                    step_end_t=step_end_t,
+                    dispatch=step_dispatch_clock,
+                    adapter_ttft_ms=tel.ttft_ms if tel.ttft_ms > 0 else None,
+                )
+                timing_fields = stage_timing.to_trace_fields()
+                if timing_fields:
+                    self.stats["stage_timings"].append(
+                        {"turn": self.stats["turns"], "step": turn_rec.step_id, "idx": index, **timing_fields}
+                    )
+                    self._emit_diag_trace(
+                        turn=self.stats["turns"],
+                        step=turn_rec.step_id,
+                        idx=index,
+                        ev="timing",
+                        **{"in": turn_in},
+                        mode=self.s.mode,
+                        **timing_fields,
+                    )
 
                 if tel.error or terminal or not executed:
                     if tel.error:
@@ -5030,6 +5072,7 @@ class QwenDirectLiveAgent:
         generation: int | None = None,
         confirm_token: str | None = None,
         barrier: PostActionBarrier | None = None,
+        dispatch_clock: StepDispatchClock | None = None,
     ) -> tuple[str, str]:
         is_click = cmd.verb in ("click", "double_click", "right_click")
         if not is_click:
@@ -5232,9 +5275,16 @@ class QwenDirectLiveAgent:
             self._awaiting_action_effect = True
             try:
                 began_ai = self._begin_ai_pointer_move(parsed.verb, parsed.args, raw_frame)
+                dispatch_t = self.s.clock.now()
                 try:
                     await self.s.live_act([line], step=step)
                 finally:
+                    if dispatch_clock is not None and step.acknowledged_at is not None:
+                        dispatch_clock.record(
+                            dispatch_t=dispatch_t,
+                            ack_t=step.acknowledged_at,
+                            client_at=step.client_at,
+                        )
                     self.stats["commands_dispatched"] += int(step.sent)
                     actually_moved = bool(step.sent and not getattr(step, "not_executed", False))
                     if began_ai:
@@ -5669,9 +5719,18 @@ class QwenDirectLiveAgent:
             raw_elapsed = (time.monotonic() - frame_ts) * 1000.0
             if raw_elapsed > 0.0:
                 item["elapsed_credit_ms"] = round(raw_elapsed, 1)
+        dispatch_t = self.s.clock.now()
         reply = await self.s.request(self.s.cmd_id, "computer.commands", 15, cmds=[item])
         self.stats["commands_dispatched"] += 1
         if reply and reply.get("ok") is True:
+            if dispatch_clock is not None:
+                raw_at = reply.get("at")
+                client_at = float(raw_at) if type(raw_at) in (int, float) else None
+                dispatch_clock.record(
+                    dispatch_t=dispatch_t,
+                    ack_t=self.s.clock.now(),
+                    client_at=client_at,
+                )
             return "ok", "continue"
         return f"rejected:{(reply or {}).get('error', 'no_ack')}", "continue"
 
