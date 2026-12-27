@@ -443,13 +443,9 @@ def parse_dsl_line(line: str) -> ActionCommand | None:
 
     if verb == "type":
         if rest[:1].translate(_SMART) in "\"'":
-            parsed_q = _parse_single_quoted(rest)
-            if parsed_q is not None:
-                text = parsed_q
-            elif verb_word[:1].isupper():
-                text = ""
-            else:
-                text = rest
+            # Never interpret malformed quoted input as raw text. Returning
+            # None lets the stream parser quarantine any continuation lines.
+            text = _parse_single_quoted(rest)
         else:
             text = "" if verb_word[:1].isupper() else rest
         return ActionCommand("type", {"text": text}, raw=raw) if text else None
