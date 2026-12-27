@@ -99,6 +99,81 @@ def _snapshot_memory_key(snapshot: str) -> str:
 class HostedError(ProviderError):
     """Only fixed, user-facing reasons may cross the gateway boundary."""
 
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
+        super().__init__(message, status=status_code)
+        self.status_code = status_code
+
+
+_FATAL_HOSTED_HTTP_CODES = frozenset({401, 402, 403, 422})
+_FATAL_HOSTED_WS_CODES = frozenset({4401, 4402, 4403, 4422})
+
+
+def fatal_hosted_status(exc: BaseException) -> int | None:
+    """Return the normalized HTTP-like status (401/402/403/422) for unrecoverable hosted errors."""
+    if isinstance(exc, InvalidStatus):
+        code = exc.response.status_code
+        return code if code in _FATAL_HOSTED_HTTP_CODES else None
+    if isinstance(exc, ConnectionClosed) and exc.rcvd:
+        code = exc.rcvd.code
+        return code - 4000 if code in _FATAL_HOSTED_WS_CODES else None
+    if isinstance(exc, raixis_auth.RaixisAuthError):
+        if exc.status_code in _FATAL_HOSTED_HTTP_CODES:
+            return exc.status_code
+        low = str(exc).lower()
+        if "not signed in" in low or "session expired" in low:
+            return 401
+        return None
+    status = getattr(exc, "status_code", None)
+    if not isinstance(status, int) or isinstance(status, bool):
+        status = getattr(exc, "status", None)
+    if isinstance(status, int) and not isinstance(status, bool):
+        if status in _FATAL_HOSTED_HTTP_CODES:
+            return status
+        if status in _FATAL_HOSTED_WS_CODES:
+            return status - 4000
+    if isinstance(exc, HostedError):
+        msg = str(exc)
+        if any(k in msg for k in ("积分不足", "欠费")):
+            return 402
+        if any(k in msg for k in ("登录", "未登录")):
+            return 401
+        if "未开通" in msg or "开通" in msg:
+            return 403
+        if "安全审核" in msg:
+            return 422
+    return None
+
+
+def fatal_telemetry_status(error: object) -> int | None:
+    """Return 401/402/403/422 if a realtime telemetry error code is unrecoverable in hosted mode."""
+    code = _extract_error_code(error).lower()
+    if any(k in code for k in ("4402",)):
+        return 402
+    if any(k in code for k in ("4401",)):
+        return 401
+    if any(k in code for k in ("4403",)):
+        return 403
+    if any(
+        k in code for k in ("4422", "data_inspection", "datainspection", "content_filter", "safety", "inappropriate")
+    ):
+        return 422
+    status = _refusal_status(code)
+    if status in (401, 402, 403):
+        return status
+    return None
+
+
+def is_fatal_hosted_error(exc: BaseException) -> bool:
+    return fatal_hosted_status(exc) is not None
+
+
+def hosted_error_event_code(status: int | None) -> str:
+    if status == 402:
+        return "insufficient_credits"
+    if status == 401:
+        return "auth_expired"
+    return "live_error"
+
 
 def hosted_error(exc: Exception) -> str:
     if isinstance(exc, HostedError):
@@ -117,6 +192,7 @@ def hosted_error(exc: Exception) -> str:
         401: "锐识登录已过期，请重新登录。",
         402: "锐识积分不足，请充值后恢复监听。",
         403: "请确认锐识账号已开通千问实时语音。",
+        422: "当前画面或内容未通过安全审核，请切换窗口或换一种说法重试。",
         429: "锐识实时请求过于频繁，请稍后重试。",
         500: "锐识实时服务暂不可用，请稍后重试。",
         502: "锐识实时服务暂不可用，请稍后重试。",
@@ -126,6 +202,7 @@ def hosted_error(exc: Exception) -> str:
         4401: "锐识登录已过期，请重新登录。",
         4402: "锐识积分不足，请充值后恢复监听。",
         4403: "请确认锐识账号已开通千问实时语音。",
+        4422: "当前画面或内容未通过安全审核，请切换窗口或换一种说法重试。",
         4429: "锐识实时连接过多，请关闭其他监听后重试。",
         4500: "锐识实时服务暂不可用，请稍后重试。",
         4502: "锐识实时服务暂不可用，请稍后重试。",
@@ -161,6 +238,7 @@ def direct_error(exc: Exception) -> str:
         4401: "千问 API 密钥无效或已过期，请检查密钥设置。",
         4402: "千问账户欠费或额度不足，请充值后再试。",
         4403: "当前千问 API 密钥无权访问所选实时模型，请检查模型权限。",
+        4422: "当前画面或内容未通过安全审核，请切换窗口或换一种说法重试。",
         4429: "千问实时请求过于频繁或并发超限，请稍后重试。",
         4500: "千问实时服务暂不可用，请稍后重试。",
         4502: "千问实时服务暂不可用，请稍后重试。",
@@ -179,7 +257,7 @@ def _extract_error_code(error: object) -> str:
     if isinstance(error, dict):
         for key in ("code", "type"):
             val = error.get(key)
-            if isinstance(val, int) and val in (402, 429, 4402, 4429):
+            if isinstance(val, int) and val in (401, 402, 403, 422, 429, 4401, 4402, 4403, 4422, 4429):
                 return str(val)
             if isinstance(val, str) and val.strip():
                 return val.strip()[:64]
@@ -190,10 +268,15 @@ def _extract_error_code(error: object) -> str:
 
 
 def _refusal_status(code: str) -> int | None:
-    if any(k in code for k in ("throttling", "ratelimit", "rate_limit", "too_many", "429")):
+    low = code.lower()
+    if any(k in low for k in ("throttling", "ratelimit", "rate_limit", "too_many", "429")):
         return 429
-    if any(k in code for k in ("arrearage", "insufficient", "quota", "balance", "payment", "402")):
+    if any(k in low for k in ("arrearage", "insufficient", "quota", "balance", "payment", "credit", "debt", "402")):
         return 402
+    if any(k in low for k in ("invalidapikey", "authentication", "unauthorized", "invalid_api_key", "401")):
+        return 401
+    if any(k in low for k in ("accessdenied", "forbidden", "permission", "403")):
+        return 403
     return None
 
 
@@ -215,8 +298,8 @@ def realtime_error_message(error: object, *, hosted: bool = False) -> str:
         return "锐识实时请求过于频繁，请稍后重试。" if hosted else "千问实时请求过于频繁，请稍后重试。"
     if status == 402:
         return "锐识积分不足，请充值后恢复监听。" if hosted else "千问账户欠费或额度不足，请充值后再试。"
-    if any(k in code for k in ("datainspection", "content_filter", "safety", "inappropriate")):
-        return "当前内容未通过安全审核，请换一种说法重试。"
+    if any(k in code for k in ("data_inspection", "datainspection", "content_filter", "safety", "inappropriate")):
+        return "当前画面或内容未通过安全审核，请切换窗口或换一种说法重试。"
     if any(k in code for k in ("modelnotfound", "invalid_model", "model_not_found", "404")):
         return "所选千问实时模型不可用，请检查模型配置。"
     if any(k in code for k in ("invalidparameter", "invalid_request", "bad_request", "400")):
@@ -234,9 +317,8 @@ def realtime_error_message(error: object, *, hosted: bool = False) -> str:
 
 class GatewayRefusal(HostedError):
     def __init__(self, message: str, stage: str, status_code: int, retry_after_s: int | None = None):
-        super().__init__(message)
+        super().__init__(message, status_code=status_code)
         self.stage = stage
-        self.status_code = status_code
         self.sent = stage in ("append", "turn")
         self.recoverable_goal = True
         self.retry_after_s = retry_after_s
@@ -274,7 +356,7 @@ def _authorize(base: str, model: str, token: str) -> None:
     account = raixis_auth.fetch_account(api_base_url=base, access_token=token)
     models = account.get("realtime_models")
     if not isinstance(models, list) or not all(isinstance(m, str) for m in models) or model not in models:
-        raise HostedError("当前锐识账号未开通千问实时语音。")
+        raise HostedError("当前锐识账号未开通千问实时语音。", status_code=403)
 
 
 def _session_update(prompt: str) -> str:
@@ -376,6 +458,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         self._handshake_ws: ClientConnection | _ObservedSocket | None = None
         self._ws: ClientConnection | _ObservedSocket | None = None
         self._system_prompt = ""
+        self._acked_system_prompt: str | None = ""
         self._sent_any_audio = False
         self._ws_turn_items: list[_WsTurn] = []
         self._goal_item_id: str | None = None
@@ -419,6 +502,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
 
     def _reset_socket_state(self, *, preserve_goal: bool = False) -> None:
         self._sent_any_audio = False
+        self._acked_system_prompt = None
         self._ws_turn_items.clear()
         self._goal_item_id = None
         self._pinned_audio_item_id = None
@@ -433,11 +517,19 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
         async with self._session_lock:
             if self._ws is None:
                 await self._open_session(system_prompt)
+                return
+            if not self._prestreamed and self._acked_system_prompt != self._system_prompt:
+                if not await self._sync_system_prompt_locked(self._ws, preserve_goal=True):
+                    await self._open_session(self._system_prompt)
 
     async def _open_session(self, system_prompt: str) -> None:
         self._reset_socket_state(preserve_goal=True)
         try:
             await self._connect(system_prompt)
+            if self._ws is not None and self._acked_system_prompt is None:
+                # Subclasses overriding _connect() publish a ready socket directly.
+                self._system_prompt = system_prompt
+                self._acked_system_prompt = system_prompt
         except (Exception, asyncio.CancelledError) as exc:
             if self.hosted_session is not None and isinstance(exc, Exception):
                 refusal = _refusal(exc, "handshake")
@@ -457,10 +549,35 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 if isinstance(exc, (InvalidStatus, ConnectionClosed, TimeoutError)):
                     raise ProviderError(direct_error(exc)) from None
                 raise
-            raise HostedError(hosted_error(exc)) from None
+            raise HostedError(hosted_error(exc), status_code=status if isinstance(status, int) else None) from None
 
     async def _ws_send(self, ws: ClientConnection | _ObservedSocket, raw: str | bytes) -> None:
         await ws_send_bounded(ws, raw, timeout_s=self._send_timeout_s)
+
+    async def _sync_system_prompt_locked(
+        self,
+        ws: ClientConnection | _ObservedSocket,
+        *,
+        preserve_goal: bool = False,
+    ) -> bool:
+        """Flush a deferred session.update while holding _session_lock on an idle socket."""
+        while self._ws is ws and not self._prestreamed and self._acked_system_prompt != self._system_prompt:
+            prompt = self._system_prompt
+            try:
+                await self._ws_send(ws, _session_update(prompt))
+                await wait_for_qwen_session(ws, "session.updated", 5)
+                if self._ws is ws:
+                    self._acked_system_prompt = prompt
+            except (Exception, asyncio.CancelledError) as exc:
+                if self._ws is ws:
+                    if preserve_goal:
+                        await self.retire_socket(abort=True, preserve_goal=True)
+                    else:
+                        await self.close(abort=True)
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
+                return False
+        return self._ws is ws
 
     async def update_system_prompt(self, system_prompt: str) -> None:
         """Refresh instructions on an idle warm socket when session mode/capabilities change."""
@@ -470,19 +587,12 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             return
         async with self._session_lock:
             ws = self._ws
-            if ws is None or system_prompt == self._system_prompt:
-                return
             self._system_prompt = system_prompt
+            if ws is None or self._acked_system_prompt == system_prompt:
+                return
             if self._prestreamed:
                 return
-            try:
-                await self._ws_send(ws, _session_update(system_prompt))
-                await wait_for_qwen_session(ws, "session.updated", 5)
-            except (Exception, asyncio.CancelledError) as exc:
-                if self._ws is ws:
-                    await self.close(abort=True)
-                if isinstance(exc, asyncio.CancelledError):
-                    raise
+            await self._sync_system_prompt_locked(ws, preserve_goal=False)
 
     async def _ensure_authorized(self, base: str, model: str, token: str) -> None:
         key = _AuthorizationKey(
@@ -513,7 +623,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             raise
         if not token:
             self._authorization = None
-            raise HostedError("请先登录锐识账号。")
+            raise HostedError("请先登录锐识账号。", status_code=401)
         can_refresh = not env_token
         while True:
             stage = "account"
@@ -580,6 +690,7 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
                 await self._ws_send(ws, _session_update(prompt))
                 await wait_for_qwen_session(ws, "session.updated", on_error=check)
                 if self._handshake_ws is ws and prompt == self._system_prompt:
+                    self._acked_system_prompt = prompt
                     self._ws, self._handshake_ws = ws, None
                     return
             raise asyncio.CancelledError
@@ -695,6 +806,17 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             prestreamed_audio = bool(required_prefix_bytes)
         if self._ws is None:
             await self.open(context.system_prompt)
+        elif not self._prestreamed and self._acked_system_prompt != self._system_prompt:
+            async with self._session_lock:
+                if self._ws is not None and not self._prestreamed and self._acked_system_prompt != self._system_prompt:
+                    if not await self._sync_system_prompt_locked(self._ws, preserve_goal=True):
+                        if required_prefix_bytes is not None:
+                            raise ConnectionError("audio prefix retired")
+                        await self._open_session(self._system_prompt)
+                elif self._ws is None:
+                    if required_prefix_bytes is not None:
+                        raise ConnectionError("audio prefix retired")
+                    await self._open_session(self._system_prompt)
         ws = self._ws
         assert ws is not None
         completed = False
@@ -748,6 +870,25 @@ class QwenRealtimeAdapter(ModelSessionAdapter):
             not prestreamed_audio or (audio_pcm is not None and not audio_pcm.startswith(self._prestreamed))
         ):
             await self.clear_live_audio()
+        if self._acked_system_prompt != self._system_prompt:
+            async with self._session_lock:
+                if self._ws is not ws:
+                    raise ConnectionError("audio socket retired")
+                if self._prestreamed and self._acked_system_prompt != self._system_prompt:
+                    # DashScope binds session instructions at the first input_audio_buffer.append:
+                    # applying session.update while audio is still buffered leaves this turn running
+                    # under the previous instructions. Clear first so session.update takes effect on
+                    # turn 1, then replay the utterance under the updated instructions.
+                    replay_prefix = bytes(self._prestreamed)
+                    await self.clear_live_audio()
+                    if audio_pcm is None:
+                        audio_pcm = replay_prefix
+                    prestreamed_audio = False
+                if self._ws is not ws:
+                    raise ConnectionError("audio socket retired")
+                if not self._prestreamed and self._acked_system_prompt != self._system_prompt:
+                    if not await self._sync_system_prompt_locked(ws, preserve_goal=True):
+                        raise ConnectionError("system prompt sync failed")
         has_prestreamed = bool(self._prestreamed)
         has_audio = bool(audio_pcm) or has_prestreamed
         tel = TurnTelemetry(
