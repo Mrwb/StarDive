@@ -696,6 +696,12 @@ class _LiveContext(ContextManager):
             if target_store.path == ":memory:":
                 persist_one()
                 return
+            # Run ready input and revocation callbacks before a disk write
+            # competes for the GIL. Keep the worker's locked check too, since
+            # another clear can arrive after submission.
+            await asyncio.sleep(0)
+            if rev != self._rev:
+                return
             result = await asyncio.to_thread(persist_one)
             if step is not None and result is not None and rev == self._rev:
                 self._record_archive_id(step, result)

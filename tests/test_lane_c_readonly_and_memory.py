@@ -615,6 +615,41 @@ def test_retiring_disk_writer_keeps_the_loop_available_until_close_finishes(tmp_
 # ---------------------------------------------------------------------------
 
 
+def test_ready_revocation_prevents_stale_frame_submission(tmp_path, monkeypatch):
+    """An already queued clear takes precedence over dispatching a CPU-heavy frame."""
+    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "lane-c-jitter-bench-key-32bytes!")
+
+    async def run():
+        ws = _RecordingWS()
+        s = ws.session = Session(Config(data_dir=str(tmp_path), stt="none"), ws)
+        s.owner = True
+        s.memory = "enabled"
+        agent = s.live = _new_hosted_agent(s)
+        ctx = agent.context
+        submitted = []
+        writes = []
+        to_thread = asyncio.to_thread
+
+        async def track(fn, *args, **kwargs):
+            submitted.append(fn)
+            return await to_thread(fn, *args, **kwargs)
+
+        try:
+            assert ctx.store.path != ":memory:"
+            with monkeypatch.context() as mp:
+                mp.setattr(asyncio, "to_thread", track)
+                asyncio.get_running_loop().call_soon(lambda: ctx.revoke_all(writer_active=False))
+                await ctx.persist(ctx.generation, 1, lambda: writes.append(1))
+            assert not submitted
+            assert not writes
+            await ctx.persist(ctx.generation, 2, lambda: writes.append(2))
+            assert writes == [2]
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
 def test_25_frame_encrypted_async_write_event_loop_jitter_under_2ms(tmp_path, monkeypatch):
     """Queuing and encrypting 25 full frames to disk WAL SQLite must keep event-loop jitter < 2 ms."""
     # Redaction scans the environment and resolves proxies on every enqueue.
