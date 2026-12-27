@@ -1793,12 +1793,14 @@ class ContextManager:
     def hydrated(self) -> bool:
         return self._hydrated
 
-    def _current_turn_sensitive(self) -> bool:
+    def _current_turn_sensitive(self, turn: TurnRecord | None = None) -> bool:
+        if turn is not None and _contains_sensitive_intent(turn.user_text):
+            return True
         if self._goal is not None and _contains_sensitive_intent(self._goal[1]):
             return True
-        if self._window_turns and _contains_sensitive_intent(self._window_turns[-1].user_text):
-            return True
-        return False
+        # A late result can belong to an older turn. Check the live tail too, unless it was just scanned.
+        latest = self._window_turns[-1] if self._window_turns else None
+        return latest is not None and latest is not turn and _contains_sensitive_intent(latest.user_text)
 
     def checkpoint_payload(self) -> str:
         payload = {
@@ -2276,7 +2278,7 @@ class ContextManager:
         )
 
     def finish_turn(self, turn: TurnRecord, assistant_text: str, receipt: str = "") -> None:
-        sensitive = _contains_sensitive_intent(turn.user_text) or self._current_turn_sensitive()
+        sensitive = self._current_turn_sensitive(turn)
         turn.user_text = sanitize_memory_text(turn.user_text)
         turn.assistant_text = sanitize_memory_text(assistant_text, redact_type_lines=sensitive)
         if receipt:

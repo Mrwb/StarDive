@@ -647,6 +647,34 @@ def test_cold_memory_store_encrypts_all_sensitive_four_table_columns(tmp_path):
         store.close()
 
 
+@pytest.mark.parametrize("live", [False, True])
+def test_turn_intent_scans_the_latest_record_once_but_keeps_late_results_sensitive(monkeypatch, live):
+    from freefall.stardive import context
+
+    monkeypatch.setattr("os.environ", {})
+    monkeypatch.setattr("freefall.redact.proxy_passwords", lambda: [])
+    pattern = context._SENSITIVE_INTENT_RE
+    seen = []
+
+    def search(text):
+        seen.append(text)
+        return pattern.search(text)
+
+    monkeypatch.setattr(context, "_SENSITIVE_INTENT_RE", SimpleNamespace(search=search))
+    store = SimpleNamespace(path=":memory:", archive_turn=lambda turn: None, _archive_turn=lambda turn, prefix: None)
+    ctx = (_LiveContext if live else ContextManager)(store=store)
+    finish = ctx.queue_turn if live else ctx.finish_turn
+    first = ctx.start_turn(user_text="ordinary text", frame=None)
+    finish(first, "type example", "ok")
+    assert seen.count(first.user_text) == 1
+    assert first.assistant_text == "type example"
+
+    late = ctx.start_turn(user_text="ordinary text", frame=None)
+    ctx.start_turn(user_text="another step", frame=None, sei_note="验证码")
+    finish(late, "type example", "ok")
+    assert late.assistant_text == "type [redacted]"
+
+
 def test_live_context_compaction_preserves_active_goal_like_context_manager():
     """_LiveContext must retain Active goal (self._header_goal) across compaction, matching ContextManager."""
     policy = CompactionPolicy(max_hot_images=2, max_turns_before_compact=3, max_est_tokens=64_000)
