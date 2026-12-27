@@ -162,25 +162,25 @@ extension SettingsView {
                 state.speakerProfile.refresh()
             }
         let isOfficial = RaixisAccount.isRaixisOnly(edition: state.edition)
-        PreferenceGroup(isOfficial ? tr("语音识别", "Speech recognition") : tr("语音转文字", "Speech to text"), icon: "waveform") {
-            PreferenceRow(tr("口语语言", "Spoken language")) {
-                let languageOptions = BrainLaunch.Voice.languages.map { option in
-                    let zhName = option.code == "" ? "自动检测"
-                        : Locale(identifier: "zh-Hans").localizedString(forLanguageCode: option.code) ?? option.name
-                    return SeedSelectOption(option.code, title: tr(zhName, option.name))
+        if !isOfficial {
+            PreferenceGroup(tr("语音转文字", "Speech to text"), icon: "waveform") {
+                PreferenceRow(tr("口语语言", "Spoken language")) {
+                    let languageOptions = BrainLaunch.Voice.languages.map { option in
+                        let zhName = option.code == "" ? "自动检测"
+                            : Locale(identifier: "zh-Hans").localizedString(forLanguageCode: option.code) ?? option.name
+                        return SeedSelectOption(option.code, title: tr(zhName, option.name))
+                    }
+                    SeedSelect(
+                        tr("口语语言", "Spoken language"),
+                        selection: Binding(get: { state.voiceLanguage }, set: { code in
+                            state.voiceLanguage = code
+                            state.brainSettingsChanged()
+                        }),
+                        options: languageOptions,
+                        fallbackTitle: state.voiceLanguage
+                    )
+                    .frame(width: 244)
                 }
-                SeedSelect(
-                    tr("口语语言", "Spoken language"),
-                    selection: Binding(get: { state.voiceLanguage }, set: { code in
-                        state.voiceLanguage = code
-                        state.brainSettingsChanged()
-                    }),
-                    options: languageOptions,
-                    fallbackTitle: state.voiceLanguage
-                )
-                .frame(width: 244)
-            }
-            if !isOfficial {
                 PreferenceSwitch(tr("使用本机 Whisper 服务", "Use a local Whisper server"),
                                  tr("音频仅留本机，同时关闭连续语音。",
                                     "Audio stays local and Live stays off."),
@@ -263,8 +263,8 @@ extension SettingsView {
         }
         if !isOfficial {
             SpeechRecognitionSection(state: state)
+            spokenReplies
         }
-        spokenReplies
     }
 
     var cloudSpeechNote: String {
