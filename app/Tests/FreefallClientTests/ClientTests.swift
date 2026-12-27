@@ -1327,7 +1327,9 @@ extension ClientTests {
     private struct QuitTestClock {
         private let nanos = OSAllocatedUnfairLock(initialState: UInt64(0))
         var clock: SessionClock { SessionClock(uptimeNanos: { nanos.withLock { $0 } }) }
-        func afterFirstTap() { nanos.withLock { $0 = 120_000_000 } }
+        func afterFirstTap(milliseconds: UInt64 = 120) {
+            nanos.withLock { $0 = milliseconds * 1_000_000 }
+        }
     }
 
     @Test(arguments: [true, false])
@@ -1354,21 +1356,31 @@ extension ClientTests {
         #expect(poster.log.allSatisfy { $0.1 == .process(42) } && e.held.isEmpty)
     }
 
-    @Test func quitOnStableWindowWithoutExitProofStopsAfterTwoTaps() {
-        let (e, poster) = executor(.drive)
+    @Test(arguments: [120, 599])
+    func quitOnStableWindowWithoutExitProofStopsAfterTwoTaps(_ elapsedMs: UInt64) {
+        let time = QuitTestClock()
+        let (e, poster) = executor(.drive, clock: time.clock)
         e.quitWindow = Self.quitWindow
         e.quitSettleTimeout = 0
-        e.hasExited = { _ in false }
+        e.hasExited = { _ in
+            time.afterFirstTap(milliseconds: elapsedMs)
+            return false
+        }
         let out = e.execute(line("press cmd+q"), mapping: nil)
         #expect(out.error == "effect_unknown" && out.observed["posted"] == "6")
         #expect(poster.log.filter { $0.0.key == "q" && $0.0.kind == .keyDown }.count == 2)
+        #expect(e.held.isEmpty)
     }
 
-    @Test(arguments: ["exit", "dialog", "timeout", "window", "cancel", "reused", "focus", "veto", "betweenKeys"])
+    @Test(arguments: ["exit", "dialog", "timeout", "expired", "window", "cancel", "reused", "focus", "veto", "betweenKeys"])
     func quitStopsBeforeSecondQ(_ reason: String) {
-        let (e, poster) = executor(.drive)
+        let time = QuitTestClock()
+        let (e, poster) = executor(.drive, clock: time.clock)
         e.quitSettleTimeout = 0
-        e.hasExited = { _ in reason == "exit" && poster.log.count >= 3 }
+        e.hasExited = { _ in
+            time.afterFirstTap(milliseconds: reason == "expired" ? 600 : 120)
+            return reason == "exit" && poster.log.count >= 3
+        }
         e.targetAlive = { _ in reason != "reused" || poster.log.count < 3 }
         var front: pid_t = 42
         e.frontmostPID = { reason == "focus" && poster.log.count >= 3 ? 43 : front }
