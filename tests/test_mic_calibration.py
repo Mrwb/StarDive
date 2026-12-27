@@ -26,7 +26,7 @@ from freefall.audio.mic_calibration import (  # noqa: E402
 )
 from freefall.audio.silero import SileroDetector  # noqa: E402
 from freefall.config import Config  # noqa: E402
-from freefall.skydive.audio_gate import AudioGate  # noqa: E402
+from freefall.stardive.audio_gate import AudioGate  # noqa: E402
 from test_fastbrain_audio_gate import tone, gate  # noqa: E402
 from test_fastbrain_full_duplex_e2e import Client, live, _Peer, _Turn, until, SILENCE  # noqa: E402
 
@@ -134,15 +134,16 @@ def test_profile_priority_and_recovery(tmp_path, monkeypatch):
     store.select_mic("second", "USB")
     assert store.get_profile().mic_uid == "second"
     assert store.get_profile("first").sensitivity_mode == "quiet"
-    assert store.path.parent.stat().st_mode & 0o777 == 0o700
-    doc = json.loads(store.path.read_text())
+    if os.name == "posix":
+        assert store.path.parent.stat().st_mode & 0o777 == 0o700
+    doc = json.loads(store.path.read_text(encoding="utf-8"))
     doc["profiles"]["second"]["sensitivity_mode"] = "not-a-mode"
     store.path.write_text(json.dumps(doc))
     assert store.resolve_gate_profile()[0] == gate_profile_for(None)
 
 
 def test_local_vad_and_pair():
-    if not os.getenv("SKYDIVE_FIRERED_VAD_DIR"):
+    if not os.getenv("STARDIVE_FIRERED_VAD_DIR"):
         pytest.skip("optional local weights")
 
     def vad():
@@ -208,13 +209,13 @@ def test_eval(monkeypatch, tmp_path):
         async with live(monkeypatch, [peer]) as (a, client, mic, dial):
             a.duplex.audio_eval = log
             await mic.feed(3000, SILENCE)
-            assert json.loads(path.read_text())["duration_s"] == 60
+            assert json.loads(path.read_text(encoding="utf-8"))["duration_s"] == 60
             a.duplex.rebind = True
             await mic.say(secret)
             await until(lambda: a.turn and a.turn.done())
 
     asyncio.run(run())
-    raw = path.read_text()
+    raw = path.read_text(encoding="utf-8")
     assert secret not in raw and "private-uid" not in raw and "transcript" not in raw
     rows = [json.loads(x) for x in raw.splitlines()]
     assert [r["kind"] for r in rows] == ["window", "utterance", "window"]
@@ -231,17 +232,20 @@ def test_eval(monkeypatch, tmp_path):
             "utterance",
             dict(rows[1], close_reason="speaker_rejected", outcome="discarded", speaker_reason=spk_reason),
         )
-        assert json.loads(path.read_text().splitlines()[-1])["speaker_reason"] == spk_reason
+        assert json.loads(path.read_text(encoding="utf-8").splitlines()[-1])["speaker_reason"] == spk_reason
     with path.open("ab") as f:
         f.write((raw.encode() * (2100000 // len(raw.encode()) + 1)))
     log.write("window", rows[0])
-    assert 1000000 < path.stat().st_size < 1200000 and path.stat().st_mode & 0o777 == 0o600
-    assert all(json.loads(x)["kind"] for x in path.read_text().splitlines())
+    # Windows does not represent private NTFS ACLs as Unix permission bits.
+    if os.name == "posix":
+        assert path.stat().st_mode & 0o777 == 0o600
+    assert 1000000 < path.stat().st_size < 1200000
+    assert all(json.loads(x)["kind"] for x in path.read_text(encoding="utf-8").splitlines())
 
 
 def test_cli(monkeypatch, tmp_path, capsys):
     monkeypatch.setenv("FREEFALL_DATA_DIR", str(tmp_path / "data"))
-    monkeypatch.delenv("SKYDIVE_FIRERED_VAD_DIR", raising=False)
+    monkeypatch.delenv("STARDIVE_FIRERED_VAD_DIR", raising=False)
     monkeypatch.setattr(speaker_embedding, "models_ready", lambda _: True)
     monkeypatch.setattr(
         speaker_embedding.SpeakerEncoder,
@@ -271,7 +275,8 @@ def test_cli(monkeypatch, tmp_path, capsys):
     assert run("status")["sensitivity_mode"] == "quiet"
     assert not run("delete", "--mic-uid", "usb")["calibrated"]
     assert run("report", "--days", "1", "--json") == []
-    assert (tmp_path / "data/mic-profiles.json").stat().st_mode & 0o777 == 0o600
+    if os.name == "posix":
+        assert (tmp_path / "data/mic-profiles.json").stat().st_mode & 0o777 == 0o600
 
 
 def test_session(monkeypatch, tmp_path):
@@ -369,7 +374,7 @@ def test_eval_partial_tail_and_device_privacy(tmp_path):
     (group,) = summarize_eval_log(log.path)
     assert group["opens"] == 2 and group["speaker_rejections"] == 1
     assert group["snr_db_live"] == 12
-    assert group["device_name"] == "麦克风" and "line1" not in log.path.read_text()
+    assert group["device_name"] == "麦克风" and "line1" not in log.path.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize("queued", [False, True])
@@ -401,7 +406,7 @@ def test_close_during_speech(monkeypatch, tmp_path, queued):
             a.duplex.current.transcript = secret
 
     asyncio.run(run())
-    raw = path.read_text()
+    raw = path.read_text(encoding="utf-8")
     assert secret not in raw and "private-uid" not in raw and "transcript" not in raw
     rows = [json.loads(line) for line in raw.splitlines()]
     (u,) = [r for r in rows if r["kind"] == "utterance"]
@@ -458,7 +463,7 @@ def test_cancelled_queued_utterance_never_inherits_prior_speaker_verdict(monkeyp
             await asyncio.sleep(0)
 
     asyncio.run(run())
-    rows = [json.loads(ln) for ln in path.read_text().splitlines() if ln.strip()]
+    rows = [json.loads(ln) for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     utts = [r for r in rows if r["kind"] == "utterance"]
     assert len(utts) == 2
     assert utts[0]["close_reason"] == "speaker_rejected" and utts[0]["speaker_reason"] == "mismatch"

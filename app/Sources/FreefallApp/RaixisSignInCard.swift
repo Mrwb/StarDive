@@ -33,10 +33,10 @@ struct RaixisCreditWarning: View {
                 .buttonStyle(SeedActionLink())
                 .disabled(state.refreshingRaixisAccount || state.raixisSigningOut)
                 Button(tr("立即充值", "Top up now")) {
-                    NSWorkspace.shared.open(rechargeURL)
+                    state.openRaixisRecharge(fallback: rechargeURL)
                 }
                 .buttonStyle(SeedPrimaryButton())
-                .disabled(state.raixisSigningOut)
+                .disabled(state.raixisSigningOut || state.openingRaixisRecharge)
                 .obControl(tr("立即充值积分", "Top up credits now"),
                            hint: tr("在浏览器中打开锐识积分充值页面。", "Open the Raixis credits recharge page in your browser."))
             }
@@ -207,13 +207,13 @@ struct RaixisSignInCard: View {
                         .accessibilityElement(children: .combine)
                         Spacer(minLength: 8)
                         StatusTag(
-                            text: tr("积分 \(profile.credits)", "\(profile.credits) credits"),
+                            text: tr("积分 \(profile.formattedCredits)", "\(profile.formattedCredits) credits"),
                             color: lowCredits ? P.hold : P.accent,
                             symbol: "sparkles",
                             pillFill: lowCredits ? P.warning : P.tint
                         )
                         .accessibilityElement(children: .ignore)
-                        .obLabel(tr("剩余积分 \(profile.credits)", "\(profile.credits) credits remaining"))
+                        .obLabel(tr("剩余积分 \(profile.formattedCredits)", "\(profile.formattedCredits) credits remaining"))
                     }
                 }
 
@@ -222,8 +222,8 @@ struct RaixisSignInCard: View {
                 }
 
                 if lowCredits {
-                    let warning = profile.creditDebt > 0
-                        ? tr("当前欠费 \(profile.creditDebt) 积分", "Owes \(profile.creditDebt) credits")
+                    let warning = profile.hasCreditDebt
+                        ? tr("当前欠费 \(profile.formattedCreditDebt) 积分", "Owes \(profile.formattedCreditDebt) credits")
                         : tr("积分余额不足", "Out of credits")
                     RaixisCreditWarning(state: state, warning: warning, rechargeURL: profile.rechargeURL)
                 }
@@ -248,10 +248,10 @@ struct RaixisSignInCard: View {
                                    hint: tr("重新获取锐识账号信息与积分余额。", "Refresh your Raixis account profile and credit balance."))
 
                         Button(tr("充值积分", "Top up credits")) {
-                            NSWorkspace.shared.open(profile.rechargeURL)
+                            state.openRaixisRecharge(fallback: profile.rechargeURL)
                         }
                         .buttonStyle(SeedActionLink())
-                        .disabled(state.raixisSigningOut)
+                        .disabled(state.raixisSigningOut || state.openingRaixisRecharge)
                         .obControl(tr("充值积分", "Top up credits"),
                                    hint: tr("在浏览器中打开锐识积分充值页面。", "Open the Raixis credits recharge page in your browser."))
                     }
