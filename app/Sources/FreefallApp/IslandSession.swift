@@ -162,7 +162,9 @@ final class IslandSession: ObservableObject {
             if corner != nil { corner = nil }
             return
         }
-        guard card != dismissedCorner else { return }
+        // Dismissing a surface removes it from the store. A later card can reuse the same fallback text.
+        let hasSurface = card.phase == .reply && state.surfaceStore.ephemeralSurface != nil
+        guard hasSurface || card != dismissedCorner else { return }
         dismissedCorner = nil
         if corner != card { corner = card }
     }
@@ -506,9 +508,21 @@ final class IslandSession: ObservableObject {
     }
 
     private var currentTimeout: TimeInterval? {
-        if phase == .reply && corner == nil { return nil }
+        if phase == .reply && corner == nil {
+            return state.listeningPaused && state.usesUnifiedIsland && !state.canStop ? pausedDismissDelay : nil
+        }
         if isPausedListeningPhase { return pausedDismissDelay }
         return phase.timeout
+    }
+
+    func handleTimeout() {
+        guard let expired = timer, !expired.isCancelled else { return }
+        if isMenuOpen() { armTimeout(); return }
+        // A new answer, card or error may have arrived before the scheduled refresh.
+        refresh()
+        guard timer === expired else { return }
+        if phase == .reply && corner != nil { closeCorner() }
+        else { send(.dismiss) }
     }
 
     private func armTimeout() {
@@ -518,15 +532,7 @@ final class IslandSession: ObservableObject {
         let delay = currentTimeout
         armedTimeout = delay
         guard !hovering, let delay, !timeoutSuppressed else { return }
-        let timeout = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            if self.isMenuOpen() {
-                self.armTimeout()
-                return
-            }
-            if self.phase == .reply { self.closeCorner() }
-            else { self.send(.dismiss) }
-        }
+        let timeout = DispatchWorkItem { [weak self] in self?.handleTimeout() }
         timer = timeout
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: timeout)
     }

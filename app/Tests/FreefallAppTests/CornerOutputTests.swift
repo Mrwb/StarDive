@@ -76,6 +76,28 @@ import Testing
     #expect(island.pillPhase == .typing && island.corner == nil)
 }
 
+@MainActor @Test(arguments: ["card_1", "card_2"])
+func cornerOutputAcceptsAnotherSurfaceWithTheSameFallback(_ nextID: String) {
+    let state = onboardingState()
+    state.onboarded = true
+    state.status = .connected
+    state.live = true
+    state.liveReady = true
+    let island = IslandSession(state: state)
+    state.surfaceStore.apply(SurfaceAppTests.ephemeralCardWire(id: "card_1"))
+    island.refresh()
+    #expect(island.corner?.phase == .reply)
+    island.closeCorner()
+    island.refresh()
+    #expect(island.corner == nil && state.surfaceStore.ephemeralSurface == nil)
+
+    state.surfaceStore.apply(SurfaceAppTests.ephemeralCardWire(id: nextID))
+    island.refresh()
+    #expect(state.surfaceStore.ephemeralSurface?.id == nextID)
+    #expect(island.corner?.phase == .reply)
+    #expect(island.isTimeoutSuppressed)
+}
+
 @MainActor @Test func cornerOutputNeverOverlapsPillEvenOnSmallDisplay() {
     for width: CGFloat in [720, 1280, 1920] {
         let display = NSRect(x: -width, y: 20, width: width, height: 560)
