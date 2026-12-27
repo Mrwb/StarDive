@@ -147,8 +147,16 @@ def test_windows_bridge_recharge_opens_handoff_url_and_rejects_untrusted_host(mo
     spec = importlib.util.spec_from_file_location("stardive_win_bridge_test", bridge_path)
     assert spec and spec.loader
     bridge = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = bridge
-    spec.loader.exec_module(bridge)
+    # Loading the bridge adds its folder to sys.path and imports Windows APIs.
+    # This test only exercises the recharge operation and captures browser requests.
+    native = SimpleNamespace(
+        apps=None, dismissible_dialog=None, focus_bound_app=None, prepare_bound_app=None, screens=None, u=None
+    )
+    with monkeypatch.context() as imports:
+        imports.setattr(sys, "path", sys.path.copy())
+        imports.setitem(sys.modules, "native", native)
+        imports.setitem(sys.modules, spec.name, bridge)
+        spec.loader.exec_module(bridge)
 
     opened: list[str] = []
     monkeypatch.setattr(bridge, "_open_external_url", lambda url: opened.append(url) or True)
