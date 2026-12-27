@@ -52,7 +52,7 @@ import Testing
 
     @Test func sanitizedAgentTraceLinesAreKeptAndTamperedLinesAreDropped() {
         let validStep = "agent.trace ts=2026-12-25T06:35:12Z agent=stardive sid=a1b2c3d4 turn=1 step=2 idx=1 ev=step in=voice mode=drive tier=inspect inspect_src=model hires=ok src=2048x1280 sent=1024x640 tiles=640 roi=1 wire_b=196210 verbs=click ctrl=observe rcpt=dispatched ttft_ms=19 dur_ms=420 in_tok=1216 out_tok=8 jpeg_q=89 jpeg_sub=0"
-        let validTiming = "agent.trace ts=2026-12-25T06:35:12Z agent=stardive sid=a1b2c3d4 turn=1 step=2 idx=1 ev=timing in=voice mode=drive fseq=42 cap_send_ms=14 frame_age_ms=22 prep_ms=9 ttft_ms=180 tok_ready_ms=35 disp_ack_ms=28 send_inj_ms=290 cap_inj_ms=304 dur_ms=260"
+        let validTiming = "agent.trace ts=2026-12-25T06:35:12Z agent=stardive sid=a1b2c3d4 turn=1 step=2 idx=1 ev=timing in=voice mode=drive fseq=42 cap_send_ms=14 frame_age_ms=22 prep_ms=9 submit_tok_ms=195 ttft_ms=180 tok_ready_ms=35 disp_ack_ms=28 send_inj_ms=290 cap_inj_ms=304 dur_ms=260"
         let validDowngraded = "agent.trace ts=2026-12-25T06:35:13Z agent=stardive sid=a1b2c3d4 turn=1 step=3 idx=2 ev=step in=voice mode=drive tier=inspect inspect_src=click_loop hires=ok src=2048x1280 sent=1280x768 tiles=960 downgraded=1 wire_b=240100 verbs=click ctrl=observe rcpt=dispatched ttft_ms=25 dur_ms=460 jpeg_q=64 jpeg_sub=2"
         let validCode = "agent.trace ts=2026-12-26T05:00:00Z agent=stardive sid=a1b2c3d4 turn=1 step=1 idx=0 ev=step in=voice mode=drive ctrl=failed rcpt=error err=ConnectionClosedError code=4400"
         let validSpeaker = "agent.trace ts=2026-12-26T05:00:01Z agent=stardive sid=a1b2c3d4 ev=speaker_rejected in=voice mode=drive voiced_ms=600 speaker_reason=mismatch speaker_similarity=0.250"
