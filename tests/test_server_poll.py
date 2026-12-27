@@ -1,6 +1,7 @@
 """A ready loop must still observe sockets, timers, cancellations and cross-thread input."""
 
 import asyncio
+import json
 import select
 import selectors
 import socket
@@ -19,6 +20,85 @@ def run_cli(monkeypatch, serve):
     monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: [])
     monkeypatch.delenv("FREEFALL_EXIT_WITH_APP", raising=False)
     assert cli.main(["serve", "--host", "127.0.0.1", "--port", "0"]) == 0
+
+
+def test_buffered_state_reports_leave_room_for_ready_write_callbacks(tmp_path):
+    """A WebSocket may have a whole read buffer ready without ever suspending."""
+    from types import SimpleNamespace
+
+    from freefall.server.event_loop import run_server
+
+    hub = server.Hub(Config(data_dir=str(tmp_path), provider="fake", decider="fake", stt="off"))
+    observed = []
+    received = []
+
+    class Buffered:
+        request = SimpleNamespace(path="/v1/session")
+
+        async def recv(self):
+            return json.dumps({"type": "session.create", "data": {"mode": "drive"}})
+
+        async def send(self, msg):
+            assert json.loads(msg)["type"] not in ("computer.commands", "error")
+
+        async def __aiter__(self):
+            session = next(iter(hub.sessions))
+            for number in range(1, 98):
+                if number % 8 == 1:
+                    asyncio.get_running_loop().call_soon(lambda: observed.append(len(received)))
+                yield json.dumps({"type": "client.state", "data": {"pointer": {"x": number, "y": 1}}})
+                received.append(session.state["pointer"]["x"])
+
+    run_server(hub.websocket(Buffered()))
+    assert not hub.sessions
+    assert received == list(range(1, 98))
+    # The iterator records each value only after receive() returns. A
+    # callback in the middle of the eighth delivery therefore sees seven.
+    assert len(observed) == 13
+    assert all(i * 8 <= value < (i + 1) * 8 for i, value in enumerate(observed)), observed
+
+
+def test_state_burst_does_not_split_adjacent_confirmation_stop_and_revoke(tmp_path, monkeypatch):
+    from freefall.server.session import Session
+
+    async def run():
+        session = Session(Config(data_dir=str(tmp_path), provider="fake", decider="fake", stt="off"))
+        events = []
+
+        original_stop = session.stop
+
+        async def stop(notify=True):
+            if not notify:
+                return await original_stop(False)
+            events.append("stop")
+
+        def revoke(text, *, enabled, clear):
+            assert enabled is False and clear is True
+            events.append("revoke")
+
+        monkeypatch.setattr(session, "stop", stop)
+        monkeypatch.setattr(session, "set_memory", revoke)
+        reply = session.pending["confirm"] = asyncio.get_running_loop().create_future()
+        reply.add_done_callback(lambda _: events.append("resume"))
+
+        async def receive(kind, **data):
+            await session.receive(json.dumps({"type": kind, "data": data}))
+
+        try:
+            for _ in range(7):
+                await receive("client.state", held=[])
+            await receive("confirm.reply", confirm_id="confirm", approved=True)
+            await receive("client.state", held=[])
+            await receive("computer.input.nack", scope="input")
+            await receive("memory.set", enabled=False, clear=True)
+            assert reply.result() is True
+            await asyncio.sleep(0)
+            assert events == ["stop", "revoke", "resume"]
+        finally:
+            session.pending.clear()
+            await session.close()
+
+    asyncio.run(run())
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS kqueue scheduling")

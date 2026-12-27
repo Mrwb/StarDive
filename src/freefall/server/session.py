@@ -110,6 +110,7 @@ WARM_VENDORS = {"chatgpt", "codex"}
 TASK_HISTORY = 6  # earlier requests and how they ended, for follow-ups ("that game", "under that")
 HISTORY_TTL_S = 30 * 60  # an earlier task is context for half an hour
 MAX_MEMORY_CHARS = 2000
+_STATE_REPORT_BATCH = 8
 
 
 class LiveStartError(ValueError):
@@ -540,6 +541,7 @@ class Session:
         self.control_question = None
         self.state = {}
         self.state_t = 0.0  # monotonic time of the last client.state
+        self._state_burst = 0
         # When and after which command a line last moved keyboard focus
         # (SessionBrain); a focus report older than that does not count.
         self.focus_moved_t = 0.0
@@ -1361,6 +1363,9 @@ class Session:
         return None
 
     async def receive(self, msg):
+        # Only consecutive state reports share a batch. Control messages,
+        # media and rejected inputs break it before they can suspend.
+        preceding_states, self._state_burst = self._state_burst, 0
         if isinstance(msg, bytes):
             if pending := self._ingest_media(msg, defer_heavy=True):
                 kind = pending[0]
@@ -1635,6 +1640,13 @@ class Session:
                     )
                 else:
                     self.pointer_trail.clear_current(ts=self.state_t)
+                # Buffered WebSocket receives can complete synchronously.
+                # Publish every report in order, but let ready write
+                # completions and cancellation run during a long burst.
+                if preceding_states + 1 >= _STATE_REPORT_BATCH:
+                    await asyncio.sleep(0)
+                else:
+                    self._state_burst = preceding_states + 1
             case "computer.command.results":
                 for r in d["results"]:
                     # A result without a command id answers nothing this
