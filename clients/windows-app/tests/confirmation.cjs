@@ -9,7 +9,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
     page.on("pageerror",e=>errors.push(e.message));
     await page.route("**/*",route=>{
       const u=new URL(route.request().url());
-      if(u.hostname!=="island.invalid"||!["/island.html","/app.js","/style.css","/mark.png"].includes(u.pathname))return route.abort();
+      if(u.hostname!=="island.invalid"||!["/island.html","/surface.js","/app.js","/style.css","/mark.png"].includes(u.pathname))return route.abort();
       return route.fulfill({path:path.resolve(__dirname,"../ui",u.pathname.slice(1))});
     });
     await page.addInitScript(()=>{
@@ -34,7 +34,15 @@ const path=require("node:path"),assert=require("node:assert/strict");
     await page.evaluate(()=>handlers.input());
     await page.fill("#prompt","测试任务");
     await page.press("#prompt","Enter");
+    const surface=label=>page.evaluate(label=>handlers.ui_surface({payload:{
+      surface_id:"sample-card",op:"upsert",placement:"island",lifecycle:"ephemeral",fallback_text:label,
+      components:[{id:"root",type:"Text",text:label}]
+    }}),label);
+    await surface("原始提示");
+    assert.equal(await page.isVisible("#surfaceSlot"),true);
     await showCard("sample",30000);
+    await surface("更新后的提示");
+    assert.equal(await page.isVisible("#surfaceSlot"),false);
     await page.evaluate(()=>handlers.progress({payload:{event:"status",text:"等待操作确认"}}));
     await page.waitForSelector("#confirmBar .allow:enabled");
     await page.waitForFunction(()=>{
@@ -48,6 +56,9 @@ const path=require("node:path"),assert=require("node:assert/strict");
     assert.equal(await page.locator("#caption strong").evaluate(el=>el.scrollWidth<=el.clientWidth),true);
     assert.equal(await page.locator("#confirmBar").evaluate(el=>el.scrollWidth<=el.clientWidth),true);
     await page.click("#confirmBar .allow");
+    assert.match(await page.innerText("#surfaceSlot"),/更新后的提示/);
+    await page.evaluate(()=>handlers.ui_surface_close({payload:{surface_id:"sample-card"}}));
+    assert.equal(await page.isVisible("#surfaceSlot"),false);
     await showCard("expire",1000);
     await page.waitForSelector("#confirmBar",{state:"hidden",timeout:3000});
     assert.deepEqual(await page.evaluate(()=>decisions),[

@@ -2038,6 +2038,45 @@ function island(){
     pill.classList?.toggle("has-choices",true);
     return true;
   }
+  const surfaceSlot=$("surfaceSlot");
+  const islandSurfaceStore=globalThis.StarDiveSurface?globalThis.StarDiveSurface.createStore({
+    onAction(payload){
+      Promise.resolve(invoke("ui_action",{
+        surfaceId:payload.surface_id,
+        action:payload.action,
+        epoch:payload.epoch??null,
+        context:payload.context??null,
+      })).catch(()=>{});
+    },
+    onInsert(text){
+      Promise.resolve(invoke("answer_insert",{text})).catch(()=>{});
+    },
+    onChange(){renderIslandSurface();},
+  }):null;
+  function renderIslandSurface(){
+    if(!surfaceSlot||!islandSurfaceStore)return;
+    // Keep the surface in its store while the confirmation owns the island.
+    if(activeConfirmId&&surfaceSlot.hidden)return;
+    const entry=activeConfirmId?null:islandSurfaceStore.ephemeral;
+    surfaceSlot.replaceChildren();
+    if(!entry){
+      surfaceSlot.hidden=true;
+      pill.classList?.toggle("has-surface",false);
+      Promise.resolve(invoke("island_resize",{height:82})).catch(()=>{});
+      return;
+    }
+    clearChoices();
+    surfaceSlot.appendChild(globalThis.StarDiveSurface.renderEntryDom(document,entry,islandSurfaceStore,{compact:false}));
+    surfaceSlot.hidden=false;
+    clearTimeout(collapse);
+    pill.dataset.reply="true";
+    pill.classList?.toggle("has-surface",true);
+    requestAnimationFrame?.(()=>{
+      if(surfaceSlot.hidden)return;
+      const h=Math.max(150,Math.min(350,Math.ceil(pill.scrollHeight)+14));
+      Promise.resolve(invoke("island_resize",{height:h})).catch(()=>{});
+    });
+  }
   function clearConfirm(matchId=""){
     if(matchId&&activeConfirmId&&activeConfirmId!==matchId)return;
     activeConfirmId="";
@@ -2045,6 +2084,7 @@ function island(){
     const bar=$("confirmBar");
     if(bar){bar.hidden=true;bar.replaceChildren?.();}
     pill.classList?.toggle("has-confirm",false);
+    if(islandSurfaceStore?.ephemeral&&surfaceSlot?.hidden)renderIslandSurface();
   }
   function showConfirm(m){
     const id=String(m?.confirmId||"").trim();
@@ -2102,6 +2142,7 @@ function island(){
       caption.title="确认敏感操作"+hint.textContent+"　"+summary;
     }
     activeConfirmId=id;
+    if(islandSurfaceStore?.ephemeral)renderIslandSurface();
     const update=()=>{
       if(settled||activeConfirmId!==id)return;
       const ms=remaining();
@@ -2649,8 +2690,11 @@ function island(){
     if(m?.expired)say("确认已超时","默认拒绝本次敏感操作");
     else if(id)say("确认已结束","本次请求已失效");
   });
+  listen("ui_surface",({payload:m})=>{islandSurfaceStore?.apply(m);});
+  listen("ui_surface_close",({payload:m})=>{islandSurfaceStore?.close(m);});
+  listen("ui_surface_escape",()=>{islandSurfaceStore?.handleEscapeStop();});
   listen("cancel",()=>{
-    generation++;clearChoices();clearConfirm();stopSpeech();
+    generation++;clearChoices();clearConfirm();islandSurfaceStore?.handleEscapeStop();stopSpeech();
     live?.close();
     recording?.cancel();
     panel("clear");edit(false);
