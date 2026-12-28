@@ -1089,6 +1089,7 @@ class LiveStep:
     not_executed: bool = False
     acknowledged_at: float | None = None
     client_at: float | None = None
+    posted_client_at: float | None = None
     readback_at: float | None = None
     error: str = "not_dispatched"
     trace: Callable[..., None] | None = None
@@ -1992,6 +1993,7 @@ class WireSink(Executor):
             ):
                 step.clipboard_verified = True
             step.acknowledged_at = s.clock.now()
+            step.posted_client_at = client_t
             step.client_at = step.text_target.ready_at if isinstance(step.text_target, WindowsField) else client_t
             step.error = ""
         if cmd.verb in MUTATING:

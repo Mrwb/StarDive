@@ -4435,27 +4435,6 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
     }
 
     #[test]
-    fn an_audio_pause_does_not_finish_the_previous_live_session() {
-        use freefall_client_core::fakes;
-        use freefall_client_core::transport::{Transport, mem_pair};
-
-        let (backends, _) = fakes::backends(None);
-        let (end, mut peer) = mem_pair();
-        let mut client = Client::new(ClientConfig::new("stardive-windows/0.1"), end, backends);
-
-        // A mute response can arrive after the host requested a full stop.
-        let paused = r#"{"type":"live.state","data":{"on":false,"audio_on":false,"task_active":true}}"#;
-        peer.send_text(paused.into()).unwrap();
-        assert!(!drain_live_stop_ack(&mut client, Duration::from_millis(40)));
-
-        peer.send_text(paused.into()).unwrap();
-        peer.send_text(r#"{"type":"live.state","data":{"on":false,"audio_on":false,"task_active":false}}"#.into())
-            .unwrap();
-        assert!(drain_live_stop_ack(&mut client, Duration::from_millis(200)));
-        assert!(client.transport_mut().recv(Duration::ZERO).unwrap().is_none());
-    }
-
-    #[test]
     fn drain_live_stop_ack_consumes_matching_off_state_and_times_out_cleanly() {
         use freefall_client_core::fakes;
         use freefall_client_core::transport::{Transport, mem_pair};
@@ -4468,9 +4447,13 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             .unwrap();
         peer.send_text(r#"{"type":"live.transcript","data":{"role":"agent","text":"tail"}}"#.into())
             .unwrap();
+        // A late mute response must not leave the terminal off queued for the next run.
+        peer.send_text(r#"{"type":"live.state","data":{"on":false,"audio_on":false,"task_active":true}}"#.into())
+            .unwrap();
         peer.send_text(r#"{"type":"live.state","data":{"on":false}}"#.into())
             .unwrap();
         assert!(drain_live_stop_ack(&mut client, Duration::from_millis(200)));
+        assert!(client.transport_mut().recv(Duration::ZERO).unwrap().is_none());
 
         assert!(client.results.is_empty(), "a stop drain dispatched a late command");
         peer.send_text(r#"{"type":"computer.commands","data":{"cmds":[{"cmd_id":"stale","line":"say 1","mode":"drive","frame_seq":1}]}}"#.into())
