@@ -6411,7 +6411,7 @@ class QwenDirectLiveAgent:
                             and self.s.frame_hold(post_settle) is None
                         ):
                             ftiles, fover = frame_diff_tiles(post_settle)
-                            if not (ftiles or fover):
+                            if changed.jpeg != raw_frame.jpeg or not (ftiles or fover):
                                 changed = None
                 open_obs_s = (
                     max(self.heartbeat_s, _OPEN_APP_OBS_BUDGET_S)

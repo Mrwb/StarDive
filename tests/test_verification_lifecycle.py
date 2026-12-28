@@ -588,9 +588,15 @@ def test_post_action_settle_detects_revert_to_raw_frame(monkeypatch):
         def on_command(ws, session, cmd):
             at = session.clock.now()
             session.resolve(cmd["cmd_id"], {"ok": True, "at": at, "observed": {"via": "hid-events"}})
-            # Brief flash at +20ms, then immediately reverts back to identical base frame at +40ms.
+            # Brief flash at +20ms, then immediately reverts back to identical base frame at +40ms
+            # (with non-empty incremental diff_tiles relative to flash, matching real macOS clients).
             loop.call_later(0.02, lambda: _push_frame(session, 2, 640, 400, flash, ts=at + 0.02))
-            loop.call_later(0.04, lambda: _push_frame(session, 3, 640, 400, base, ts=at + 0.04))
+
+            def push_revert():
+                f = _push_frame(session, 3, 640, 400, base, ts=at + 0.04)
+                f.meta["diff_tiles"] = [[0, 0, 1000, 1000]]
+
+            loop.call_later(0.04, push_revert)
 
         holder = []
         ws = _FakeMacWS(holder, on_command=on_command)
