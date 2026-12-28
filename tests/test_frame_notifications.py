@@ -212,6 +212,44 @@ def test_departing_readers_do_not_unsubscribe_their_peers():
     asyncio.run(run())
 
 
+def test_removing_a_crop_frame_rearms_every_reader_once():
+    async def run():
+        loop = asyncio.get_running_loop()
+        ring = FrameRing()
+        kept = ring.push(Frame(b"screen", 1, 1, 1))
+        crop = ring.push(Frame(b"crop", 1, 1, 2))
+        scanned = set()
+        waiting = asyncio.Event()
+
+        async def read(index):
+            def after_crop(frame):
+                if frame is kept and ring.changes == 1:
+                    scanned.add(index)
+                    if len(scanned) == 4:
+                        waiting.set()
+                return frame.seq > crop.seq
+
+            return await ring.wait_for(after_crop, 60)
+
+        readers = [asyncio.create_task(read(i)) for i in range(4)]
+        await asyncio.sleep(0)
+        with patch.object(loop, "call_soon_threadsafe", wraps=loop.call_soon_threadsafe) as post:
+            assert ring.pop_seq(99) is None
+            post.assert_not_called()
+            assert ring.pop_seq(crop.seq) is crop
+            await asyncio.wait_for(waiting.wait(), 5)
+            assert ring.seq == crop.seq and ring.last_changed_t == kept.t
+            assert not any(t.done() for t in readers)
+            post.assert_called_once()
+            next_frame = ring.push(Frame(b"next", 1, 1, 3))
+            results = await asyncio.wait_for(asyncio.gather(*readers), 5)
+            assert all(f is next_frame for f in results)
+            assert post.call_count == 2
+            assert not ring._waiters
+
+    asyncio.run(run())
+
+
 def test_old_reader_cleanup_does_not_detach_the_next_frame():
     async def run():
         ring = FrameRing()

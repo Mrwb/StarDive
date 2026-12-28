@@ -45,7 +45,9 @@ def test_no_os_proxy_discovery_during_enqueue_or_compaction(tmp_path, monkeypatc
         await agent.start()
         ctx = agent.context
         try:
-            for i in range(25):
+            # Cross two full windows even when the live policy retains more turns.
+            turns = max(25, 2 * ctx.policy.max_turns_before_compact + 1)
+            for i in range(turns):
                 active = True
                 turn = ctx.start_turn(user_text=f"step {i} {password}", frame=None)
                 ctx.queue_turn(turn, f"click {i} 10", "ok")
@@ -61,7 +63,45 @@ def test_no_os_proxy_discovery_during_enqueue_or_compaction(tmp_path, monkeypatc
             assert any(not on_loop for on_loop, _ in lookups)
         finally:
             await agent.close()
-        assert _table_counts(tmp_path / "stardive-memory.sqlite")["history_items"] == 25
+        assert _table_counts(tmp_path / "stardive-memory.sqlite")["history_items"] == turns
+
+    asyncio.run(run())
+
+
+def test_live_summary_filters_unexecuted_steps_without_rediscovering_proxies(tmp_path, monkeypatch):
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
+    password = "synthetic-compaction-password"
+    owner = threading.get_ident()
+    lookups = []
+
+    def settings():
+        lookups.append(threading.get_ident())
+        return {"https": f"http://demo:{password}@localhost:8000"}
+
+    monkeypatch.setattr(urllib.request, "getproxies", settings)
+
+    async def run():
+        agent = _agent(tmp_path)
+        await agent.start()
+        ctx = agent.context
+        try:
+            lookups.clear()
+            ctx._compacted_summary = "ge\n- step 1: act=none | receipt="
+            header = ctx._compact_header(
+                f"- step 2: act=click | receipt=click->scheduled_inspect\n- step 3: act=click | receipt=ok {password}"
+            )
+            assert owner not in lookups
+            assert ctx._compacted_summary.startswith("- step 3:")
+            assert "- step 2:" not in header
+            assert "scheduled_inspect" not in header
+            assert "- step 3:" in header
+            assert password not in header
+            await ctx.writes.join()
+            assert agent.stats["write_failures"] == 0
+            note = ctx.store.read_file(ctx._prefix + "vfs/compacted.md")
+            assert note and "- step 3:" in note and password not in note
+        finally:
+            await agent.close()
 
     asyncio.run(run())
 
