@@ -255,6 +255,7 @@ import Testing
         segmentedOpts.emitTileGrid = false
         var segmentedFrames: [CapturedFrame] = []
         let segmented = ScreenCapturer(options: segmentedOpts, clock: SessionClock()) { segmentedFrames.append($0) }
+        #expect(segmented.tileDiffer == nil)
         segmented.display = area
         segmented.fullDisplay = area
         segmented.secureFields = { _ in .mask([]) }

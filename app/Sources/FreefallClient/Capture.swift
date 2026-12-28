@@ -137,7 +137,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     // can also show a transient popup that disappears back to the cruise baseline.
     var lastSurfaceGrid: FrameLumaGrid?
     var awaitingCruise = false
-    let tileDiffer = MetalTileDiffer()
+    let tileDiffer: MetalTileDiffer?
     var pacer = FramePacer(minInterval: 0.25)
     var seq: UInt32 = 0
     var lastSent: Double = -1 {
@@ -148,7 +148,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     private var newestProvenCapture = -1.0
     private var deliveryFloor = -1.0
     private var lastEmitAttempt: Double = -1
-    let ci = CIContext(options: [.cacheIntermediates: false])
+    let ci: CIContext
     var display: DisplayGeometry
     /// Session-clock read for capture pacing and timestamps. Replaceable in tests.
     var now: () -> Double
@@ -168,6 +168,9 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
 
     public init(options: CaptureOptions, clock: SessionClock, onFrame: @escaping (CapturedFrame) -> Void) {
         self.options = options
+        // Linked displays omit tile metadata. Skip setting up a Metal pipeline for each source.
+        self.tileDiffer = options.emitTileGrid ? MetalTileDiffer() : nil
+        self.ci = CIContext(options: [.cacheIntermediates: false])
         self.clock = clock
         self.now = { clock.now() }
         self.onFrame = onFrame
@@ -726,7 +729,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         gate.reset()
         lastSurfaceGrid = nil
         awaitingCruise = false
-        tileDiffer.reset()
+        tileDiffer?.reset()
         cancelPending(resetPacer: true)
     }
 
@@ -1432,7 +1435,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             jpeg = out
             // The process may have exited while encoding: drop the frame.
             guard boundAlive(id) else { return }
-            if options.emitTileGrid {
+            if let tileDiffer {
                 let redacted = TilePixelRect.redactedRects(fields: fields, width: width, height: height, area: area)
                 let allowed = TilePixelRect.allowedRects(rects: rects, width: width, height: height)
                 tileDiff = tileDiffer.compute(pb, width: width, height: height, redacted: redacted, allowed: allowed)
@@ -1442,7 +1445,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             framesEncoded += 1
             let image = Self.redacted(CIImage(cvPixelBuffer: pb), fields: fields, width: width, height: height, area: area)
             jpeg = Self.jpeg(image, quality: jpegQuality, context: ci)
-            if options.emitTileGrid, jpeg != nil, !stopped {
+            if let tileDiffer, jpeg != nil, !stopped {
                 let redacted = TilePixelRect.redactedRects(fields: fields, width: width, height: height, area: area)
                 tileDiff = tileDiffer.compute(pb, width: width, height: height, redacted: redacted, allowed: nil)
             }
@@ -1532,7 +1535,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         if let captured { newestProvenCapture = max(newestProvenCapture, captured) }
         deliveryFloor = max(deliveryFloor, captured ?? ts)
         framesSent += 1
-        if let tileDiff { tileDiffer.commit(tileDiff) }
+        if let tileDiff { tileDiffer?.commit(tileDiff) }
         onFrame(CapturedFrame(jpeg: jpeg, seq: seq, ts: ts, width: width, height: height, display: area, changedRect: changed,
                               cropped: area != fullDisplay, windows: windows, captured: captured, preview: preview,
                               lumaGrid: lumaGrid, tileGrid: tileDiff?.base64RGB,
