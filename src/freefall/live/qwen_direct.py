@@ -6509,7 +6509,7 @@ class QwenDirectLiveAgent:
                     await self.s.emit(
                         "live.transcript",
                         role="agent",
-                        text=f"进展同步：已持续推进 {action_steps} 步，阶段笔记已保存，继续执行中（双击 Esc 可暂停）。",
+                        text=f"进展同步 · 任务进行到第 {action_steps} 步。连按两次 Esc 可停止。",
                         final=False,
                     )
                 index += 1

@@ -204,6 +204,7 @@ def test_long_horizon_24_step_research_workflow_completes_with_milestones(monkey
     async def run():
         ws = _SteppingWS(lambda step, _line: _distinct_jpeg(step))
         s = _new_session(ws)
+        s.set_memory("", enabled=False)
         # 22 real research actions + 1 inspect + 1 final done = 24 steps (> old 16 hard limit!)
         replies = [
             f"note 来源 {i + 1} 核心数据：增长 {10 + i}%\nclick {120 + (i % 8) * 90} {150 + (i // 8) * 80}\n"
@@ -233,6 +234,9 @@ def test_long_horizon_24_step_research_workflow_completes_with_milestones(monkey
                 m["data"] for m in ws.messages if m.get("type") == "live.transcript" and m["data"].get("final") is False
             ]
             assert len(milestones) >= 1 and "进展同步" in milestones[0]["text"]
+            assert "第 12 步" in milestones[0]["text"]
+            assert "已保存" not in milestones[0]["text"]
+            assert "连按两次 Esc 可停止" in milestones[0]["text"]
             say_msgs = [m["data"]["text"] for m in ws.messages if m.get("type") == "say"]
             assert any("已完成 22 个来源" in t for t in say_msgs)
         finally:
