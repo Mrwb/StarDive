@@ -19,6 +19,7 @@ from freefall.redact import batch_redactor, redact
 
 PREFIX = "agent.trace"
 MAX_LINE_LEN = 400
+_MAX_TOKEN_VALUE_LEN = 80
 DEFAULT_LOG_LIMIT = 300
 DEFAULT_LINE_LIMIT = 400
 
@@ -327,7 +328,7 @@ _DIM_RE = re.compile(r"^[1-9]\d{0,4}x[1-9]\d{0,4}$")
 _SIM_RE = re.compile(r"^-?(?:0(?:\.\d{1,3})?|1(?:\.0{1,3})?)$")
 _MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/+-]{0,63}$")
 _EXC_NAME_RE = re.compile(r"^[A-Z][A-Za-z0-9]{1,39}(?:Error|Exception|Warning|Timeout|Cancelled)$")
-_SAFE_TOKEN_VAL_RE = re.compile(r"^[A-Za-z0-9_.:/+,-]{1,80}$")
+_SAFE_TOKEN_VAL_RE = re.compile(rf"^[A-Za-z0-9_.:/+,-]{{1,{_MAX_TOKEN_VALUE_LEN}}}$")
 _SECRET_VALUE_RE = re.compile(r"(?i)(?:^sk-[a-z0-9_-]{8,}|bearer|api[_-]?key|token|secret|password)")
 _TASK_LINE_RE = re.compile(r"^task (\S+) (\w+)(?:: (.*))?$")
 _EXC_LINE_RE = re.compile(r"^[A-Za-z_][\w.]*(Error|Exception|Warning|Exit|Interrupt)\b")
@@ -446,6 +447,9 @@ def _normalize_list(raw: object, allow: frozenset[str], normalizer, *, max_items
         norm = normalizer(item)
         if norm in allow:
             out.append(norm)
+    # Keep recent whole tokens within the per-value limit enforced by both desktop reports.
+    while out and len(",".join(out)) > _MAX_TOKEN_VALUE_LEN:
+        out.pop(0)
     return ",".join(out) if out else "none"
 
 

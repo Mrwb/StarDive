@@ -392,6 +392,42 @@ def test_windows_diagnostic_report_includes_sanitized_service_traces(monkeypatch
     assert "leaked" not in report
 
 
+def test_long_trace_lists_keep_the_report_and_never_split_a_token():
+    verbs = ["double_click"] * 6 + ["right_click"]
+    line = format_agent_trace(
+        agent="stardive",
+        ev="turn_end",
+        verbs=verbs,
+        steps=len(verbs),
+        outcome="failed",
+        err="timeout",
+    )
+    assert len(line) <= MAX_LINE_LEN
+    assert "verbs=" + ",".join(verbs[1:]) + " err=timeout outcome=failed steps=7" in line
+    assert sanitize_agent_trace_line(line) == line
+    assert filter_diagnostic_log_lines(line) == ([line], 0)
+
+    # A list that fits exactly must not be shortened. Untrusted overlong values are still rejected.
+    exact = ["double_click"] * 5 + ["draw_circle", "ask"]
+    assert len(",".join(exact)) == 80
+    boundary = format_agent_trace(agent="stardive", ev="step", verbs=exact)
+    assert boundary.endswith("verbs=" + ",".join(exact))
+    assert sanitize_agent_trace_line(boundary) == boundary
+    assert sanitize_agent_trace_line(boundary.removesuffix("ask") + "done") is None
+
+    step = format_agent_trace(
+        agent="stardive",
+        ev="step",
+        src=(3840, 2160),
+        sent=(1280, 720),
+        rcpt=["dispatched_no_visual_change"] * 3,
+        ctrl="observe",
+    )
+    assert "src=3840x2160 sent=1280x720" in step
+    assert "rcpt=dispatched_no_visual_change,dispatched_no_visual_change" in step
+    assert sanitize_agent_trace_line(step) == step
+
+
 def test_filter_diagnostic_log_lines_keeps_valid_traces_and_drops_tampered():
     valid = format_agent_trace(
         ts="2026-12-25T06:45:00Z",

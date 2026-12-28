@@ -6347,7 +6347,7 @@ class QwenDirectLiveAgent:
                 "in": turn_in,
                 "mode": self.s.mode,
                 "steps": turn_steps,
-                "outcome": status,
+                "outcome": "unverified" if status == "unknown" else status,
                 "cruise": turn_cruise,
                 "inspect": turn_inspect,
                 "model_inspect": turn_model_inspect,
