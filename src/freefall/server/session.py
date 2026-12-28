@@ -433,18 +433,23 @@ class _DetachedVoiceTask:
     provider: str
 
 
-def _default_mac_speaker_store():
-    from ..audio.speaker_profile import MacSpeakerProfileStore
+def _default_mac_speaker_store(mic_uid: str | None = None):
+    from ..audio.speaker_profile import MacSpeakerProfileStore, normalize_speaker_mic_uid
 
-    return MacSpeakerProfileStore() if sys.platform == "darwin" else None
+    if sys.platform != "darwin":
+        return None
+    uid = normalize_speaker_mic_uid(mic_uid)
+    return MacSpeakerProfileStore(mic_uid=uid) if uid else MacSpeakerProfileStore()
 
 
-def _mac_speaker_encoder(store):
+def _mac_speaker_encoder(store, *, mic_uid: str | None = None):
     from ..audio import speaker_embedding as speaker
+    from ..audio.speaker_profile import normalize_speaker_mic_uid
 
     local = store is None
     if local:
-        store = _default_mac_speaker_store()
+        uid = normalize_speaker_mic_uid(mic_uid)
+        store = _default_mac_speaker_store(uid) if uid else _default_mac_speaker_store()
     if store is None:
         return None
     profile = store.load(expected_model_sha256=speaker.MODEL_SHA256)
@@ -1002,8 +1007,8 @@ class Session:
     def media(self, msg):
         """Synchronous ingress for in-process callers. The socket uses receive()."""
         if pending := self._ingest_media(msg, defer_heavy=False):
-            _, ts, seq, payload = pending
-            self._accept_frame(ts, seq, payload, *_jpeg_size(payload))
+            _, ts, seq, payload, received_at = pending
+            self._accept_frame(ts, seq, payload, *_jpeg_size(payload), received_at=received_at)
 
     def _ingest_media(self, msg, *, defer_heavy: bool = False):
         """Handle audio, linked displays and heartbeats. When `defer_heavy=True`, return heavy CPU work for offloading."""
@@ -1069,11 +1074,13 @@ class Session:
             raise ValueError("invalid frame kind or sequence")
         # An exact heartbeat can share the last accepted JPEG and its decoded
         # dimensions. The privacy mask and observation time can still change.
+        # Frame age includes validation and time queued for a decoder worker.
+        received_at = self.clock.now()
         payload = bytes(payload)
         previous = self._validated_jpeg
         if previous is None or payload != previous[0]:
-            return ("jpeg", ts, seq, payload)
-        self._accept_frame(ts, seq, *previous)
+            return ("jpeg", ts, seq, payload, received_at)
+        self._accept_frame(ts, seq, *previous, received_at=received_at)
         return None
 
     def _commit_display_foreground(self, frame: Frame, seq: int) -> None:
@@ -1086,7 +1093,7 @@ class Session:
         if hasattr(active_live, "record_frame"):
             active_live.record_frame(frame)
 
-    def _accept_frame(self, ts, seq, payload, w, h):
+    def _accept_frame(self, ts, seq, payload, w, h, *, received_at: float):
         if self.frame_guard is not None and not self.frame_guard(payload):
             # Dropped before the ring, so no model ever sees it. A tripped
             # guard ends Live and any task at once; a frame of a new size
@@ -1127,7 +1134,7 @@ class Session:
                 payload,
                 w,
                 h,
-                self.clock.now(),
+                received_at,
                 changed=not prev or prev.jpeg != payload,
                 meta=meta,
             ),
@@ -1445,14 +1452,14 @@ class Session:
             if pending := self._ingest_media(msg, defer_heavy=True):
                 kind = pending[0]
                 if kind == "jpeg":
-                    _, ts, seq, payload = pending
+                    _, ts, seq, payload, received_at = pending
                     scope = self._observe_epoch, self._frame_generation
                     w, h = await asyncio.to_thread(_jpeg_size, payload)
                     # Stop or a capture hold can invalidate the frame during validation.
                     if self._closed or scope != (self._observe_epoch, self._frame_generation):
                         return
                     if self.ring.newest() is None or seq > self.ring.seq:
-                        self._accept_frame(ts, seq, payload, w, h)
+                        self._accept_frame(ts, seq, payload, w, h, received_at=received_at)
                 elif kind == "display":
                     _, inbox, source, partial, generation, clear_epoch = pending
                     scope = self._observe_epoch, self._frame_generation
@@ -1735,6 +1742,8 @@ class Session:
                 else:
                     self.pointer_trail.clear_current(ts=self.state_t)
             case "computer.command.results":
+                from .dispatch import CommandReceipt
+
                 for r in d["results"]:
                     # A result without a command id answers nothing this
                     # session sent: skip it, keep the others (public #1226).
@@ -1744,7 +1753,8 @@ class Session:
                             # A background click can settle after OS dispatch. Keep the
                             # envelope clock separate from the actual posting time.
                             r = r | {"_result_ts": event.get("ts")}
-                        self.resolve(current, r)
+                        # The next JPEG can arrive before the dispatcher resumes.
+                        self.resolve(current, CommandReceipt(r, self.clock.now()))
             case "confirm.reply":
                 if d["confirm_id"] != getattr(self, "cmd_id", None):
                     self.resolve(d["confirm_id"], d["approved"] is True)
@@ -4033,8 +4043,16 @@ class Session:
                         from freefall.audio.mic_calibration import AudioEvalLog, MicProfileStore
                         from freefall.live.speaker_lock import SpeakerExecutionLock
 
+                        root = Path(self.cfg.data_dir).expanduser()
+                        settings, mic = await asyncio.to_thread(
+                            lambda store_root=root: MicProfileStore(store_root).resolve_gate_profile()
+                        )
+                        if self._stardive_start != opening or self._live_gen != expected_gen:
+                            return
                         try:
-                            loaded = await asyncio.to_thread(_mac_speaker_encoder, self.mac_speaker_store)
+                            loaded = await asyncio.to_thread(
+                                _mac_speaker_encoder, self.mac_speaker_store, mic_uid=mic.mic_uid
+                            )
                         except Exception:
                             raise LiveStartError("请前往「设置 → 语音」修复或关闭个人声纹。") from None
                         if self._stardive_start != opening or self._live_gen != expected_gen:
@@ -4042,13 +4060,7 @@ class Session:
                         if loaded:
                             profile, encoder = loaded
                             speaker_lock = SpeakerExecutionLock(self.voice_session_id, profile, encoder=encoder)
-                        root = Path(self.cfg.data_dir).expanduser()
-
-                        def _load_macos_gate(store_root=root):
-                            settings_, mic_ = MicProfileStore(store_root).resolve_gate_profile()
-                            return settings_, mic_, self._make_macos_audio_gate(settings_)
-
-                        settings, mic, gate = await asyncio.to_thread(_load_macos_gate)
+                        gate = await asyncio.to_thread(self._make_macos_audio_gate, settings)
                         if self._stardive_start != opening or self._live_gen != expected_gen:
                             return
                         meta = dict(
@@ -4062,8 +4074,18 @@ class Session:
                             effective_vad_threshold=settings.vad_threshold,
                             speaker_lock_enabled=bool(loaded),
                         )
+                        from freefall.stardive.adapters.qwen_realtime import normalize_native_vad
+
+                        raw_native_vad = os.environ.get("STARDIVE_NATIVE_VAD")
+                        native_vad_mode = (
+                            ("semantic_vad_ec" if (self.stream_audio_live_client and not record_replay) else None)
+                            if raw_native_vad is None
+                            else normalize_native_vad(raw_native_vad)
+                        )
                         audio_options = dict(
-                            audio_gate=gate, audio_eval=AudioEvalLog(root / "audio-eval.jsonl", meta=meta)
+                            audio_gate=gate,
+                            audio_eval=AudioEvalLog(root / "audio-eval.jsonl", meta=meta),
+                            native_vad=native_vad_mode,
                         )
                     elif (
                         self.owner
@@ -4109,12 +4131,17 @@ class Session:
                             effective_vad_threshold=settings.vad_threshold,
                             speaker_lock_enabled=bool(loaded),
                         )
+                        from freefall.stardive.adapters.qwen_realtime import normalize_native_vad
+
                         audio_options = dict(
                             audio_gate=gate,
                             audio_eval=AudioEvalLog(root / "audio-eval.jsonl", meta=meta),
                             eou_default_silence_ms=450,
                             eou_speculate_without_probe=True,
                         )
+                        raw_native_vad = os.environ.get("STARDIVE_NATIVE_VAD")
+                        if raw_native_vad is not None:
+                            audio_options["native_vad"] = normalize_native_vad(raw_native_vad)
                     candidate_agent = QwenDirectLiveAgent(
                         self,
                         candidate,

@@ -50,6 +50,10 @@ pub struct ClientConfig {
     /// `platform` in session.create (macos, windows, linux): the brain plans
     /// ctrl shortcuts on Windows and Linux. From the client name by default.
     pub platform: Option<String>,
+    /// Quiescent cooldown (seconds) after physical user takeover during which
+    /// mutating commands are vetoed as `stale_context`. 0 disables the window.
+    /// 1:1 with macOS `SessionConfig.takeoverCooldownSeconds` (PR #699).
+    pub takeover_cooldown_secs: f64,
     /// The token the launcher started the brain with. Set: `start` sends
     /// the owner proof and fails unless the brain proves the same token, so
     /// nothing is captured for a program that only holds the port.
@@ -70,6 +74,7 @@ impl ClientConfig {
             advertise_ui_pinned: false,
             pointer_visual: false,
             platform: platform_of(client_name).map(str::to_string),
+            takeover_cooldown_secs: 0.0,
             owner_token: None,
         }
     }
@@ -345,7 +350,7 @@ impl<T: Transport> Client<T> {
     pub fn new(cfg: ClientConfig, t: T, mut b: Backends) -> Self {
         let guard = FrameGuard::new(&cfg.scope);
         let started = Instant::now();
-        let final_gate = Arc::new(FinalReviewGate::new());
+        let final_gate = Arc::new(FinalReviewGate::with_takeover_cooldown(cfg.takeover_cooldown_secs));
         if let Some(overlay) = b.overlay.as_mut() {
             overlay.attach_final_gate(Arc::clone(&final_gate), started, cfg.mode == Mode::Drive);
         }
@@ -1026,7 +1031,8 @@ impl<T: Transport> Client<T> {
         let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
         self.sync_agent_busy(false);
         let at = self.now();
-        self.final_gate.record_interrupt(at, false);
+        let is_physical = matches!(scope, NackScope::UserInput | NackScope::Escape);
+        self.final_gate.record_interrupt_with_takeover(at, false, is_physical);
         if let Some(overlay) = self.b.overlay.as_mut() {
             overlay.clear();
         }
@@ -1119,17 +1125,23 @@ impl<T: Transport> Client<T> {
     /// Capture and send one frame if the scope allows it, then the target's
     /// element table (Private mode). Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {
-        self.capture_once_with(None)
+        self.capture_once_with(None, false)
+    }
+
+    /// Capture and send one confirmed-unchanged post-action fallback frame
+    /// after the idle confirmation window elapsed with zero new OS frames.
+    pub fn capture_idle_confirm(&mut self) -> Result<bool, String> {
+        self.capture_once_with(None, true)
     }
 
     /// Capture and send one on-demand high-resolution inspect frame capped at up
     /// to `max_edge` (`1280..=4096`) on its long edge. Never posts input and
     /// never widens the sharing scope.
     pub fn capture_inspect(&mut self, max_edge: u32) -> Result<bool, String> {
-        self.capture_once_with(Some(max_edge.clamp(1280, 4096)))
+        self.capture_once_with(Some(max_edge.clamp(1280, 4096)), false)
     }
 
-    fn capture_once_with(&mut self, inspect_max_edge: Option<u32>) -> Result<bool, String> {
+    fn capture_once_with(&mut self, inspect_max_edge: Option<u32>, idle_confirm: bool) -> Result<bool, String> {
         if self.guard.tripped().is_some() || self.sharing_stopped()? {
             self.invalidate_private_frames();
             return Ok(false);
@@ -1207,10 +1219,16 @@ impl<T: Transport> Client<T> {
             crate::backend::GrabOptions {
                 timed,
                 inspect_max_edge,
+                idle_confirm,
             },
         );
         let (frame, reported) = match result {
             Ok(frame) => frame,
+            Err(err) if err == crate::backend::CAPTURE_FRAME_HELD => {
+                self.invalidate_private_frames();
+                push_bounded(&mut self.log, "no frame: held".into());
+                return Ok(false);
+            }
             Err(err) => {
                 self.invalidate_private_frames();
                 return Err(err);
@@ -1270,10 +1288,11 @@ impl<T: Transport> Client<T> {
         }
         self.b.capture.commit_sent_frame();
         self.last_capture_plan = Some((display, plan.clone()));
-        self.last_frame_captured_at = Some(match reported {
-            FrameCaptureTime::Known(at) if at <= post_grab => at.min(grab_started),
-            _ => grab_started,
-        });
+        self.last_frame_captured_at = match reported {
+            FrameCaptureTime::Known(at) if at <= post_grab => Some(at.min(grab_started)),
+            FrameCaptureTime::Unsupported => Some(grab_started),
+            FrameCaptureTime::Unavailable | FrameCaptureTime::Known(_) => None,
+        };
         self.frames.push_back((
             seq,
             Mapping {
@@ -1984,7 +2003,12 @@ impl<T: Transport> Client<T> {
     }
 
     fn begin_pointer_overlay(&mut self, c: &WireCommand) -> Option<(u64, &'static str)> {
-        if c.readonly_mode == Some(true) || !self.cfg.pointer_visual || self.stopped || self.b.overlay.is_none() {
+        if c.readonly_mode == Some(true)
+            || self.final_gate.in_takeover_cooldown(self.now())
+            || !self.cfg.pointer_visual
+            || self.stopped
+            || self.b.overlay.is_none()
+        {
             return None;
         }
         let mode = c.mode.unwrap_or(self.cfg.mode);
@@ -2122,6 +2146,11 @@ impl<T: Transport> Client<T> {
         {
             return (Err("focus_unverified".into()), None);
         }
+        if self.final_gate.in_takeover_cooldown(self.now()) {
+            self.final_gate.record_veto(FinalReviewVetoGate::Gate1TemporalEpoch);
+            self.lose_bound_text();
+            return (Err("stale_context".into()), None);
+        }
         if c.readonly_mode == Some(true) {
             self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
             self.lose_bound_text();
@@ -2232,6 +2261,11 @@ impl<T: Transport> Client<T> {
             || !self.unreported_buttons.is_empty()
         {
             return Err("stale_target".into());
+        }
+        if self.final_gate.in_takeover_cooldown(self.now()) {
+            self.final_gate.record_veto(FinalReviewVetoGate::Gate1TemporalEpoch);
+            self.lose_bound_text();
+            return Err("stale_context".into());
         }
         if c.readonly_mode == Some(true) {
             self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
@@ -2417,6 +2451,14 @@ impl<T: Transport> Client<T> {
             Ok(line) => line,
             Err(e) => return self.annotation(c, format!("bad_command: {e}")),
         };
+        if line.posts_input() && self.final_gate.in_takeover_cooldown(self.now()) {
+            self.final_gate.record_veto(FinalReviewVetoGate::Gate1TemporalEpoch);
+            self.lose_bound_text();
+            if !self.b.input.held().is_empty() || !self.unreported_buttons.is_empty() {
+                self.release_input();
+            }
+            return Err("stale_context".into());
+        }
         if c.readonly_mode == Some(true)
             && (line.posts_input() || matches!(line, Line::Move { .. } | Line::Release { .. }))
         {
@@ -2946,6 +2988,10 @@ impl<T: Transport> Client<T> {
             )
         {
             self.review = None;
+            let now = self.now();
+            if self.final_gate.in_takeover_cooldown(now) {
+                self.final_gate.record_physical_activity(now);
+            }
         }
         let interrupts = self.cfg.mode == Mode::Drive;
         let busy = interrupts
@@ -4136,6 +4182,7 @@ mod tests {
             s.borrow_mut().last_single_window_captured_at = bad;
             assert!(c.capture_once().unwrap());
             assert_eq!(last_frame_meta(&mut peer)["captured"].as_f64().unwrap(), 0.0);
+            assert_eq!(c.last_frame_captured_at(), None);
         }
 
         // Unsupported backend and multi-window plans keep the pre-grab timestamp.
