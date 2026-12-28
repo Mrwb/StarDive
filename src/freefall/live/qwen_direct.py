@@ -298,7 +298,12 @@ def _no_visual_change_hint(cmd: ActionCommand) -> str:
     return _NO_VISUAL_CHANGE_HINT
 
 
-_POST_ACTION_LATE_PAINT_S = 0.18
+_POST_ACTION_LATE_PAINT_S = 0.32
+_POST_ACTION_SMALL_CHANGE_GRACE_S = 0.25
+_POST_ACTION_SETTLE_STEP_S = 0.045
+_POST_ACTION_SETTLE_CAP_S = 0.35
+_POST_ACTION_SETTLE_MAX_HOPS = 4
+_OPEN_APP_OBS_BUDGET_S = 4.0
 
 _CONFIRM_APPROVE_RE = re.compile(
     r"^(?:请)?(?P<phrase>允许本次|允许|同意|确认(?:发送|执行|继续|提交|删除|支付)?|可以|好的?|行|发吧|发送吧?|发出|继续|执行|"
@@ -417,7 +422,7 @@ def _failure_reply_message(rcpt: str) -> str:
         return "无法核实当前输入焦点，为防误输入已停止。"
     if code == "frame_held":
         return "画面共享已暂停（如密码保护或权限受限），未执行操作。"
-    if "no permission to post events" in code or "accessibility" in code.lower():
+    if code == "post_permission_denied" or "no permission to post events" in code or "accessibility" in code.lower():
         return "缺少 macOS 辅助功能权限，无法发送键鼠操作。请在「系统设置 → 隐私与安全性 → 辅助功能」中授权后重试。"
     if code == "bad_command" or code.startswith("bad_command:"):
         return "生成的控制指令格式不被客户端接受，已停止执行。"
@@ -1604,6 +1609,7 @@ class QwenDirectLiveAgent:
             task.cancel()
         self._barge_recording = False
         self._speech_ready.set()
+        self._should_retire_paused()
 
     async def stop_stream(
         self,
@@ -2262,6 +2268,7 @@ class QwenDirectLiveAgent:
             and (self._active_turn is None or self._active_turn.done())
         ):
             await self._reject_blocked(blocked)
+        self._should_retire_paused()
 
     def holding_input(self) -> bool:
         return not self._speech_ready.is_set()
@@ -2469,50 +2476,103 @@ class QwenDirectLiveAgent:
     def audio_paused(self) -> bool:
         return self._audio_paused
 
-    def is_running_task(self) -> bool:
+    def _has_active_or_queued_task(self) -> bool:
         return not self._closed and (
             (self._active_turn is not None and not self._active_turn.done()) or self._has_queued_task()
         )
 
-    def pause_audio(self) -> bool:
-        """Stop mic ingestion without interrupting an in-flight or queued task turn.
+    def _has_pending_speech(self) -> bool:
+        controller = self.native_vad or self.duplex
+        if controller is not None:
+            return controller.has_pending_speech()
+        return bool(self.vad.is_speaking or any(not t.done() for t in self._speech_checks))
 
-        Returns True when an active turn continues draining without audio, or
-        False when idle so the session can shut down the stream immediately.
+    def is_running_task(self) -> bool:
+        return self._has_active_or_queued_task() or (
+            not self._closed and self._audio_paused and self._has_pending_speech()
+        )
+
+    def pause_audio(self) -> bool:
+        """Stop mic ingestion without interrupting an in-flight, queued, or just-spoken idle turn.
+
+        Returns True when an active/queued task or flushed idle utterance continues
+        draining without audio, or False when idle so the session can shut down immediately.
         """
-        if self._closed or self._retiring or not self.is_running_task():
+        if self._closed or self._retiring:
+            return False
+        if self._has_active_or_queued_task():
+            self._audio_paused = True
+            if self.native_vad:
+                self.native_vad.reset_gate()
+                self.native_vad.reset_candidate("cancelled")
+            if self.duplex:
+                self.duplex.reset_gate()
+                self.duplex.reset_candidate("cancelled", include_finishing=True)
+            # Preserve an already-queued utterance or text turn if `_loop` has not
+            # dequeued it yet, and never cancel an in-flight prestream send on an
+            # active turn (doing so would close the WS mid-step-0).
+            has_active = self._active_turn is not None and not self._active_turn.done()
+            if has_active:
+                if self.duplex:
+                    self.duplex.mailbox.clear_all()
+                self._clear_audio_input(speech_reason="cancelled", cancel_tx=False, keep_text_turns=True)
+            else:
+                # A complete utterance or text turn is already queued for `_loop`:
+                # stop accepting new audio without discarding that queued task.
+                self._wake_when_settled = False
+                self._discard_pending_audio(cancel_in_flight=False)
+                self._pcm16_buf.clear()
+                self._speech_authority = None
+                self.vad.reset()
+                self.onset_gate.reset()
+                tasks, self._speech_checks = self._speech_checks, []
+                check_ids, self._speech_check_ids = self._speech_check_ids, {}
+                for task in tasks:
+                    self._skip_speech(check_ids.get(task), "cancelled")
+                    task.cancel()
+                self._barge_recording = False
+                self._speech_ready.set()
+            return True
+
+        if self._audio_paused:
+            return self._has_pending_speech()
+
+        # Manual idle mute (no prior discard): flush any just-spoken utterance through
+        # the normal voiceprint/VAD/EOU gates so it executes while the mic stays muted.
+        # Drop any <=19.9 ms sub-packet tail directly instead of feeding a synthetic
+        # client_ts=None/seq=None chunk into AudioGate (which could trip a clock-gap reset
+        # under normal WS arrival jitter or clobber the utterance's audio_seq).
+        controller = self.native_vad or self.duplex
+        if controller is not None:
+            self._pcm16_buf.clear()
+            if not controller.flush_for_pause():
+                return False
+            self._audio_paused = True
+            self._wake_when_settled = False
+            self._speech_authority = None
+            return True
+
+        tasks, self._speech_checks = self._speech_checks, []
+        check_ids, self._speech_check_ids = self._speech_check_ids, {}
+        for task in tasks:
+            self._skip_speech(check_ids.get(task), "cancelled")
+            task.cancel()
+        if not self.vad.is_speaking:
+            return False
+        utt = self.vad.flush()
+        self._pcm16_buf.clear()
+        self.onset_gate.reset()
+        self._barge_recording = False
+        self._speech_ready.set()
+        if utt is None:
+            self._speech_authority = None
             return False
         self._audio_paused = True
-        if self.native_vad:
-            self.native_vad.reset_gate()
-            self.native_vad.reset_candidate("cancelled")
-        if self.duplex:
-            self.duplex.reset_gate()
-            self.duplex.reset_candidate("cancelled", include_finishing=True)
-        # Preserve an already-queued utterance or text turn if `_loop` has not
-        # dequeued it yet, and never cancel an in-flight prestream send on an
-        # active turn (doing so would close the WS mid-step-0).
-        has_active = self._active_turn is not None and not self._active_turn.done()
-        if has_active:
-            if self.duplex:
-                self.duplex.mailbox.clear_all()
-            self._clear_audio_input(speech_reason="cancelled", cancel_tx=False, keep_text_turns=True)
-        else:
-            # A complete utterance or text turn is already queued for `_loop`:
-            # stop accepting new audio without discarding that queued task.
-            self._wake_when_settled = False
-            self._discard_pending_audio(cancel_in_flight=False)
-            self._pcm16_buf.clear()
-            self._speech_authority = None
-            self.vad.reset()
-            self.onset_gate.reset()
-            tasks, self._speech_checks = self._speech_checks, []
-            check_ids, self._speech_check_ids = self._speech_check_ids, {}
-            for task in tasks:
-                self._skip_speech(check_ids.get(task), "cancelled")
-                task.cancel()
-            self._barge_recording = False
-            self._speech_ready.set()
+        self._wake_when_settled = False
+        self._enqueue_utterance(utt, None)
+        if not self._has_active_or_queued_task():
+            self._audio_paused = False
+            return False
         return True
 
     def resume_audio(self, spec: str, *, record_replay: bool = False) -> bool:
@@ -2526,7 +2586,13 @@ class QwenDirectLiveAgent:
         return True
 
     def _should_retire_paused(self) -> bool:
-        if not self._audio_paused or self._closed or self._retiring or not self._queue.empty():
+        if (
+            not self._audio_paused
+            or self._closed
+            or self._retiring
+            or not self._queue.empty()
+            or self.is_running_task()
+        ):
             return False
         self._retiring = True
         retire = getattr(self.s, "retire_paused_live", None)
@@ -3067,6 +3133,8 @@ class QwenDirectLiveAgent:
                 break
             if kind == "barge_in":
                 _, stop, interrupted_seq = payload
+                if self._should_retire_paused():
+                    break
                 continue
             if self.native_vad and kind == "native_vad":
                 self._cancel_event.clear()
@@ -3112,6 +3180,8 @@ class QwenDirectLiveAgent:
             if kind == "screen_wake":
                 reason, ratio = payload
                 if self._busy or self._closed or self._is_speaking() or not self._queue.empty():
+                    if self._should_retire_paused():
+                        break
                     continue
                 self._busy = True
                 self._cancel_event.clear()
@@ -3730,6 +3800,7 @@ class QwenDirectLiveAgent:
         blocked_by: str | None = None
         input_hint = ""
         unverified_typing = False
+        pending_drive_visual_type_seq: int | None = None
         ws_retry_count = 0
         turn_ws = getattr(self.adapter, "_ws", None)
         dispatched_at_turn_start = self.stats["commands_dispatched"]
@@ -3737,9 +3808,10 @@ class QwenDirectLiveAgent:
         zero_action_plain_reply = False
 
         async def answer(text: str) -> None:
-            # A fresh frame lets the model inspect the result. It does not
-            # establish that the target field received the keystrokes.
-            if unverified_typing:
+            # Keep the unverified-typing prefix whenever typing lacked both AX
+            # readback and model observation of a changed post-typing frame in
+            # drive mode (or lacked AX readback in background mode).
+            if unverified_typing or pending_drive_visual_type_seq is not None:
                 text = "未能核实文字是否写入目标输入框。" + (f"\n模型回复「{text}」" if text else "")
             if text:
                 await self._emit_reply(text, text_input=text_input)
@@ -4395,6 +4467,13 @@ class QwenDirectLiveAgent:
                     if _READONLY_HINT not in base_text:
                         step_text = f"{base_text}\n{_READONLY_HINT}" if base_text else _READONLY_HINT
 
+                if (
+                    pending_drive_visual_type_seq is not None
+                    and scaled is not None
+                    and raw_frame.seq > pending_drive_visual_type_seq
+                ):
+                    pending_drive_visual_type_seq = None
+
                 parser = DSLStreamParser()
                 raw_chunks: list[str] = []
                 executed: list[str] = []
@@ -4523,7 +4602,12 @@ class QwenDirectLiveAgent:
                         blocked_by, \
                         last_action, \
                         step_pixel_changed
-                    nonlocal terminal_event, input_hint, unverified_typing, replied_this_step
+                    nonlocal \
+                        terminal_event, \
+                        input_hint, \
+                        unverified_typing, \
+                        pending_drive_visual_type_seq, \
+                        replied_this_step
                     nonlocal turn_model_inspect, display_readonly, readonly_intent
                     nonlocal sensitive_intent, pending_confirm_for_turn
                     for ev in events:
@@ -4767,9 +4851,15 @@ class QwenDirectLiveAgent:
                                 input_hint = (
                                     "目标应用已打开并在前台，不要重复 open；若窗口内容仍在加载请输出 wait 500。"
                                 )
+                        elif cmd.verb == "type" and rcpt == "field_value_verified":
+                            unverified_typing = False
+                            pending_drive_visual_type_seq = None
                         elif cmd.verb == "type" and rcpt == "dispatched_check_new_frame":
                             input_hint = _CHECK_TYPING
-                            unverified_typing = True
+                            if self.s.mode == "drive":
+                                pending_drive_visual_type_seq = raw_frame.seq
+                            else:
+                                unverified_typing = True
                         if control == "recall":
                             sid = int(cmd.args["step_id"])
                             recalled_frame = await self.context.recall(sid)
@@ -5380,7 +5470,8 @@ class QwenDirectLiveAgent:
                     if tel.error:
                         outcome = "cancelled" if tel.cancelled else "error"
                     elif terminal:
-                        outcome = "unknown" if control == "done" and unverified_typing else control
+                        typing_unverified = unverified_typing or pending_drive_visual_type_seq is not None
+                        outcome = "unknown" if control == "done" and typing_unverified else control
                     break
 
                 # Evaluate genuine forward progress vs stall budget & cycle detection.
@@ -5607,14 +5698,16 @@ class QwenDirectLiveAgent:
         acknowledged_at: float,
         client_at: float | None,
         changed: Frame | None,
+        obs_budget_s: float | None = None,
     ) -> tuple[bool, Any, Frame | None]:
         """Confirm Windows native `open` landed in front without leaking app names on wire."""
         from ..server import windows_click
 
+        budget = self.heartbeat_s if obs_budget_s is None else obs_budget_s
         confirmed_by_client = False
         if "ax.query" in getattr(self.s, "capabilities", ()):
             for attempt in range(2):
-                remaining = max(0.0, acknowledged_at + self.heartbeat_s - self.s.clock.now())
+                remaining = max(0.0, acknowledged_at + budget - self.s.clock.now())
                 timeout = min(0.8, remaining)
                 if timeout <= 0:
                     return False, None, changed
@@ -6170,7 +6263,12 @@ class QwenDirectLiveAgent:
                         if loop.time() >= deadline:
                             break
                 else:
-                    full_obs_deadline = acknowledged_at + self.heartbeat_s
+                    obs_budget_s = (
+                        max(self.heartbeat_s, _OPEN_APP_OBS_BUDGET_S)
+                        if parsed.verb == "open" and self.heartbeat_s >= 1.0
+                        else self.heartbeat_s
+                    )
+                    full_obs_deadline = acknowledged_at + obs_budget_s
                     obs_deadline = full_obs_deadline
                     min_post_seq = raw_frame.seq
 
@@ -6309,16 +6407,90 @@ class QwenDirectLiveAgent:
                                 fallback_changed = None
                                 continue
                             fallback_changed = candidate
-                        elif parsed.verb == "open" or step.after_click is not None or saw_reverted_flash:
+                            obs_deadline = min(obs_deadline, self.s.clock.now() + _POST_ACTION_SMALL_CHANGE_GRACE_S)
+                            continue
+                        elif (
+                            parsed.verb == "open"
+                            or step.after_click is not None
+                            or confirm_token is not None
+                            or saw_reverted_flash
+                        ):
                             continue
                         obs_deadline = min(obs_deadline, self.s.clock.now() + _POST_ACTION_LATE_PAINT_S)
                     if changed is None and fallback_changed is not None:
                         latest = self.s.ring.newest()
                         if latest is None or latest.jpeg != raw_frame.jpeg:
                             changed = fallback_changed
+                    if (
+                        changed is not None
+                        and parsed.verb != "open"
+                        and self.heartbeat_s >= 1.0
+                        and changed.meta.get("meta_received")
+                    ):
+                        # When an action triggers a multi-frame UI transition (hover/spinner
+                        # then final view), drain briefly while distinct frames keep arriving
+                        # so verification evaluates the completed screenshot.
+                        latest = self.s.ring.newest()
+                        if (
+                            latest is not None
+                            and latest.seq > changed.seq
+                            and latest.jpeg != changed.jpeg
+                            and latest.jpeg != raw_frame.jpeg
+                            and shows_after(latest, acknowledged_at, step.client_at)
+                            and (step.client_at is None or bool(latest.meta.get("meta_received")))
+                            and self.s.frame_hold(latest) is None
+                        ):
+                            changed = latest
+                        settle_cap = min(self.s.clock.now() + _POST_ACTION_SETTLE_CAP_S, full_obs_deadline)
+                        for _ in range(_POST_ACTION_SETTLE_MAX_HOPS):
+                            if (
+                                self._cancel_event.is_set()
+                                or self._closed
+                                or self.s.stopping
+                                or self.s.clock.now() >= settle_cap
+                            ):
+                                break
+                            rem = min(_POST_ACTION_SETTLE_STEP_S, max(0.0, settle_cap - self.s.clock.now()))
+                            if rem <= 0:
+                                break
+                            settled = await self.s.ring.wait_for(
+                                lambda f, prev=changed: (
+                                    f.seq > prev.seq
+                                    and f.jpeg != prev.jpeg
+                                    and f.jpeg != raw_frame.jpeg
+                                    and shows_after(f, acknowledged_at, step.client_at)
+                                    and (step.client_at is None or bool(f.meta.get("meta_received")))
+                                    and self.s.frame_hold(f) is None
+                                ),
+                                rem,
+                            )
+                            if settled is None:
+                                break
+                            changed = settled
+                        post_settle = self.s.ring.newest()
+                        if (
+                            post_settle is not None
+                            and post_settle.seq > changed.seq
+                            and post_settle.jpeg == raw_frame.jpeg
+                            and shows_after(post_settle, acknowledged_at, step.client_at)
+                            and self.s.frame_hold(post_settle) is None
+                        ):
+                            ftiles, fover = frame_diff_tiles(post_settle)
+                            if changed.jpeg != raw_frame.jpeg or not (ftiles or fover):
+                                changed = None
+                open_obs_s = (
+                    max(self.heartbeat_s, _OPEN_APP_OBS_BUDGET_S)
+                    if parsed.verb == "open" and self.heartbeat_s >= 1.0
+                    else self.heartbeat_s
+                )
                 if parsed.verb == "open" and step.open_cmd_id is not None and windows_desktop_open(self.s):
                     ok, fg_key, changed = await self._verify_windows_open(
-                        step.open_cmd_id, raw_frame, acknowledged_at, step.client_at, changed
+                        step.open_cmd_id,
+                        raw_frame,
+                        acknowledged_at,
+                        step.client_at,
+                        changed,
+                        obs_budget_s=open_obs_s,
                     )
                     if not ok:
                         return "effect_unknown", "failed"
@@ -6328,7 +6500,7 @@ class QwenDirectLiveAgent:
                         # before Step 2 clicks, avoiding an avoidable pre-send stale_target.
                         settle_cap = min(
                             self.s.clock.now() + 0.55,
-                            acknowledged_at + self.heartbeat_s,
+                            acknowledged_at + open_obs_s,
                         )
                         while self.s.clock.now() < settle_cap:
                             rem = min(0.24, max(0.0, settle_cap - self.s.clock.now()))
@@ -6351,13 +6523,13 @@ class QwenDirectLiveAgent:
                         first_seq = changed.seq
                         changed = await self.s.ring.wait_for(
                             lambda f: f.seq >= first_seq and f.jpeg != raw_frame.jpeg and self._target_valid(),
-                            max(0, acknowledged_at + self.heartbeat_s - self.s.clock.now()),
+                            max(0, acknowledged_at + open_obs_s - self.s.clock.now()),
                             poll=0.02,
                         )
                     elif changed is None:
                         # Opening an app that is already frontmost produces no pixel diff;
                         # verify foreground identity + a live post-action frame before continuing.
-                        rem = max(0.0, acknowledged_at + self.heartbeat_s - self.s.clock.now())
+                        rem = max(0.0, acknowledged_at + open_obs_s - self.s.clock.now())
                         if not self._target_valid() and rem > 0:
                             await self.s.ring.wait_for(
                                 lambda f: f.seq > raw_frame.seq and self._target_valid(),
@@ -6412,6 +6584,23 @@ class QwenDirectLiveAgent:
                         post_frame = next(
                             (f for f in reversed(self.s.ring.latest(8)) if is_proven_post_action_frame(f)), None
                         )
+                        if post_frame is None and (confirm_token is not None or parsed.verb == "copy"):
+                            newest = self.s.ring.newest()
+                            if (
+                                newest is not None
+                                and newest.seq > raw_frame.seq
+                                and step.client_at is not None
+                                and not newest.meta.get("meta_received")
+                                and self.s.frame_hold(newest) is None
+                            ):
+                                await self.s.ring.wait_for(
+                                    lambda f, target=newest: f is target and bool(f.meta.get("meta_received")),
+                                    0.05,
+                                )
+                                post_frame = next(
+                                    (f for f in reversed(self.s.ring.latest(8)) if is_proven_post_action_frame(f)),
+                                    None,
+                                )
                     if parsed.verb == "open" or (
                         post_frame is None and (confirm_token is not None or parsed.verb == "copy")
                     ):
