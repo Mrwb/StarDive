@@ -20,6 +20,10 @@ const {chromium}=require("playwright");
         if(name==="answer_available")return true;
         if(name==="native_mic_start")return {ok:true};
         if(name==="answer_current")return card;
+        if(name==="answer_event"&&args.action==="layout"&&window.refreshDuringLayout){
+          window.refreshDuringLayout=false;
+          await handlers.answer_changed();
+        }
         if(name==="answer_publish")window.card=args.card;
         if(name==="request"&&args.req.op==="task"){
           window.task=args.req;
@@ -159,10 +163,31 @@ const {chromium}=require("playwright");
     const reply="# 今天的计划\n- **上午**  核对产品原型，整理反馈。\n- **下午**  与团队确认下一版的修改范围。\n- **下班前**  把结论同步到任务记录。";
     await island.evaluate(text=>finish({text}),reply);
     await island.waitForFunction(()=>card?.text.startsWith("#"));
+    // A repeated notification for this snapshot must not cancel the first paint.
+    await answer.evaluate(()=>{window.refreshDuringLayout=true;});
     const a=await display("reply","reply");
+    await answer.clock.runFor(80);
+    assert.equal((await action("visible")).id,a.id);
     assert.equal(await island.innerText("#caption strong"),"暂停聆听");
     assert.equal(await island.isVisible("#choices"),false);
     assert.equal(await answer.locator("#reading .item").count(),3);
+    // Deliver a duplicate snapshot before the language-triggered read resumes.
+    assert.deepEqual(await answer.evaluate(async()=>{
+      const key=window.__STARDIVE_PREF_KEY__,oldValue=localStorage.getItem(key);
+      const localized=JSON.stringify({...JSON.parse(oldValue||"{}"),uiLanguage:"en"});
+      const layouts=()=>calls.filter(c=>c.name==="answer_event"&&c.args.action==="layout").length;
+      const from=layouts();
+      try{
+        localStorage.setItem(key,localized);
+        dispatchEvent(new StorageEvent("storage",{key,oldValue,newValue:localized}));
+        await handlers.answer_changed();
+        return [document.documentElement.lang,document.querySelector("#copy").textContent,layouts()-from];
+      }finally{
+        if(oldValue===null)localStorage.removeItem(key);else localStorage.setItem(key,oldValue);
+        dispatchEvent(new StorageEvent("storage",{key,oldValue:localized,newValue:oldValue}));
+        await handlers.answer_changed();
+      }
+    }),["en","Copy",1]);
     await answer.click("#copy");
     assert.equal((await action("copy")).id,a.id);
     assert.equal(await answer.innerText("#copy"),"已复制");
@@ -172,7 +197,17 @@ const {chromium}=require("playwright");
     await island.mouse.move(0,0);
     await answer.mouse.move(528,350);
     await answer.evaluate(()=>dispatchEvent(new StorageEvent("storage",{key:"island-hold-corner",newValue:"0"})));
-    await answer.clock.fastForward(14001);
+    // Changing an unrelated preference must not replace the reply or restart its 14 s timeout.
+    await answer.clock.fastForward(7000);
+    assert.deepEqual(await answer.evaluate(()=>{
+      const key=window.__STARDIVE_PREF_KEY__,oldValue=localStorage.getItem(key);
+      const newValue=JSON.stringify({...JSON.parse(oldValue||"{}"),idlePauseMinutes:10});
+      const reads=()=>calls.filter(c=>c.name==="answer_current").length;
+      const before=reads(),first=document.querySelector("#reading").firstElementChild;
+      dispatchEvent(new StorageEvent("storage",{key,oldValue,newValue}));
+      return [reads()-before,first===document.querySelector("#reading").firstElementChild];
+    }),[0,true]);
+    await answer.clock.fastForward(7001);
     await send("answer_action",await action("dismiss"));
     assert.equal(await island.evaluate(()=>card),null);
     assert.equal(await island.evaluate(()=>calls.some(c=>c.args?.action==="stop")),false);
