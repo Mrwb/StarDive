@@ -569,6 +569,7 @@ def test_reuse_preview_encoding_only_for_identical_settings(monkeypatch, change)
 
             await mic.feed(15, SILENCE)
             await until(lambda: a.turn and a.turn.done())
+            await a.turn
             assert client.answers == ["好"] and not client.commands
             assert dial.call_count == 1 and sum("image" in e for e in peer.sent) == 1
             calls = [call for call in encode.await_args_list if call.args[0] is scale_frame]
