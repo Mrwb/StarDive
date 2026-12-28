@@ -405,17 +405,27 @@ public final class MetalTileDiffer {
                 let x0 = (gx * width) / Self.cols
                 let x1 = max(x0 + 1, ((gx + 1) * width) / Self.cols)
                 var sr = 0, sg = 0, sb = 0
-                for py in y0..<y1 {
-                    let row = base + py * bpr
-                    let py32 = Int32(py)
-                    for px in x0..<x1 {
-                        if hasMask && Self.isMasked(x: Int32(px), y: py32, redacted: redacted, allowed: allowList) {
-                            continue
+                let mask = hasMask ? Self.maskForTile(x0: x0, y0: y0, x1: x1, y1: y1,
+                                                       redacted: redacted, allowed: allowList) : .visible
+                if mask != .hidden {
+                    for py in y0..<y1 {
+                        let row = base + py * bpr
+                        func add(_ px: Int) {
+                            let o = px * 4
+                            sb &+= Int(row[o + 0])
+                            sg &+= Int(row[o + 1])
+                            sr &+= Int(row[o + 2])
                         }
-                        let o = px * 4
-                        sb &+= Int(row[o + 0])
-                        sg &+= Int(row[o + 1])
-                        sr &+= Int(row[o + 2])
+                        if mask == .visible {
+                            for px in x0..<x1 { add(px) }
+                        } else {
+                            let py32 = Int32(py)
+                            for px in x0..<x1 {
+                                if !Self.isMasked(x: Int32(px), y: py32, redacted: redacted, allowed: allowList) {
+                                    add(px)
+                                }
+                            }
+                        }
                     }
                 }
                 let count = (x1 - x0) * (y1 - y0)
@@ -451,6 +461,26 @@ public final class MetalTileDiffer {
             rgbChangeRatio: rgbRatio,
             backend: .cpuFallback
         )
+    }
+
+    private enum TileMask { case visible, hidden, partial }
+
+    // A tile is visible only if a single allowed rectangle covers all of it
+    // (or there is no window mask) and no redaction touches any of its pixels.
+    // Keep the per-pixel test for every ambiguous edge or overlap.
+    private static func maskForTile(x0: Int, y0: Int, x1: Int, y1: Int,
+                                    redacted: [TilePixelRect], allowed: [TilePixelRect]) -> TileMask {
+        func covers(_ rect: TilePixelRect) -> Bool {
+            Int(rect.x0) <= x0 && Int(rect.x1) >= x1 && Int(rect.y0) <= y0 && Int(rect.y1) >= y1
+        }
+        func intersects(_ rect: TilePixelRect) -> Bool {
+            Int(rect.x0) < x1 && Int(rect.x1) > x0 && Int(rect.y0) < y1 && Int(rect.y1) > y0
+        }
+        if !allowed.isEmpty && !allowed.contains(where: covers) {
+            return allowed.contains(where: intersects) ? .partial : .hidden
+        }
+        if redacted.contains(where: covers) { return .hidden }
+        return redacted.contains(where: intersects) ? .partial : .visible
     }
 
     private static func isMasked(x: Int32, y: Int32, redacted: [TilePixelRect], allowed: [TilePixelRect]) -> Bool {
