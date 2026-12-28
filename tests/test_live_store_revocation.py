@@ -721,3 +721,84 @@ def test_ram_upgrade_does_not_repeat_a_clear_recovered_on_another_connection(tmp
             await ram.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_revoked_write_counts_only_if_it_reached_storage(tmp_path, monkeypatch, committed):
+    """Revocation can land on either side of the executor handoff."""
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
+
+    async def run():
+        agent = _agent(tmp_path)
+        await agent.start()
+        ctx = agent.context
+        ready, release = asyncio.Event(), asyncio.Event()
+        submit = ctx._submit_disk
+        try:
+            async with asyncio.timeout(6):
+                await ctx.writes.join()
+                before = agent.stats["async_writes_completed"]
+
+                async def pause_one(fn):
+                    monkeypatch.setattr(ctx, "_submit_disk", submit)
+                    if committed:
+                        result = await submit(fn)
+                    ready.set()
+                    await release.wait()
+                    return result if committed else await submit(fn)
+
+                monkeypatch.setattr(ctx, "_submit_disk", pause_one)
+                ctx.queue_note("old-note")
+                await ready.wait()
+                assert ctx.writes.empty()
+                saved = ctx.store.read_file(ctx._prefix + "vfs/notes.md")
+                if committed:
+                    assert saved and "old-note" in saved
+                else:
+                    assert saved is None
+                ctx.revoke_all(writer_active=True, disable_disk=True)
+                release.set()
+                await ctx.writes.join()
+                # The clear itself is one write in either case.
+                assert agent.stats["async_writes_completed"] - before == 1 + committed
+                assert not agent.stats["write_failures"]
+                assert not ctx.store.read_file(ctx._prefix + "vfs/notes.md")
+        finally:
+            release.set()
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("revoke_count", [0, 1, 2])
+def test_ram_retirement_survives_clear_and_does_not_count_as_a_write(tmp_path, monkeypatch, revoke_count):
+    """Queue a real RAM-to-disk switch and revoke before the next loop tick."""
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
+
+    async def run():
+        ws = _RecordingWS()
+        session = ws.session = Session(Config(data_dir=str(tmp_path), stt="none"), ws)
+        session.owner, session.platform = True, "macos"
+        agent = session.live = _new_hosted_agent(session)
+        await agent.start()
+        ctx, ram = agent.context, agent.context.store
+        assert ram.path == ":memory:"
+        try:
+            async with asyncio.timeout(6):
+                await ctx.writes.join()
+                before = agent.stats["async_writes_completed"]
+                session.set_memory("enabled")
+                assert ctx.store is not ram and agent._managed_disk_db
+                for _ in range(revoke_count):
+                    session.set_memory("", enabled=False, clear=True)
+                await ctx.writes.join()
+                with pytest.raises(sqlite3.ProgrammingError):
+                    ram.db.execute("SELECT 1")
+                assert not agent.stats["write_failures"]
+                assert ctx.store.db.execute("SELECT 1").fetchone()[0] == 1
+                assert agent.stats["async_writes_completed"] - before == int(revoke_count > 0)
+        finally:
+            await agent.close()
+            ram.close()
+
+    asyncio.run(run())

@@ -512,10 +512,17 @@ def dsl_to_stardive_line(
     return None
 
 
-# Archives return a row id. Scope purges return per-table counts, while
-# other writes and superseded jobs have no result.
+@dataclass(frozen=True)
+class _RetireRAM:
+    """The old RAM connection must outlive its last reader, even across a clear."""
+
+    store: ColdMemoryStore
+
+
+# Archives return a row id. Scope purges return per-table counts. Other
+# successful writes may return None, so success is tracked separately.
 _WriteResult = int | dict[str, int] | None
-_LiveWrite = Callable[[], _WriteResult] | _VfsOp
+_LiveWrite = Callable[[], _WriteResult] | _VfsOp | _RetireRAM
 
 
 class _LiveContext(ContextManager):
@@ -762,11 +769,18 @@ class _LiveContext(ContextManager):
         self._pending.clear()
         self._fail_pending_vfs_futures("memory_disabled")
         shutdown_pending = False
+        retirements = []
         while not self.writes.empty():
             item = self.writes.get_nowait()
             self.writes.task_done()
             if item is None:
                 shutdown_pending = True
+            elif isinstance(item[2], _RetireRAM):
+                retirements.append(item[2])
+        # Revoke data, not resource cleanup. Never close a connection under
+        # an in-flight read or carry a retired write into the new generation.
+        for retirement in retirements:
+            self.writes.put_nowait((self._rev, None, retirement))
         archive_ids = tuple(self._archive_ids.values())
         self.clear_all(purge_store=False)
         target_prefix = "" if purge_entire_db else self._prefix
@@ -917,43 +931,38 @@ class _LiveContext(ContextManager):
         finally:
             self._pending_edits.discard(op)
 
-    async def persist(self, rev: int, step: int | None, write: _LiveWrite) -> None:
+    async def persist(self, rev: int, step: int | None, write: _LiveWrite) -> bool:
+        """Report a completed write only after the operation actually ran."""
+        if isinstance(write, _RetireRAM):
+            write.store.close()
+            return False
         if isinstance(write, _VfsOp):
             await self._execute_vfs(write, queued=True)
-            return
+            return write.committed
         if rev != self._rev:
-            return
+            return False
         raw_fn = write.func if isinstance(write, partial) else write
         owner = getattr(raw_fn, "__self__", None)
         target_store = owner if isinstance(owner, ColdMemoryStore) else self.store
-        if getattr(raw_fn, "__name__", None) == "close":
-            try:
-                if target_store.path == ":memory:":
-                    target_store.close()
-                else:
-                    await self._submit_disk(target_store.close)
-            except Exception:
-                pass
-            return
 
-        def persist_one() -> _WriteResult:
+        def persist_one() -> tuple[bool, _WriteResult]:
             with target_store._lock, target_store.db:
                 if rev != self._rev:
-                    return None
-                return write()
+                    return False, None
+                return True, write()
 
         try:
             if self._purge_on_exit_prefix is not None and write is not self._purge_write:
                 # A failed clear invalidates queued writes behind it.
                 raise sqlite3.OperationalError("memory clear pending")
             if target_store.path == ":memory:":
-                persist_one()
-                return
-            result = await self._submit_disk(persist_one)
+                return persist_one()[0]
+            applied, result = await self._submit_disk(persist_one)
             if step is not None and result is not None and rev == self._rev:
                 if type(result) is not int:
                     raise TypeError("expected a history row id")
                 self._record_archive_id(step, result)
+            return applied
         finally:
             if step is not None and rev == self._rev:
                 self._pending.pop(step, None)
@@ -1478,7 +1487,7 @@ class QwenDirectLiveAgent:
         writer_active = self._write_worker is not None and not self._write_worker.done()
         if writer_active and not self._closed:
             # Close the old store on the single writer after any in-flight write completes.
-            self.context.writes.put_nowait((self.context._rev, None, old_store.close))
+            self.context.writes.put_nowait((self.context._rev, None, _RetireRAM(old_store)))
         else:
             with suppress(Exception):
                 old_store.close()
@@ -1807,14 +1816,14 @@ class QwenDirectLiveAgent:
                             continue
                         break
                     _, _, write_fn = item
-                    await self.context.persist(*item)
+                    applied = await self.context.persist(*item)
                     if write_fn is self.context._purge_write:
                         self.context._purge_write = None
                         self.context._purge_on_exit_prefix = None
                         if self._managed_disk_db:
                             self.s._pending_fastbrain_purge = False
                             self.s._fastbrain_clear_recorded = False
-                    if not isinstance(write_fn, _VfsOp) or write_fn.committed:
+                    if applied:
                         self.stats["async_writes_completed"] += 1
                 except Exception as exc:
                     self.stats["last_error"] = f"write_err:{type(exc).__name__}"
