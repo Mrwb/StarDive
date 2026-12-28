@@ -7,7 +7,7 @@ const { chromium } = require("playwright");
 (async () => {
   const browser = await chromium.launch({ channel: process.platform === "win32" ? "msedge" : "chrome" });
   try {
-    const page = await browser.newPage({ viewport: { width: 320, height: 240 }, deviceScaleFactor: 1.25 });
+    const page = await browser.newPage({ viewport: { width: 320, height: 240 }, deviceScaleFactor: 1.25, locale: "zh-CN" });
     const errors = [];
     page.on("pageerror", e => errors.push(e.message));
     await page.clock.install({ time: new Date("2025-01-01T00:00:00Z") });

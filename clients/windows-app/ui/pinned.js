@@ -7,6 +7,21 @@
   const stack = document.getElementById("pinnedStack");
   if (!stack) return;
 
+  let prefKey = "prefs";
+  globalThis.__STARDIVE_PREF_KEY__ = prefKey;
+  function currentLangPref(){
+    try {
+      const raw = localStorage.getItem(prefKey) || localStorage.getItem("prefs") || localStorage.getItem("prefs-oss") || "{}";
+      return JSON.parse(raw)?.uiLanguage || "system";
+    } catch {
+      return "system";
+    }
+  }
+  function applyPinnedLang(){
+    const lang = globalThis.StarDiveI18n?.applyDocument?.(document, currentLangPref());
+    document.title = lang === "en" ? "StarDive Widget" : "StarDive 挂件";
+  }
+
   const timerUpdates = [];
   let layoutFrame = null;
   const store = globalThis.StarDiveSurface.createStore({
@@ -48,6 +63,19 @@
     });
   }
 
+  applyPinnedLang();
+  Promise.resolve(invoke("official_build")).then(isOff => {
+    prefKey = isOff === false ? "prefs-oss" : "prefs";
+    globalThis.__STARDIVE_PREF_KEY__ = prefKey;
+    applyPinnedLang();
+    if (store.pinned.length) render();
+  }).catch(() => {});
+  addEventListener("storage", e => {
+    if (e.key === prefKey){
+      applyPinnedLang();
+      if (store.pinned.length) render();
+    }
+  });
   listen("ui_surface", ({ payload }) => store.apply(payload));
   listen("ui_surface_close", ({ payload }) => store.close(payload));
   listen("ui_surface_escape", () => store.handleEscapeStop());

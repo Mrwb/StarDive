@@ -5,10 +5,10 @@ const {chromium}=require("playwright");
 (async()=>{
   const browser=await chromium.launch({channel:process.platform==="win32"?"msedge":"chrome",headless:true});
   try{
-    const context=await browser.newContext({reducedMotion:"reduce",viewport:{width:540,height:360}});
+    const context=await browser.newContext({reducedMotion:"reduce",viewport:{width:540,height:360},locale:"zh-CN"});
     await context.route("**/*",route=>{
       const u=new URL(route.request().url());
-      if(u.hostname!=="island.invalid"||!/^\/(?:island|answer|app|surface|style|mark)\.(?:js|css|html|png)$/.test(u.pathname))return route.abort();
+      if(u.hostname!=="island.invalid"||!/^\/(?:island|answer|app|i18n|surface|style|mark)\.(?:js|css|html|png)$/.test(u.pathname))return route.abort();
       return route.fulfill({path:path.resolve(__dirname,"../ui",u.pathname.slice(1))});
     });
     const errors=[];
@@ -69,42 +69,55 @@ const {chromium}=require("playwright");
     await shape(412,58);
     await islandShot("paused");
     const advance=ms=>island.clock.fastForward(ms);
-    const compact=island.locator("#islandHandle");
+    assert.equal(await island.locator("#islandHandle").count(),0,"Mac parity removes persistent compact handle");
+    assert.equal(await island.locator("#confirmBar").count(),0,"Dialogue Consent removes #confirmBar from island DOM");
+    assert.equal(await island.locator("#choices").count(),0,"Mac parity removes inline #choices from island DOM");
+    const hideCalls=()=>island.evaluate(()=>calls.filter(c=>c.name==="panel"&&c.args?.action==="hide-island").length);
     await advance(6100);
-    assert.equal(await island.evaluate(()=>calls.some(c=>c.args?.action==="hide-island")),false,"idle must not hide the native window");
-    await shape(132,34);
-    assert.equal(await compact.innerText(),"展开小岛");
-    await islandShot("compact");
-    await island.waitForFunction(()=>calls.some(c=>c.name==="island_shape"&&
-      c.args.bounds.every((v,i)=>Math.abs(v*(i%2?innerHeight:innerWidth)-[204,5,336,39][i])<.1)));
+    assert.equal(await hideCalls(),1,"idle unified island must hide native window after 6s (Mac parity)");
+    await send("island-wake");
+    await shape(412,58);
     await send("island-hover",true);
-    await advance(250);
-    await shape(412,58);
     await advance(13000);
-    await shape(412,58);
+    assert.equal(await hideCalls(),1,"hover must keep island visible");
     await send("island-hover",false);
     await advance(6100);
-    await shape(132,34);
-    await compact.click();
+    assert.equal(await hideCalls(),2,"leaving hover re-arms 6s idle hide");
+    await send("island-wake");
     await shape(412,58);
+    // Tray toggle while an idle CornerAnswer card is open must clear card state AND hide the island.
+    await progress("answer","托盘折叠前卡片");
+    await display("reply");
+    assert.equal(await island.evaluate(()=>card?.kind),"reply");
+    await send("island-tray-toggle");
+    // Explicit dismiss right after wake defers past native hide_island_window's 400 ms wake guard.
+    await advance(450);
+    assert.equal(await hideCalls(),3,"left-clicking tray icon while idle hides island");
+    assert.equal(await island.evaluate(()=>card),null,"tray toggle must clear open CornerAnswer card");
+    await answer.evaluate(()=>{window.card=null;return handlers.answer_changed();});
+    assert.equal(await answer.isVisible("#card"),false,"tray toggle clears CornerAnswer card in answer webview");
+    await send("island-wake");
+    await advance(6100);
+    assert.equal(await hideCalls(),4,"idle auto-hide remains functional after tray-toggling with an open card");
+    await send("island-wake");
     assert.equal(await island.isVisible("#prompt"),false);
-    await island.mouse.move(0,0);
-    await advance(6100);
-    await compact.hover();
-    await advance(250);
-    await shape(412,58);
     assert.equal(await island.evaluate(()=>calls.some(c=>["native_mic_start","live_audio","request"].includes(c.name))),false);
-    await island.mouse.move(0,0);
-    await advance(6100);
-    await shape(132,34);
     await send("input");
     await advance(13000);
     assert.equal(await island.isVisible("#prompt"),true);
     await island.press("#prompt","Escape");
+    await send("island-moved",{custom:true});
     await island.click("#more");
     await island.waitForSelector("#islandMenu");
-    assert.equal(await island.locator("#islandMenu .selected").innerText(),"前台");
+    assert.match(await island.locator("#islandMenu .selected").innerText(),/前台/);
+    assert.match(await island.locator("#islandMenu").innerText(),/使用指南…/);
+    assert.match(await island.locator("#islandMenu").innerText(),/恢复默认位置/);
+    assert.doesNotMatch(await island.locator("#islandMenu").innerText(),/关闭最近一条标注/);
     if(process.argv[2])await island.screenshot({path:path.resolve(process.argv[2],"menu.png"),omitBackground:true});
+    await island.locator("#islandMenu button").filter({hasText:"恢复默认位置"}).click();
+    assert.equal(await island.evaluate(()=>calls.findLast(c=>c.name==="panel")?.args?.action),"reset-island-position");
+    await island.click("#more");
+    await island.waitForSelector("#islandMenu");
     await island.locator("#islandMenu button").filter({hasText:"后台"}).click();
     assert.equal(await island.evaluate(()=>JSON.parse(localStorage.prefs).mode),"background");
     await island.click("#keyboard");
@@ -119,16 +132,23 @@ const {chromium}=require("playwright");
       journalId:task.journalId,confirmId:"sample",summary:"允许本次操作吗？",scope:"示例应用",remainingMs:30000,expiresAtMs:Date.now()+30000
     }}));
     const approval=await display("approval","approval");
-    await advance(13000);assert.equal(await compact.isVisible(),false);
+    const hidesBeforeApproval=await hideCalls();
+    await advance(13000);assert.equal(await hideCalls(),hidesBeforeApproval);
     assert.equal(await answer.locator("button:visible").count(),0);
+    assert.equal(await island.isVisible("#confirmBar"),false,"Dialogue Consent must not show #confirmBar click buttons");
     await send("answer_action",{id:approval.id,action:"choose",data:0});
-    assert.equal(await island.isVisible("#confirmBar"),true);
-    await island.click("#confirmBar .deny");
+    assert.equal(await island.evaluate(()=>card?.kind),"approval");
+    // Escape on the read-only corner approval card emits "decline" -> confirm_reply(approved: false).
+    await answer.keyboard.press("Escape");
+    const decline=await action("decline");
+    await send("answer_action",decline);
+    assert.equal(await island.evaluate(()=>calls.findLast(c=>c.name==="confirm_reply")?.args?.approved),false);
+    assert.equal(await island.evaluate(()=>card),null);
     await island.evaluate(()=>finish({text:"你想先查看哪一天的计划？",needs_input:true,options:["今天","明天","本周"]}));
     await island.waitForFunction(()=>card?.kind==="reply");
     const q=await display("reply","question");
     assert.equal(q.question,true);
-    await advance(13000);assert.equal(await compact.isVisible(),false);
+    await advance(13000);assert.equal(await hideCalls(),hidesBeforeApproval);
     await answer.clock.fastForward(15000);
     assert.equal(await answer.evaluate(()=>calls.some(c=>c.args?.action==="dismiss")),false);
     await answer.getByRole("button",{name:"今天"}).click();
@@ -148,20 +168,41 @@ const {chromium}=require("playwright");
     assert.equal(await answer.innerText("#copy"),"已复制");
     await answer.clock.fastForward(16000);
     assert.equal(await answer.evaluate(()=>calls.some(c=>c.args?.action==="dismiss")),false);
-    await answer.mouse.move(528,350);await answer.clock.fastForward(14001);
+    // Hovering island pauses CornerAnswer 14s timeout (Mac parity); leaving both island & card arms dismissal.
+    await island.mouse.move(0,0);
+    await answer.mouse.move(528,350);
+    await answer.evaluate(()=>dispatchEvent(new StorageEvent("storage",{key:"island-hold-corner",newValue:"0"})));
+    await answer.clock.fastForward(14001);
     await send("answer_action",await action("dismiss"));
     assert.equal(await island.evaluate(()=>card),null);
     assert.equal(await island.evaluate(()=>calls.some(c=>c.args?.action==="stop")),false);
     await progress("answer","<img src=x onerror=alert(1)> [阅读](https://invalid.test)\n\n"+"一段可滚动的正文。".repeat(90));
     await display("reply");
+    // Trailing BrainEvent::Label("Listening") -> progress(status) must NEVER wipe CornerAnswer!
+    await progress("status","已就绪");
+    assert.equal(await island.evaluate(()=>card?.kind),"reply","status progress must not clear CornerAnswer");
     assert.equal(await answer.locator("#reading a,#reading img").count(),0);
     assert.equal(await answer.locator("#reading").evaluate(e=>e.scrollHeight>e.clientHeight),true);
     await progress("error","暂时无法访问共享的应用，请检查共享范围。");
     const problem=await display("problem","problem");
+    assert.equal(problem.problemKind,"needs_target");
+    assert.match(await answer.locator("#actions button.primary").innerText(),/选择应用/);
+    await island.click("#more");
+    await island.waitForSelector("#islandMenu");
+    assert.match(await island.locator("#islandMenu").innerText(),/复制诊断报告/);
+    await island.click("#more");
     await send("answer_action",{action:"dismiss",id:a.id});
     assert.equal(await island.evaluate(()=>card.id),problem.id);
     await answer.click("#dismiss");
     await send("answer_action",await action("dismiss"));
+    await progress("error","未登录锐识账号，请先登录后重试。");
+    const signInProblem=await display("problem");
+    assert.equal(signInProblem.problemKind,"raixis_signin");
+    assert.equal(await answer.innerText("#attention"),"登录锐识账号");
+    await answer.getByRole("button",{name:"登录锐识账号"}).click();
+    await send("answer_action",await action("login"));
+    assert.equal(await island.evaluate(()=>calls.findLast(c=>c.name==="panel")?.args?.action),"login-account");
+    assert.equal(await island.evaluate(()=>card),null);
     await send("ui_surface",{surface_id:"sample-card",op:"upsert",placement:"island",lifecycle:"ephemeral",fallback_text:"提示",
       components:[{id:"root",type:"Text",text:"在右上角显示"}]});
     await display("surface","surface");
@@ -174,17 +215,69 @@ const {chromium}=require("playwright");
     await voice({kind:"state",on:true});
     await islandShot("listening");
     await island.mouse.move(0,0);
+    const hidesBeforeLive=await hideCalls();
     await advance(13000);
     await shape(412,58);
+    assert.equal(await hideCalls(),hidesBeforeLive,"active unmuted live mic must never auto-hide island");
     await send("voice-toggle");
     assert.equal(await island.innerText("#caption strong"),"暂停聆听");
     assert.equal(await island.evaluate(()=>calls.findLast(c=>c.name==="live_audio").args.active),false);
+    const hidesBeforeMute=await hideCalls();
     await advance(6100);
-    await shape(132,34);
-    await compact.click();
+    assert.equal(await hideCalls(),hidesBeforeMute+1,"muted unified session hides island after 6s");
+    await send("island-wake");
     assert.equal(await island.evaluate(()=>calls.findLast(c=>c.name==="live_audio").args.active),false);
     await send("voice-toggle");
     assert.equal(await island.evaluate(()=>calls.findLast(c=>c.name==="live_audio").args.active),true);
+    // Wave 9: Streaming non-final agent transcript must route to CornerAnswer and NEVER print "星图锐识" on the island!
+    await voice({kind:"transcript",role:"agent",text:"正在为你查看当前页面…",final:false});
+    const streamChunk1=await display("reply");
+    const layout1=(await action("layout")).data;
+    const layoutCount1=await answer.evaluate(()=>calls.filter(c=>c.name==="answer_event"&&c.args.action==="layout").length);
+    assert.equal(await island.innerText("#caption strong"),"正在聆听");
+    assert.doesNotMatch(await island.innerText("#caption"),/星图锐识/);
+    // Second streaming chunk on the SAME card id must re-emit layout with grown height (no 140px clip!).
+    await voice({
+      kind:"transcript",
+      role:"agent",
+      text:"已定位到目标区域：\n1. 第一项核对完成，内容详情较长用于测试多行流式高度自动撑开。\n2. 第二项核对完成，确保流式更新不会截断在默认高度。\n3. 第三项核对完成，请选择下一步操作。",
+      final:true,
+      question:true,
+      options:["继续处理","先看看"],
+    });
+    const streamChunk2=await display("reply");
+    assert.equal(streamChunk2.id,streamChunk1.id,"streaming reply must preserve card id in-place");
+    const layoutCount2=await answer.evaluate(()=>calls.filter(c=>c.name==="answer_event"&&c.args.action==="layout").length);
+    const layout2=(await action("layout")).data;
+    assert.equal(layoutCount2,layoutCount1+1,"streaming same-id update must re-emit layout IPC");
+    assert.ok(layout2>layout1,`expected streamed growth layout (${layout2}) > initial (${layout1})`);
+    // User transcript must NEVER overwrite "正在聆听" on the island!
+    await voice({kind:"transcript",role:"user",text:"帮我删掉这个文件",final:true});
+    assert.equal(await island.innerText("#caption strong"),"正在聆听");
+    // Legacy clickable authorization choices ["允许本次", "取消"] must be stripped (Mac Dialogue Consent parity)!
+    await voice({kind:"transcript",role:"agent",text:"准备删除文件。确定要继续吗？\n可直接说「允许」或点击下方按钮确认。",final:true,question:true,options:["允许本次","取消"]});
+    const strippedApproval=await display("reply");
+    assert.deepEqual(strippedApproval.options,[]);
+    assert.equal(strippedApproval.text,"准备删除文件。确定要继续吗？");
+    assert.equal(await answer.locator("#actions button:visible").count(),0);
+    // Live task Stop button stops ONLY the task (stop-task-only) without killing the open mic.
+    await voice({kind:"task",state:"active"});
+    await island.click("#stop");
+    assert.equal(await island.evaluate(()=>calls.findLast(c=>c.name==="panel")?.args?.action),"stop-task-only");
+    await send("task-stop");
+    // Approval during active live session keeps pill at 412x58 ("正在聆听" / "等你回答") and strips scope prefix.
+    await island.evaluate(()=>handlers.confirm_request({payload:{
+      confirmId:"live-c1",summary:"删除测试文件。",scope:"记事本",remainingMs:30000,expiresAtMs:Date.now()+30000
+    }}));
+    await shape(412,58);
+    assert.equal(await island.innerText("#caption strong"),"正在聆听");
+    assert.equal(await island.innerText("#caption small"),"等你回答");
+    const liveApproval=await display("approval");
+    assert.equal(liveApproval.text,"删除测试文件。确定要继续吗？");
+    await send("confirm_dismiss",{confirmId:"live-c1",expired:false,approved:true});
+    assert.equal(await island.innerText("#caption strong"),"正在聆听");
+    assert.doesNotMatch(await island.innerText("#caption"),/确认已结束|失效/);
+    // Ordinary disambiguation options remain clickable in CornerAnswer.
     await voice({kind:"transcript",role:"agent",text:"要继续吗？",final:true,question:true,options:["继续","取消"]});
     await voice({kind:"turn",state:"asked"});
     await display("reply");
@@ -199,21 +292,67 @@ const {chromium}=require("playwright");
     await answer.click("#dismiss");await send("answer_action",await action("dismiss"));
     await voice({kind:"turn",state:"done"});
     assert.equal(await island.evaluate(()=>card),null);
+    // #650: Dismissing a reply card and receiving the exact same text in a later turn must re-show a fresh corner card.
+    await voice({kind:"transcript",role:"agent",text:"这是补充说明",final:true});
+    const sameTextAgain=await display("reply");
+    assert.equal(sameTextAgain.text,"这是补充说明");
+    await answer.click("#dismiss");await send("answer_action",await action("dismiss"));
+    assert.equal(await island.evaluate(()=>card),null);
     assert.equal(await island.evaluate(()=>calls.some(c=>c.args?.action==="stop")),false);
+    // Regression: muted live idle-hide followed by live session end must still re-arm 6s idle hide once busy drops.
+    await island.mouse.move(0,0);
+    await send("voice-toggle");
+    const hidesBeforeEnd=await hideCalls();
+    await advance(6100);
+    assert.equal(await hideCalls(),hidesBeforeEnd+1);
+    await island.evaluate(()=>window.finishLive?.({text:""}));
+    await island.waitForFunction(()=>document.querySelector("#caption strong")?.textContent==="暂停聆听");
+    await advance(6100);
+    assert.equal(await hideCalls(),hidesBeforeEnd+2,"idle auto-hide re-arms when busy drops after muted live ends");
     await island.goto("https://island.invalid/island.html?oss");
     await island.waitForSelector("#foldIsland");
     await island.mouse.move(0,0);
+    const ossHides0=await hideCalls();
     await advance(6100);
-    assert.equal(await compact.isVisible(),false);
+    assert.equal(await hideCalls(),ossHides0,"non-unified mode waits 12s before idle hide");
     await advance(6100);
-    await shape(132,34);
-    await compact.click();
+    assert.equal(await hideCalls(),ossHides0+1,"non-unified mode hides after 12s idle");
+    await send("island-wake");
     await island.click("#foldIsland");
-    await shape(132,34);
+    await advance(450);
+    assert.equal(await hideCalls(),ossHides0+2,"explicit fold button hides island");
     await send("input");
     assert.equal(await island.isVisible("#prompt"),true);
+    // Boot-order race guard: if the first answer_available() returns explicit `false`
+    // before the native answer window finishes creating, app.js must recover on retry
+    // instead of permanently disabling CornerAnswer for the rest of the process.
+    const racePage=await context.newPage();
+    racePage.setDefaultTimeout(4000);
+    racePage.on("pageerror",e=>{console.error(e.message);errors.push(e.message);});
+    await racePage.addInitScript(()=>{
+      window.raceAvail=0;
+      const origInvoke=window.__TAURI__.core.invoke;
+      window.__TAURI__.core.invoke=async(name,args)=>{
+        if(name==="answer_available"){
+          window.calls.push({name,args});
+          window.raceAvail++;
+          return window.raceAvail>=2;
+        }
+        return origInvoke(name,args);
+      };
+    });
+    await racePage.clock.install();
+    await racePage.goto("https://island.invalid/island.html");
+    await racePage.waitForSelector("#keyboard");
+    await racePage.clock.fastForward(400);
+    await racePage.evaluate(()=>handlers.progress({payload:{idleUi:true,event:"answer",text:"启动竞态恢复测试"}}));
+    await racePage.clock.fastForward(400);
+    const raceCard=await racePage.evaluate(()=>card);
+    assert.equal(raceCard?.kind,"reply","CornerAnswer must recover after initial answer_available===false");
+    assert.equal(raceCard?.text,"启动竞态恢复测试");
+    await racePage.close();
     assert.deepEqual(errors,[]);
-    console.log("PASS compact hit area, idle, hover, click, explicit fold, mute and input wake");
+    console.log("PASS Mac idle-hide lifecycle, wake, tray toggle, menu parity, problem routing, explicit fold and input wake");
     console.log("PASS island states, reply, approval, options, hover, timeout, safe rich text, surface and live typing");
   }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});
