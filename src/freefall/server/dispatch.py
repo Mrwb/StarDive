@@ -29,7 +29,8 @@ from ..brain.completion import (
     spoken_folder,
 )
 from ..brain.loop import STOPPED_BEFORE_SEND, Brain, chord_keys, opens_by_double_click
-from ..capture.ring import shows_after
+from ..capture.ring import META_GRACE_S, shows_after
+from ..stardive.action_barrier import command_ack_timeout_s
 from ..types import Frame
 from ..clock import ActionTiming
 from ..commands import (
@@ -46,7 +47,7 @@ from ..elements import MAX_TEXT, ElementTable, _clean_text
 from ..live.agent import windows_app_name, windows_desktop_open
 from ..live.seed_trace import CHANNELS, error_code
 from ..platforms import resolve_platform
-from ..skydive import vision
+from ..stardive import vision
 from ..act.keys import normalize_key
 from freefall.safety.gate import (
     AX_FOCUS_FAILED,
@@ -227,7 +228,7 @@ def _copy_view_changed(frame, latest):
     # heartbeats: permit cropping the source inspect frame when scene luma stayed static.
     if not vision.matches_capture_sizes(frame, latest):
         return True
-    from ..skydive.progress import _frame_stalled
+    from ..stardive.progress import _frame_stalled
 
     fl = vision.frame_tile_grid_luma(frame)
     ll = vision.frame_tile_grid_luma(latest)
@@ -381,7 +382,8 @@ async def _local_review(s, item, reply, frame, step, stopping):
     retry = dict(item, seq=latest.seq, frame_seq=latest.seq, confirm_token=token)
     retry.pop("confirm_handoff")
     retry.pop("frame_ts", None)  # client uses its own monotonic captured time for this sequence
-    result = await s.request(s.cmd_id, "computer.commands", 30, cmds=[retry])
+    retry_verb = str(retry.get("line", "")).split(" ", 1)[0]
+    result = await s.request(s.cmd_id, "computer.commands", command_ack_timeout_s(retry_verb), cmds=[retry])
     if result and result.get("ok") is False and result.get("error") == "local_ax_guard_confirm":
         return refused
     return result
@@ -1065,6 +1067,16 @@ def _bound_text_verified(observed: object, text: str) -> bool:
     return len(text) < 200 and not observed.get("truncated") and observed.get("value") == text
 
 
+def _drive_text_verified(observed: object) -> bool:
+    """Foreground drive `type` readback proof: content-free AX insertion confirmation only."""
+    return (
+        isinstance(observed, dict)
+        and observed.get("via") in ("hid-events", "pid-events")
+        and observed.get("ax_result") == "insertion_verified"
+        and observed.keys() <= {"via", "ax_result", "front", "posted"}
+    )
+
+
 @dataclass
 class LiveStep:
     """One model frame, one client dispatch. An ACK alone cannot verify the effect."""
@@ -1087,6 +1099,7 @@ class LiveStep:
     not_executed: bool = False
     acknowledged_at: float | None = None
     client_at: float | None = None
+    posted_client_at: float | None = None
     readback_at: float | None = None
     error: str = "not_dispatched"
     trace: Callable[..., None] | None = None
@@ -1100,16 +1113,6 @@ class LiveStep:
         if self.command_observer:
             self.command_observer(item, reply)
         observed = (reply or {}).get("observed")
-        if (
-            reply
-            and reply.get("ok") is False
-            and error_code(reply.get("error")) == "local_ax_guard_confirm"
-            and isinstance(observed, dict)
-        ):
-            token = observed.get("confirm_token")
-            summary = observed.get("confirm_summary")
-            if isinstance(token, str) and token and isinstance(summary, str) and summary:
-                self.confirm_pending = (token, summary)
         if isinstance(observed, dict) and observed.get("open") == "app":
             name, bundle = observed.get("opened_app"), observed.get("opened_bundle")
             self.opened = (
@@ -1119,6 +1122,29 @@ class LiveStep:
             if observed.get("via") == "windows-app":
                 cmd_id = (item or {}).get("cmd_id") or (reply or {}).get("cmd_id")
                 self.open_cmd_id = cmd_id if isinstance(cmd_id, str) and cmd_id else None
+
+    def record_confirmation(self, item, reply):
+        observed = (reply or {}).get("observed")
+        # Only a negotiated, unposted first attempt may pause for a decision.
+        # A retry consumes the original decision and cannot ask a second time.
+        if (
+            reply
+            and reply.get("ok") is False
+            and error_code(reply.get("error")) == "local_ax_guard_confirm"
+            and item.get("confirm_handoff") is True
+            and item.get("confirm_token") is None
+            and not item.get("readonly_mode")
+            and self.confirm_handoff is True
+            and self.confirm_token is None
+            and not self.readonly_mode
+            and isinstance(observed, dict)
+            and observed.get("via") == "none"
+            and observed.get("posted") == "0"
+        ):
+            token = observed.get("confirm_token")
+            summary = observed.get("confirm_summary")
+            if isinstance(token, str) and 0 < len(token) <= 128 and isinstance(summary, str) and summary.strip():
+                self.confirm_pending = (token, summary)
 
     def valid(
         self,
@@ -1177,6 +1203,16 @@ class LiveStep:
                 )
             )
         )
+
+
+class CommandReceipt(dict):
+    """Keep the server arrival time local, separate from the client's clock and fields."""
+
+    __slots__ = ("received_at",)
+
+    def __init__(self, result: dict, received_at: float):
+        super().__init__(result)
+        self.received_at = received_at
 
 
 class WireSink(Executor):
@@ -1385,7 +1421,7 @@ class WireSink(Executor):
         else:
             # A Windows prompt can outlive the original mapping. The full-frame
             # check below validates the approved view against the latest image.
-            # A direct live client (macOS Skydive) or owner-proof Windows direct-WS
+            # A direct live client (macOS StarDive) or owner-proof Windows direct-WS
             # Drive client performs native sub-millisecond pre-dispatch ROI & surface
             # review in FinalReviewGate for click/double/drag/scroll/move; skip redundant
             # server-side Pillow JPEG decoding only for those natively guarded verbs.
@@ -1761,11 +1797,13 @@ class WireSink(Executor):
         )
         if handoff:
             item["confirm_handoff"] = True
-        reply = await s.request(s.cmd_id, "computer.commands", 30, cmds=[item])
+        ack_timeout = command_ack_timeout_s(cmd.verb, wait_ms=cmd.args.get("ms") if cmd.verb == "wait" else None)
+        reply = await s.request(s.cmd_id, "computer.commands", ack_timeout, cmds=[item])
         if handoff and reply and reply.get("ok") is False and reply.get("error") == "local_ax_guard_confirm":
             reply = await _local_review(s, item, reply, frame, step, self.stopping)
         if step and step.record_command:
             step.record_command(None, reply)
+            step.record_confirmation(item, reply)
         if step and step.trace:
             status = "unknown" if not reply else "dispatched" if reply.get("ok") is True else "failed"
             step.trace("ack", status=status)
@@ -1803,7 +1841,12 @@ class WireSink(Executor):
                     (
                         isinstance(observed_err, dict)
                         and observed_err.get("via") == "none"
-                        and observed_err.get("posted", "0") == "0"
+                        # A confirmation handoff must prove zero dispatch. An
+                        # incomplete receipt cannot unlock another attempt.
+                        and (
+                            observed_err.get("posted") == "0"
+                            or ("posted" not in observed_err and step.error != "local_ax_guard_confirm")
+                        )
                     )
                     or (
                         observed_err is None
@@ -1963,13 +2006,21 @@ class WireSink(Executor):
                 # Only a bound background type can carry after_click. Keep no field contents.
                 step.text_verified = _bound_text_verified(observed, cmd.args["text"])
             elif (
+                cmd.verb == "type"
+                and s.mode == "drive"
+                and s.direct_live_client
+                and resolve_platform(s.platform) == "macos"
+            ):
+                step.text_verified = _drive_text_verified(observed)
+            elif (
                 cmd.verb == "copy"
                 and isinstance(observed, dict)
                 and observed.get("via") == "clipboard"
                 and observed.get("copied") == "picture"
             ):
                 step.clipboard_verified = True
-            step.acknowledged_at = s.clock.now()
+            step.acknowledged_at = reply.received_at if isinstance(reply, CommandReceipt) else s.clock.now()
+            step.posted_client_at = client_t
             step.client_at = step.text_target.ready_at if isinstance(step.text_target, WindowsField) else client_t
             step.error = ""
         if cmd.verb in MUTATING:
@@ -1999,6 +2050,8 @@ class WireSink(Executor):
         if cmd.verb == "scroll":  # "again" / "a little more" repeat it (instant.py)
             s.last_scroll = (s.clock.now(), cmd.args["dx"], cmd.args["dy"])
         if native_open or (cmd.verb in MUTATING and _windows_readback(s)):
+            if native_open and isinstance(reply, CommandReceipt):
+                acked = reply.received_at
             self.last_input_clock = (acked, client_t)
         result = ExecResult(cmd, posted_t=s.clock.now(), posted_client_t=client_t)
         if cmd.verb == "open" and isinstance(observed, dict) and observed.get("open") in OPEN_KINDS:
@@ -2113,7 +2166,53 @@ def _after_input(s, executor, frame, marker):
     if frame.seq <= marker or s.frame_hold(frame) is not None:
         return False
     clock = getattr(executor, "last_input_clock", None)
-    return clock is None or shows_after(frame, *clock)
+    if clock is None:
+        return True
+    acked, client_t = clock
+    if not shows_after(frame, acked, client_t):
+        return False
+    if client_t is not None and "captured" not in frame.meta and not frame.meta.get("meta_received"):
+        now_fn = getattr(getattr(s, "clock", None), "now", None)
+        if callable(now_fn) and now_fn() < frame.t + META_GRACE_S:
+            return False
+    return True
+
+
+async def _wait_after_input(s, executor, marker, timeout, extra=None):
+    loop = asyncio.get_running_loop()
+    seen: dict[int, float] = {}
+    timers: dict[int, asyncio.TimerHandle] = {}
+
+    def wake(key: int) -> None:
+        timers.pop(key, None)
+        s.ring.notify()
+
+    def ready(f: Frame) -> bool:
+        if f.seq <= marker or s.frame_hold(f) is not None:
+            return False
+        if extra is not None and not extra(f):
+            return False
+        clock = getattr(executor, "last_input_clock", None)
+        if clock is None:
+            return True
+        acked, client_t = clock
+        if not shows_after(f, acked, client_t):
+            return False
+        if client_t is None or "captured" in f.meta or f.meta.get("meta_received"):
+            return True
+        now = loop.time()
+        end = seen.setdefault(id(f), now) + META_GRACE_S
+        if now >= end:
+            return True
+        if id(f) not in timers:
+            timers[id(f)] = loop.call_at(end, wake, id(f))
+        return False
+
+    try:
+        return await s.ring.wait_for(ready, timeout)
+    finally:
+        for h in timers.values():
+            h.cancel()
 
 
 def _click_then_observe(task: str) -> bool:
@@ -2885,7 +2984,7 @@ class SessionBrain(Brain):
                 return 0, True
             self._readback_turns += 1
             s = self.executor.s
-            if not await s.ring.wait_for(lambda f: _after_input(s, self.executor, f, marker), 5):
+            if not await _wait_after_input(s, self.executor, marker, 5):
                 self.killswitch.trigger("no fresh frame")
                 return 0, True
         result = await super()._turn(turn)
@@ -2903,7 +3002,7 @@ class SessionBrain(Brain):
                 return "unknown"
             if attempt:
                 timeline_mark("goal_recheck")
-            frame = await s.ring.wait_for(lambda f, after=marker: _after_input(s, sink, f, after), 1 if attempt else 5)
+            frame = await _wait_after_input(s, sink, marker, 1 if attempt else 5)
             if frame is None or self._stopping() or s.frame_hold(frame) is not None:
                 return "unknown"
             timeline_mark("goal_fresh")
@@ -3007,11 +3106,26 @@ class SessionBrain(Brain):
                 result.status, result.error = "unverified", "未能核实控件操作。"
             else:
                 s = self.executor.s
-                fresh = await s.ring.wait_for(
-                    lambda f: _after_input(s, self.executor, f, source.seq) and f.jpeg != source.jpeg, 1.5
+                fresh = await _wait_after_input(
+                    s, self.executor, source.seq, 3.0, extra=lambda f: f.jpeg != source.jpeg
                 )
-                score = await self._early_done() if fresh and not self._stopping() else None
-                if score is not None and score >= 0.9 and not self._stopping():
+
+                # The wait returns the first match, but both judgments read the newest frame.
+                def eligible(frame: Frame | None) -> bool:
+                    return (
+                        frame is not None
+                        and frame.jpeg != source.jpeg
+                        and _after_input(s, self.executor, frame, source.seq)
+                    )
+
+                score = await self._early_done(accept_frame=eligible) if fresh and not self._stopping() else None
+                if (
+                    score is not None
+                    and score >= 0.9
+                    and not self._stopping()
+                    and not self._frames_held_now()
+                    and eligible(s.ring.newest())
+                ):
                     result.status, result.verified_p = "done", score
                     result.summary = "已核实操作结果。"
                 else:
@@ -3022,8 +3136,8 @@ class SessionBrain(Brain):
             s = self.executor.s
             # Observe only after a receipt. Never replay a click to collect evidence.
             timeline_mark("goal_review_start")
-            frame = await s.ring.wait_for(
-                lambda f: _after_input(s, self.executor, f, self._observe_seq) and f.jpeg != before.jpeg, 5
+            frame = await _wait_after_input(
+                s, self.executor, self._observe_seq, 5, extra=lambda f: f.jpeg != before.jpeg
             )
             outcome = await self._visual_outcome(frame, before=before) if frame else "unknown"
             if outcome == "unknown" and frame and not self._stopping() and not self._frames_held_now():
@@ -3103,7 +3217,7 @@ class SessionBrain(Brain):
         # The local decider's neutral score is not evidence for the rest of a
         # compound workflow. Review only the final frame with the same planner.
         s = self.executor.s
-        frame = await s.ring.wait_for(lambda f: _after_input(s, self.executor, f, self.executor.last_input_seq), 5)
+        frame = await _wait_after_input(s, self.executor, self.executor.last_input_seq, 5)
         outcome = await self._visual_outcome(s.ring.newest()) if frame else "unknown"
         timeline_mark("goal_" + outcome)
         if outcome == "confirmed":
@@ -3172,7 +3286,7 @@ class SessionBrain(Brain):
             # Acknowledged input is not proof that a screen became available afterwards.
             marker = self.executor.last_input_seq
             timeline_mark("post_frame_start")
-            fresh = await s.ring.wait_for(lambda f: _after_input(s, self.executor, f, marker), 5)
+            fresh = await _wait_after_input(s, self.executor, marker, 5)
             timeline_mark("post_frame_ready" if fresh is not None else "post_frame_missing")
             s.desktop.send("post_frame", fresh=fresh is not None)
             if fresh is None:
