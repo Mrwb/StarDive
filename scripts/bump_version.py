@@ -71,6 +71,18 @@ def current_version(root: Path = ROOT) -> str:
     return tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
 
 
+def _bump_doc_versions(text: str, version: str) -> str:
+    updated = re.sub(r"(StarDive )\d+\.\d+\.\d+", rf"\g<1>{version}", text)
+    updated = re.sub(r"(\| 数据 \| )\d+\.\d+\.\d+( 的位置 \|)", rf"\g<1>{version}\g<2>", updated)
+    updated = re.sub(r"(Release[- ]v)\d+\.\d+\.\d+", rf"\g<1>{version}", updated)
+    updated = re.sub(
+        r"(https://contrib\.rocks/image\?[^\"'\s]*[?&]v=)\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?",
+        rf"\g<1>{version}",
+        updated,
+    )
+    return updated
+
+
 def bump(version: str, root: Path = ROOT) -> list[str]:
     if not SEMVER_RE.fullmatch(version):
         raise SystemExit(f"bump_version: expected X.Y.Z, got {version!r}")
@@ -145,6 +157,7 @@ def bump(version: str, root: Path = ROOT) -> list[str]:
     tauri_lock = root / "clients/windows-app/src-tauri/Cargo.lock"
     if tauri_lock.is_file():
         _update_cargo_lock(tauri_lock, "", version, exact_name="stardive-desktop")
+        _update_cargo_lock(tauri_lock, "freefall-", version)
         touched.append("clients/windows-app/src-tauri/Cargo.lock")
 
     nsi = root / "windows-ui/Setup.nsi"
@@ -158,9 +171,7 @@ def bump(version: str, root: Path = ROOT) -> list[str]:
         if not doc_path.is_file():
             continue
         text = doc_path.read_text(encoding="utf-8")
-        updated = re.sub(r"(StarDive )\d+\.\d+\.\d+", rf"\g<1>{version}", text)
-        updated = re.sub(r"(\| 数据 \| )\d+\.\d+\.\d+( 的位置 \|)", rf"\g<1>{version}\g<2>", updated)
-        updated = re.sub(r"(Release[- ]v)\d+\.\d+\.\d+", rf"\g<1>{version}", updated)
+        updated = _bump_doc_versions(text, version)
         if updated != text:
             doc_path.write_text(updated, encoding="utf-8")
         touched.append(doc_rel)
@@ -240,7 +251,14 @@ def check_versions(root: Path = ROOT) -> list[str]:
     if tauri_lock.is_file():
         lock_data = tomllib.loads(tauri_lock.read_text(encoding="utf-8"))
         desktop_pkgs = [p for p in lock_data.get("package", []) if p.get("name") == "stardive-desktop"]
-        if not desktop_pkgs or any(p.get("version") != ver for p in desktop_pkgs):
+        tauri_local_pkgs = [
+            p for p in lock_data.get("package", []) if p.get("name", "").startswith("freefall-") and "source" not in p
+        ]
+        if (
+            not desktop_pkgs
+            or any(p.get("version") != ver for p in desktop_pkgs)
+            or any(p.get("version") != ver for p in tauri_local_pkgs)
+        ):
             problems.append("clients/windows-app/src-tauri/Cargo.lock")
 
     nsi = root / "windows-ui/Setup.nsi"
@@ -258,6 +276,13 @@ def check_versions(root: Path = ROOT) -> list[str]:
         if doc_rel in ("README.md", "README.en.md"):
             badges = re.findall(r"Release[- ]v(\d+\.\d+\.\d+)", doc_text)
             if badges and any(b != ver for b in badges):
+                problems.append(doc_rel)
+                continue
+            contrib_versions = re.findall(
+                r"https://contrib\.rocks/image\?[^\"'\s]*[?&]v=(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)",
+                doc_text,
+            )
+            if contrib_versions and any(v != ver and not v.startswith(f"{ver}-") for v in contrib_versions):
                 problems.append(doc_rel)
 
     return problems

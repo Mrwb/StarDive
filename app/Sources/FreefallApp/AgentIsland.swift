@@ -603,6 +603,7 @@ struct AgentIsland: View {
 
         var navItems = [
             SeedMenuItem(id: "history", title: tr("任务记录", "History"), symbol: "clock", action: state.showHistory),
+            SeedMenuItem(id: "guide", title: tr("使用指南…", "Quick Guide…"), symbol: "book", action: state.showGuide),
             SeedMenuItem(id: "settings", title: tr("设置…", "Settings…"), symbol: "slider.horizontal.3") {
                 state.showSettings(.general)
             },
