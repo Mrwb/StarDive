@@ -27,7 +27,7 @@ def _agent(tmp_path):
 
 
 def test_no_os_proxy_discovery_during_enqueue_or_compaction(tmp_path, monkeypatch):
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
     loop_thread = threading.get_ident()
     lookups = []
     active = False
@@ -61,13 +61,13 @@ def test_no_os_proxy_discovery_during_enqueue_or_compaction(tmp_path, monkeypatc
             assert any(not on_loop for on_loop, _ in lookups)
         finally:
             await agent.close()
-        assert _table_counts(tmp_path / "fastbrain-memory.sqlite")["history_items"] == 25
+        assert _table_counts(tmp_path / "stardive-memory.sqlite")["history_items"] == 25
 
     asyncio.run(run())
 
 
 def test_live_redaction_refreshes_credentials_and_keeps_producer_and_writer_independent(tmp_path, monkeypatch):
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
     os_password = "system-pass-alpha"
     monkeypatch.setattr(urllib.request, "getproxies", lambda: {"https": "http://demo:" + os_password + "@localhost"})
 
@@ -125,7 +125,7 @@ def test_live_redaction_refreshes_credentials_and_keeps_producer_and_writer_inde
 
 
 def test_delayed_lookup_cannot_restore_a_revoked_snapshot(tmp_path, monkeypatch):
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
 
     async def run():
         agent = _agent(tmp_path)
@@ -164,7 +164,7 @@ def test_delayed_lookup_cannot_restore_a_revoked_snapshot(tmp_path, monkeypatch)
 def test_first_typed_local_action_does_not_query_proxies_before_dispatch_or_on_loop(
     tmp_path, monkeypatch, revoke_on_ack
 ):
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
 
     async def run():
         agent = _agent(tmp_path)
@@ -207,7 +207,7 @@ def test_first_typed_local_action_does_not_query_proxies_before_dispatch_or_on_l
 
 
 def test_late_transcript_uses_live_scrubber(tmp_path, monkeypatch):
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
     password = "synthetic-transcript-secret"
     on_loop = []
     owner = threading.get_ident()
@@ -289,8 +289,99 @@ def test_live_scrubber_decodes_non_ascii_names_and_respects_custom_environments(
         assert scrub(first + " " + next_value) == "[redacted] " + next_value
 
 
+def test_plain_compaction_does_not_rescan_both_sensitive_field_formats(monkeypatch):
+    from freefall.stardive import context
+
+    def unexpected(*_args):
+        pytest.fail("unlabelled ASCII summary scanned by a field-specific expression")
+
+    monkeypatch.setattr(context, "_SENSITIVE_KV_RE", SimpleNamespace(sub=unexpected))
+    monkeypatch.setattr(context, "_SENSITIVE_SPACED_RE", SimpleNamespace(sub=unexpected))
+    summary = "\n".join(f"- step {i}: act=click {400 + i} 500 | receipt=click->ok" for i in range(8))
+    scrub = redaction.batch_redactor(["fixture-rotated-value"], proxy_snapshot=())
+    assert context.sanitize_memory_text(summary, scrub=scrub) == summary
+    assert context.sanitize_memory_text("fixture-rotated-value", scrub=scrub) == "[redacted]"
+    assert context.sanitize_memory_text("type 1234", scrub=scrub, redact_type_lines=True) == "type [redacted]"
+
+
+def test_field_detection_matches_full_rules_including_control_separators_and_unicode():
+    from freefall.stardive import context
+
+    labels = (
+        "password",
+        "passwd",
+        "passcode",
+        "pwd",
+        "pin",
+        "otp",
+        "verification code",
+        "auth code",
+        "passphrase",
+        "privatekey",
+        "private_key",
+        "private key",
+        "private-key",
+        "secretkey",
+        "secret_key",
+        "secret key",
+        "secret-key",
+        "cvv",
+        "cvc",
+        "验证码",
+        "密码",
+        "取件码",
+        "私钥",
+        "银行卡号",
+        "PIN码",
+        "pAſsword",
+        "pİn",
+        "verification\x1ccode",
+        "auth\t\vcode",
+        "verification\ncode",
+        "auth\u00a0code",
+    )
+    scrub = redaction.batch_redactor(proxy_snapshot=())
+    for raw in labels:
+        for label in (raw, raw.upper(), raw.title()):
+            for separator in ("=", ": ", " ", "：", "为"):
+                value = f"step 19: {label}{separator}987654 | type 1"
+                expected = context._SENSITIVE_KV_RE.sub(redaction.mask_after_prefix, scrub(value))
+                expected = context._SENSITIVE_SPACED_RE.sub(redaction.mask_after_prefix, expected)
+                assert context.sanitize_memory_text(value, scrub=scrub) == expected
+
+
+def test_custom_scrubber_result_cannot_hide_field_labels():
+    from freefall.stardive.context import sanitize_memory_text
+
+    class CustomString(str):
+        def lower(self):
+            return ""
+
+    assert sanitize_memory_text("pwd:123456", scrub=CustomString) == "pwd:[redacted]"
+
+
+def test_symbol_only_log_still_masks_configured_values_and_url_credentials(monkeypatch):
+    from freefall.stardive.context import sanitize_memory_text
+
+    def unexpected(*_args):
+        pytest.fail("ran labelled credential rules over an unlabelled symbol stream")
+
+    raw = "0123456789" * 160
+    scrub = redaction.batch_redactor(["9876543210"], proxy_snapshot=())
+    with monkeypatch.context() as m:
+        m.setattr(redaction, "_PATTERNS", [(SimpleNamespace(sub=unexpected), "")])
+        assert scrub(raw) == raw
+        assert scrub("示例数值，" * 100) == "示例数值，" * 100
+    assert scrub(raw + " 9876543210") == raw + " [redacted]"
+    assert scrub(raw + " 1://1:111111@2") == raw + " 1://[redacted]@2"
+    assert sanitize_memory_text(raw + " otp=1234", scrub=scrub) == raw + " otp=[redacted]"
+    assert scrub(raw + " ?key=abc") == raw + " ?key=[redacted]"
+    assert scrub(raw + " Authorization: Bearer abcdef") == raw + " Authorization: Bearer [redacted]"
+    assert scrub(raw + " ?ſİg=abc") == raw + " ?ſİg=[redacted]"
+
+
 def test_masking_preserves_prefixes_spacing_and_repeated_matches():
-    from freefall.skydive.context import sanitize_memory_text
+    from freefall.stardive.context import sanitize_memory_text
 
     scrub = redaction.batch_redactor(proxy_snapshot=())
     assert scrub("Bearer    demo-value Basic second-value") == "Bearer [redacted] Basic [redacted]"
@@ -304,7 +395,7 @@ def test_masking_preserves_prefixes_spacing_and_repeated_matches():
 
 def test_backlogged_writer_runs_ready_callbacks_before_next_handoff(tmp_path, monkeypatch):
     """A queued store operation must not jump ahead of an already-ready callback."""
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
 
     async def run():
         agent = _agent(tmp_path)
@@ -335,7 +426,7 @@ def test_backlogged_writer_runs_ready_callbacks_before_next_handoff(tmp_path, mo
 
 
 def test_purge_counts_cannot_be_used_as_frame_row_ids(tmp_path, monkeypatch):
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
 
     async def run():
         agent = _agent(tmp_path)
@@ -358,7 +449,7 @@ def test_purge_counts_cannot_be_used_as_frame_row_ids(tmp_path, monkeypatch):
 
 def test_blocked_disk_write_cannot_starve_confirmation_preparation(tmp_path, monkeypatch):
     """Model the last available default worker on a busy host."""
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
     calls = []
 
     def settings():
@@ -409,7 +500,7 @@ def test_blocked_disk_write_cannot_starve_confirmation_preparation(tmp_path, mon
 
 def test_disk_queue_and_close_do_not_depend_on_the_default_executor(tmp_path, monkeypatch):
     """One serial worker with a fresh context per job, retired after SQLite closes."""
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
     context = ContextVar("writer_probe", default="missing")
 
     async def run():
@@ -461,7 +552,7 @@ def test_disk_queue_and_close_do_not_depend_on_the_default_executor(tmp_path, mo
 
 
 def test_disk_close_waits_for_an_inflight_job_even_if_its_await_is_cancelled(tmp_path, monkeypatch):
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
 
     async def run():
         agent = _agent(tmp_path)
@@ -567,5 +658,116 @@ def test_close_drains_new_write_registered_during_previous_write():
             await closing
         assert results == ["first", "second"]
         assert not session._live_writes
+
+    asyncio.run(run())
+
+
+def test_plain_live_inputs_never_run_delimited_field_substitutions(monkeypatch):
+    def unnecessary(*args):
+        pytest.fail("a field substitution ran without a field separator")
+
+    scrub = redaction.batch_redactor(["0123456789"], proxy_snapshot=())
+    # A complete rule scan is observable separately from raw-token detection.
+    monkeypatch.setattr(redaction, "_PATTERNS", [(SimpleNamespace(sub=unnecessary), "")])
+    assert scrub("第 11 步状态摘要") == "第 11 步状态摘要"
+    assert scrub("click 301 500") == "click 301 500"
+    assert scrub("0123456789") == "[redacted]"
+    assert scrub("Bearer synthetic-test-value") == "Bearer [redacted]"
+    assert scrub("sk-" + "x" * 10) == "[redacted]"
+
+
+def test_live_text_without_field_separators_keeps_every_raw_token_rule():
+    scrub = redaction.batch_redactor(proxy_snapshot=())
+    tokens = (
+        "sk-" + "X" * 10,
+        "xoxb-" + "M" * 10,
+        "vck_" + "P" * 16,
+        "AIza" + "R" * 30,
+        "eyJ" + "A" * 9 + ".bbbb.cccc",
+        "ghp_" + "Z" * 36,
+        "SK" + "4" * 32,
+    )
+    for token in tokens:
+        assert scrub("一 " + token + " 二") == "一 [redacted] 二"
+    assert scrub("Ｂ流程 Basic 123456") == "Ｂ流程 Basic [redacted]"
+    assert scrub("Baſic 123456") == "Baſic [redacted]"
+    assert scrub("BASİC 123456") == "BASİC [redacted]"
+
+
+def test_live_redaction_shortcuts_match_full_scan_at_text_and_delimiter_boundaries():
+    scrub = redaction.batch_redactor(proxy_snapshot=())
+    parts = (
+        "click 22 50",
+        "状态回执",
+        "用户输入密码",
+        "Bearer offline-value",
+        "Basic offline-value",
+        "Authorization: Token offline-value",
+        "Authorization=offline-value",
+        "hello?ſİg=1234",
+        "Cookie: x=y",
+        "X-Api-Key: offline-value",
+        "AccountKey=offline-value",
+        "🔒 ＠ 🚦",
+    )
+    for prefix in ("", "x" * 254, "题" * 255, " " * 256):
+        for part in parts:
+            for sep in ("", " ", "：", ":", "=", "\n", "\u2028"):
+                value = prefix + sep + part
+                expected = value
+                for rule, replacement in redaction._PATTERNS:
+                    expected = rule.sub(replacement, expected)
+                assert scrub(value) == expected
+    # Context-specific Chinese labels are still handled after general redaction.
+    from freefall.stardive.context import sanitize_memory_text
+
+    assert sanitize_memory_text("验证码 175634", scrub=scrub) == "验证码 [redacted]"
+
+
+@pytest.mark.parametrize("prefix", ["新", chr(191515), "请用", "設定"])
+def test_live_scrub_does_not_depend_on_unicode_word_table(prefix):
+    """An ASCII credential can touch CJK text even without a separating space."""
+    scrub = redaction.batch_redactor(proxy_snapshot=())
+    for label in ("Basic", "Bearer", "Baſic"):
+        value = f"{prefix}{label}\u00a0opaque-value"
+        assert scrub(value) == f"{prefix}{label} [redacted]"
+    for label in ("API_KEY", "cookie", "AccountKey"):
+        assert scrub(f"{prefix}{label}=opaque-value") == f"{prefix}{label}=[redacted]"
+    for token in ("sk-" + "x" * 12, "ghp_" + "Q" * 36, "SK" + "4" * 32):
+        assert scrub(f"{prefix}{token}即可") == f"{prefix}[redacted]即可"
+    assert scrub("notBasic 123456 notBearer opaque-value") == "notBasic 123456 notBearer opaque-value"
+    assert scrub("custom_cookie=ordinary") == "custom_cookie=ordinary"
+
+
+def test_live_mixed_language_secret_never_reaches_history_or_notes(tmp_path, monkeypatch):
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
+
+    async def run():
+        agent = _agent(tmp_path)
+        await agent.start()
+        ctx = agent.context
+        try:
+            rec = ctx.start_turn(user_text="请填PIN为581243", frame=None)
+            ctx.queue_turn(rec, "type sample-input", "收到Basic example-credential")
+            ctx.queue_note("确认OTP 642813")
+            await ctx.writes.join()
+            history = ctx.store.list_history(prefix=ctx._prefix)
+            notes = ctx.store.read_file(ctx._prefix + "vfs/notes.md")
+            assert history and notes
+            assert "确认" in notes
+            for text in (
+                rec.user_text,
+                rec.assistant_text,
+                rec.receipt,
+                ctx._live_notes,
+                ctx.checkpoint_payload(),
+                notes,
+                str(history),
+            ):
+                for value in ("581243", "sample-input", "example-credential", "642813"):
+                    assert value not in text
+            assert not agent.stats["write_failures"]
+        finally:
+            await agent.close()
 
     asyncio.run(run())

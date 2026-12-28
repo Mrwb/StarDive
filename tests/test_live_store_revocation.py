@@ -8,9 +8,9 @@ import pytest
 
 from freefall.config import Config
 from freefall.server.session import Session
-from freefall.skydive.context import ColdMemoryStore
-from freefall.skydive.vision import scale_frame
-from test_lane_c_readonly_and_memory import _frame, _new_hosted_agent, _RecordingWS
+from freefall.stardive.context import ColdMemoryStore
+from freefall.stardive.vision import scale_frame
+from test_lane_c_readonly_and_memory import _frame, _new_hosted_agent, _RecordingWS, _table_counts
 from test_live_write_latency import _agent
 
 
@@ -31,9 +31,9 @@ def test_windows_clear_lock_refusal_preserves_the_store_and_retry_marker(tmp_pat
     import sys
     from types import SimpleNamespace
 
-    from freefall.skydive import memory_policy
+    from freefall.stardive import memory_policy
 
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
     store = ColdMemoryStore(tmp_path / memory_policy.MANAGED_DB_FILENAME, encrypt=True)
     attempts = []
 
@@ -60,7 +60,7 @@ def test_windows_clear_lock_refusal_preserves_the_store_and_retry_marker(tmp_pat
 
 @pytest.mark.parametrize("by_archive_id", [True, False])
 def test_revoke_discards_already_read_frames_before_their_worker_returns(tmp_path, monkeypatch, by_archive_id):
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
 
     async def run():
         agent = _agent(tmp_path)
@@ -102,7 +102,7 @@ def test_revoke_discards_already_read_frames_before_their_worker_returns(tmp_pat
 
 @pytest.mark.parametrize("start_in_ram", [False, True])
 def test_failed_clear_keeps_old_workspace_out_of_a_new_session(tmp_path, monkeypatch, start_in_ram):
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
 
     async def run():
         first = _agent(tmp_path)
@@ -144,7 +144,7 @@ def test_failed_clear_keeps_old_workspace_out_of_a_new_session(tmp_path, monkeyp
 
 
 def test_reenable_during_outstanding_clear_cannot_read_the_old_disk(tmp_path, monkeypatch):
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
 
     async def run():
         agent = _agent(tmp_path)
@@ -183,7 +183,7 @@ def test_reenable_during_outstanding_clear_cannot_read_the_old_disk(tmp_path, mo
 
 
 def test_failed_retry_cannot_mix_new_data_into_uncleared_workspace(tmp_path, monkeypatch):
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
 
     async def run():
         agent = _agent(tmp_path)
@@ -221,7 +221,7 @@ def test_failed_retry_cannot_mix_new_data_into_uncleared_workspace(tmp_path, mon
 
 
 def test_superseded_clear_completion_does_not_release_newer_clear(tmp_path, monkeypatch):
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
 
     async def run():
         agent = _agent(tmp_path)
@@ -269,7 +269,7 @@ def test_superseded_clear_completion_does_not_release_newer_clear(tmp_path, monk
 
 
 def test_new_agent_cannot_hydrate_while_retiring_agent_still_clears(tmp_path, monkeypatch):
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
 
     async def run():
         first = _agent(tmp_path)
@@ -313,7 +313,7 @@ def test_new_agent_cannot_hydrate_while_retiring_agent_still_clears(tmp_path, mo
 
 
 def test_revoke_during_shutdown_cleanup_does_not_strand_writes(tmp_path, monkeypatch):
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
 
     async def run():
         agent = _agent(tmp_path)
@@ -356,7 +356,7 @@ def test_revoke_during_shutdown_cleanup_does_not_strand_writes(tmp_path, monkeyp
 
 
 def test_failed_synchronous_clear_does_not_restore_a_writable_connection(tmp_path, monkeypatch):
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
 
     async def run():
         agent = _agent(tmp_path)  # constructed but not started yet
@@ -385,7 +385,7 @@ def test_failed_synchronous_clear_does_not_restore_a_writable_connection(tmp_pat
 
 
 def test_failed_clear_survives_a_completely_new_owner_session(tmp_path, monkeypatch):
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
 
     async def run():
         first = _agent(tmp_path)
@@ -427,7 +427,7 @@ def test_failed_clear_survives_a_completely_new_owner_session(tmp_path, monkeypa
 
 
 def test_delayed_vacuum_failure_cannot_clear_newly_authorized_data(tmp_path, monkeypatch):
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
 
     async def run():
         first = _agent(tmp_path)
@@ -468,8 +468,39 @@ def test_delayed_vacuum_failure_cannot_clear_newly_authorized_data(tmp_path, mon
     asyncio.run(run())
 
 
+def test_maintenance_failure_after_row_commit_never_unlinks_the_store(tmp_path, monkeypatch):
+    """Only an error opening/deleting the old store may trigger corruption recovery."""
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
+
+    async def run():
+        first = _agent(tmp_path)
+        await _seed(first)
+        session = first.s
+        session.live = None
+        await first.close()
+        path = tmp_path / "stardive-memory.sqlite"
+        original = path.stat()
+        attempts = []
+
+        def maintenance(*args, **kwargs):
+            attempts.append(threading.get_ident())
+            error = sqlite3.DatabaseError("synthetic maintenance failure")
+            error.sqlite_errorcode = sqlite3.SQLITE_CORRUPT
+            raise error
+
+        monkeypatch.setattr(ColdMemoryStore, "_checkpoint_and_vacuum", maintenance)
+        session.set_memory("", clear=True)
+        await asyncio.gather(*list(session._live_writes))
+        assert len(attempts) == 1 and attempts[0] != threading.get_ident()
+        assert not session._pending_fastbrain_purge and not session._fastbrain_purge_active
+        assert path.stat().st_ino == original.st_ino
+        assert not any(_table_counts(path).values())
+
+    asyncio.run(run())
+
+
 def test_clear_intent_does_not_follow_a_replacement_file(tmp_path, monkeypatch):
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
 
     async def run():
         first = _agent(tmp_path)
@@ -487,7 +518,7 @@ def test_clear_intent_does_not_follow_a_replacement_file(tmp_path, monkeypatch):
         assert owner._pending_fastbrain_purge
         (marker,) = tmp_path.glob(".*.clear-*")
         assert marker.read_bytes() == b""
-        path = tmp_path / "fastbrain-memory.sqlite"
+        path = tmp_path / "stardive-memory.sqlite"
         path.rename(tmp_path / "retired.sqlite")
         # A separate owner connection starts a clean store in the same directory.
         fresh = _agent(tmp_path)
@@ -510,9 +541,9 @@ def test_clear_intent_does_not_follow_a_replacement_file(tmp_path, monkeypatch):
 def test_untrusted_clear_marker_never_reads_or_deletes_any_workspace(tmp_path, monkeypatch, invalid):
     import os
 
-    from freefall.skydive.memory_policy import _clear_marker
+    from freefall.stardive.memory_policy import _clear_marker
 
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
 
     async def run():
         agent = _agent(tmp_path)
@@ -548,7 +579,7 @@ def test_untrusted_clear_marker_never_reads_or_deletes_any_workspace(tmp_path, m
 
 
 def test_reconnect_cannot_take_over_an_inflight_durable_clear(tmp_path, monkeypatch):
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
 
     async def run():
         first = _agent(tmp_path)
@@ -587,7 +618,7 @@ def test_reconnect_cannot_take_over_an_inflight_durable_clear(tmp_path, monkeypa
 
 
 def test_recovered_store_cannot_be_cleared_twice_by_a_stale_session(tmp_path, monkeypatch):
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
 
     async def run():
         first = _agent(tmp_path)
@@ -623,7 +654,7 @@ def test_recovered_store_cannot_be_cleared_twice_by_a_stale_session(tmp_path, mo
 
 @pytest.mark.parametrize("retire", [False, True])
 def test_existing_writer_respects_a_clear_completed_by_another_session(tmp_path, monkeypatch, retire):
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
 
     async def run():
         first = _agent(tmp_path)
@@ -659,7 +690,7 @@ def test_existing_writer_respects_a_clear_completed_by_another_session(tmp_path,
 
 
 def test_ram_upgrade_does_not_repeat_a_clear_recovered_on_another_connection(tmp_path, monkeypatch):
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
 
     async def run():
         original = _agent(tmp_path)
@@ -688,5 +719,144 @@ def test_ram_upgrade_does_not_repeat_a_clear_recovered_on_another_connection(tmp
             assert ram.context.store.table_counts()["history_items"] == 1
         finally:
             await ram.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_revoked_write_counts_only_if_it_reached_storage(tmp_path, monkeypatch, committed):
+    """Revocation can land on either side of the executor handoff."""
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
+
+    async def run():
+        agent = _agent(tmp_path)
+        await agent.start()
+        ctx = agent.context
+        ready, release = asyncio.Event(), asyncio.Event()
+        submit = ctx._submit_disk
+        try:
+            async with asyncio.timeout(6):
+                await ctx.writes.join()
+                before = agent.stats["async_writes_completed"]
+
+                async def pause_one(fn):
+                    monkeypatch.setattr(ctx, "_submit_disk", submit)
+                    if committed:
+                        result = await submit(fn)
+                    ready.set()
+                    await release.wait()
+                    return result if committed else await submit(fn)
+
+                monkeypatch.setattr(ctx, "_submit_disk", pause_one)
+                ctx.queue_note("old-note")
+                await ready.wait()
+                assert ctx.writes.empty()
+                saved = ctx.store.read_file(ctx._prefix + "vfs/notes.md")
+                if committed:
+                    assert saved and "old-note" in saved
+                else:
+                    assert saved is None
+                ctx.revoke_all(writer_active=True, disable_disk=True)
+                release.set()
+                await ctx.writes.join()
+                # The clear itself is one write in either case.
+                assert agent.stats["async_writes_completed"] - before == 1 + committed
+                assert not agent.stats["write_failures"]
+                assert not ctx.store.read_file(ctx._prefix + "vfs/notes.md")
+        finally:
+            release.set()
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("revoke_count", [0, 1, 2])
+def test_ram_retirement_survives_clear_and_does_not_count_as_a_write(tmp_path, monkeypatch, revoke_count):
+    """Queue a real RAM-to-disk switch and revoke before the next loop tick."""
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
+
+    async def run():
+        ws = _RecordingWS()
+        session = ws.session = Session(Config(data_dir=str(tmp_path), stt="none"), ws)
+        session.owner, session.platform = True, "macos"
+        agent = session.live = _new_hosted_agent(session)
+        await agent.start()
+        ctx, ram = agent.context, agent.context.store
+        assert ram.path == ":memory:"
+        try:
+            async with asyncio.timeout(6):
+                await ctx.writes.join()
+                before = agent.stats["async_writes_completed"]
+                session.set_memory("enabled")
+                assert ctx.store is not ram and agent._managed_disk_db
+                for _ in range(revoke_count):
+                    session.set_memory("", enabled=False, clear=True)
+                await ctx.writes.join()
+                with pytest.raises(sqlite3.ProgrammingError):
+                    ram.db.execute("SELECT 1")
+                assert not agent.stats["write_failures"]
+                assert ctx.store.db.execute("SELECT 1").fetchone()[0] == 1
+                assert agent.stats["async_writes_completed"] - before == int(revoke_count > 0)
+        finally:
+            await agent.close()
+            ram.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("migrate", [False, True])
+def test_existing_join_waits_for_replacement_writes(tmp_path, monkeypatch, migrate):
+    """A waiting join must not observe a transient empty queue during a clear or migration."""
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
+
+    async def run():
+        ws = _RecordingWS()
+        session = ws.session = Session(Config(data_dir=str(tmp_path), stt="none"), ws)
+        session.owner, session.platform = True, "macos"
+        session.memory = "" if migrate else "enabled"
+        agent = session.live = _new_hosted_agent(session)
+        await agent.start()
+        ctx = agent.context
+        entered, release = asyncio.Event(), asyncio.Event()
+        submit = ctx._submit_disk
+
+        async def pause(fn):
+            entered.set()
+            await release.wait()
+            return await submit(fn)
+
+        async def replace():
+            if migrate:
+                session.set_memory("enabled")
+            else:
+                session.set_memory("", enabled=False, clear=True)
+
+        try:
+            async with asyncio.timeout(6):
+                assert (ctx.store.path == ":memory:") is migrate
+                await ctx.writes.join()
+                await asyncio.sleep(0)  # The writer is waiting for the next item.
+                monkeypatch.setattr(ctx, "_submit_disk", pause)
+                # Schedule join and replacement before the queued work wakes the writer.
+                waiter = asyncio.create_task(ctx.writes.join())
+                swap = asyncio.create_task(replace())
+                ctx.queue_note("pending")
+                assert not ctx.writes.empty()
+                await swap
+                await entered.wait()
+                await asyncio.sleep(0)
+                assert not waiter.done()
+                release.set()
+                await waiter
+                assert ctx.writes.empty()
+                assert not agent.stats["write_failures"]
+                note = ctx.store.read_file(ctx._prefix + "vfs/notes.md")
+                if migrate:
+                    assert note and "pending" in note
+                else:
+                    assert note is None
+        finally:
+            release.set()
+            await agent.close()
 
     asyncio.run(run())

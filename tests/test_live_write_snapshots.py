@@ -4,6 +4,8 @@ import asyncio
 import hashlib
 import hmac
 import json
+import os
+import sys
 import threading
 import urllib.request
 
@@ -11,14 +13,92 @@ import pytest
 
 from freefall.config import Config
 from freefall.server.session import Session
-from freefall.skydive.context import CHECKPOINT_VFS_PATH
+from freefall.stardive.context import CHECKPOINT_VFS_PATH
 from test_lane_c_readonly_and_memory import _new_hosted_agent, _RecordingWS
 from test_live_write_latency import _agent
 
 
+@pytest.mark.skipif(
+    sys.platform != "darwin" or not hasattr(urllib.request, "getproxies_macosx_sysconf"),
+    reason="macOS system proxy discovery",
+)
+def test_writer_refreshes_system_password_without_an_environment_walk(monkeypatch):
+    import freefall.redact as redaction
+
+    for name in list(os.environ):
+        if name.lower().endswith("_proxy"):
+            monkeypatch.delenv(name)
+    for i in range(1000):
+        monkeypatch.setenv(f"EXTRA_SETTING_{i}", str(i))
+    scans = []
+    calls = []
+    native_iter = type(os.environ).__iter__
+
+    def track(view):
+        if view is os.environ:
+            scans.append(1)
+        return native_iter(view)
+
+    def settings():
+        calls.append(1)
+        return {"https": "http://example:" + password + "@localhost"}
+
+    monkeypatch.setattr(urllib.request, "getproxies_macosx_sysconf", settings)
+    monkeypatch.setattr(type(os.environ), "__iter__", track)
+    for password in ("fixture-system-one", "fixture-system-two"):
+        scrub = redaction.batch_redactor()
+        assert scrub(password) == redaction.MARK
+    assert len(calls) == 2
+    assert scans == []
+
+    # A new env setting, an empty override and CGI handling must still
+    # follow the standard library's actual precedence on this interpreter.
+    for name, value in [("HTTP_PROXY", "one"), ("http_proxy", "two"), ("http_proxy", "")]:
+        monkeypatch.setenv(name, "http://demo:fixture-env-" + value + "@localhost" if value else "")
+        assert set(redaction.proxy_passwords()) == redaction._proxy_passwords_from(urllib.request.getproxies().values())
+    monkeypatch.delenv("http_proxy")
+    monkeypatch.setenv("REQUEST_METHOD", "GET")
+    assert set(redaction.proxy_passwords()) == redaction._proxy_passwords_from(urllib.request.getproxies().values())
+
+
+def test_installed_proxy_resolvers_are_still_consulted(monkeypatch):
+    import freefall.redact as redaction
+
+    for name in list(os.environ):
+        if name.lower().endswith("_proxy"):
+            monkeypatch.delenv(name)
+    with monkeypatch.context() as m:
+        m.setattr(urllib.request, "getproxies", lambda: {"https": "http://local:fixture-custom@localhost"})
+        assert redaction.batch_redactor()("fixture-custom") == redaction.MARK
+    if sys.platform == "darwin":
+        monkeypatch.setattr(
+            urllib.request, "getproxies_environment", lambda: {"https": "http://local:fixture-env-reader@localhost"}
+        )
+        assert redaction.batch_redactor()("fixture-env-reader") == redaction.MARK
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS system proxy discovery")
+def test_wrapped_proxy_reader_installed_before_startup_is_not_bypassed(monkeypatch):
+    from functools import wraps
+
+    import freefall.redact as redaction
+
+    for name in list(os.environ):
+        if name.lower().endswith("_proxy"):
+            monkeypatch.delenv(name)
+
+    @wraps(urllib.request.getproxies)
+    def wrapped():
+        return {"https": "http://example:fixture-wrapped@localhost"}
+
+    monkeypatch.setattr(urllib.request, "getproxies", wrapped)
+    monkeypatch.setattr(redaction, "_mac_readers", redaction._mac_proxy_readers())
+    assert redaction.batch_redactor()("fixture-wrapped") == redaction.MARK
+
+
 @pytest.mark.parametrize("size", [0, 1, 31, 32, 33, 95, 96, 127, 128, 129, 255, 256, 257, 4095, 65536, 183872])
 def test_disk_format_compatible_with_existing_records(size, monkeypatch):
-    from freefall.skydive import context
+    from freefall.stardive import context
 
     # The original SDENC1 implementation is the independent byte-for-byte
     # oracle. No key derivation, authentication or format change is allowed.
@@ -40,7 +120,7 @@ def test_disk_format_compatible_with_existing_records(size, monkeypatch):
 
 
 def test_large_write_uses_one_native_batch_for_the_existing_record_format(monkeypatch):
-    from freefall.skydive import context
+    from freefall.stardive import context
 
     bulk = hashlib.pbkdf2_hmac
     sizes = []
@@ -60,7 +140,7 @@ def test_large_write_uses_one_native_batch_for_the_existing_record_format(monkey
 
 
 def test_out_of_order_proxy_discovery_cannot_replace_a_newer_snapshot(tmp_path, monkeypatch):
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
 
     async def run():
         agent = _agent(tmp_path)
@@ -140,7 +220,7 @@ def test_memory_only_writer_never_calls_system_proxy_discovery(tmp_path, monkeyp
 
 
 def test_queued_checkpoint_uses_fresh_settings_and_a_stable_snapshot(tmp_path, monkeypatch):
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
     secret = 'fixture-value-"two"'
     owner = threading.get_ident()
 
@@ -184,7 +264,7 @@ def test_queued_checkpoint_uses_fresh_settings_and_a_stable_snapshot(tmp_path, m
 
 @pytest.mark.parametrize("memory_only", [False, True])
 def test_shutdown_does_not_reenter_proxy_discovery_on_the_live_loop(tmp_path, monkeypatch, memory_only):
-    monkeypatch.setenv("SKYDIVE_MEMORY_KEY", "offline-write-probe")
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
     owner = threading.get_ident()
     calls = []
     password = "synthetic-last-reply"
@@ -294,6 +374,37 @@ def test_missing_or_non_weakref_environment_uses_current_text_mapping(monkeypatc
     assert redaction.batch_redactor(proxy_snapshot=())("sample-one") == "[redacted]"
     text["ROOM_TOKEN"] = "sample-two"
     assert redaction.batch_redactor(proxy_snapshot=())("sample-one sample-two") == "sample-one [redacted]"
+
+
+@pytest.mark.skipif(not hasattr(os, "environb"), reason="POSIX has a separate binary environment view")
+@pytest.mark.parametrize("detached_native", [False, True])
+def test_custom_text_environment_present_before_import_cannot_hide_credentials(monkeypatch, detached_native):
+    from collections import UserDict
+    from copy import copy
+
+    import freefall.redact as redaction
+
+    # A weak-referenceable application environment can already have replaced
+    # os.environ before the brain is imported. environb still belongs to the OS.
+    if detached_native:
+        settings = copy(os.environ)
+        settings._data = {}
+    else:
+        settings = UserDict()
+    monkeypatch.setattr(os, "environ", settings)
+    monkeypatch.setattr(redaction, "_native_views", redaction._native_environment_views())
+    if sys.platform == "darwin":
+        monkeypatch.setattr(urllib.request, "getproxies_macosx_sysconf", lambda: {})
+    for suffix in ("one", "two"):
+        token, password = f"fixture-key-{suffix}", f"fixture-proxy-{suffix}"
+        values = {"LOCAL_ROOM_TOKEN": token, "https_proxy": f"http://fixture:{password}@localhost"}
+        if detached_native:
+            # Avoid mutating the real process environment via os.putenv.
+            settings._data.update({k.encode(): v.encode() for k, v in values.items()})
+        else:
+            settings.update(values)
+        for scrub in (redaction.batch_redactor(), redaction.batch_redactor(proxy_snapshot=())):
+            assert scrub(token + " " + password) == "[redacted] [redacted]"
 
 
 def test_uncredentialed_proxy_lists_do_not_need_url_parsing(monkeypatch):

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 import weakref
 from collections.abc import Callable, Iterable
 from functools import lru_cache
@@ -61,11 +62,23 @@ def _mask_scheme(match: re.Match[str]) -> str:
     return match[1] + " " + MARK
 
 
+# Every rule below requires at least two adjacent letters in a scheme,
+# field name or token prefix. Include the same Unicode case equivalences
+# as the rules. Literal secrets and URL userinfo have no such restriction.
+_LETTER_PAIR = re.compile(r"[a-z][a-z]", re.I)
+
 # Callables avoid preparing backreference templates on every field, even
 # when the line contains no credentials. The matching rules stay identical.
-_PATTERNS: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
-    # Authorization: Bearer <token>, Basic <token>
-    (re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]{6,}", re.I), _mask_scheme),
+_Rule = tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]
+
+# Bearer and Basic can occur outside a header. This rule introduces no
+# separators, so it cannot turn plain text into a labelled field.
+# A CJK instruction may touch an ASCII scheme or service key directly.
+# Scope ASCII boundaries narrowly so Unicode spaces and casing still work.
+_SCHEME_RULE: _Rule = (re.compile(r"(?a:\b)(Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]{6,}", re.I), _mask_scheme)
+
+# Only rules requiring a literal colon or equals sign belong in this group.
+_FIELD_RULES: tuple[_Rule, ...] = (
     # Authorization: <scheme> <token> — scrub the token, keep the scheme word, so
     # the value pattern below cannot eat the scheme and leave the token plain.
     (
@@ -99,7 +112,7 @@ _PATTERNS: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = 
     # Cookie / Set-Cookie headers and JSON/Python dict entries (values often hold spaces/semicolons).
     (
         re.compile(
-            r"(\b(?:set[_-]?cookie|cookie)[\"']?\s*+[:=]\s*+[\"']?)[^\r\n\"'}]+",
+            r"((?<![a-z0-9_])(?:set[_-]?cookie|cookie)[\"']?\s*+[:=]\s*+[\"']?)[^\r\n\"'}]+",
             re.I,
         ),
         mask_after_prefix,
@@ -107,7 +120,7 @@ _PATTERNS: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = 
     # api-key: ..., x-api-key=..., "api_key": "...", 'refresh_token': '...', Authorization: <raw token>
     (
         re.compile(
-            r"(\b(?:x-goog-api-key|x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token"
+            r"((?<![a-z0-9_])(?:x-goog-api-key|x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token"
             r"|id[_-]?token|client[_-]?secret|password|authorization)[\"']?\s*+[:=]\s*+[\"']?)"
             r"(?!Bearer\b|Basic\b|" + _AUTH_SCHEMES + r"\b)[^\s\"',;&}]{6,}",
             re.I,
@@ -120,25 +133,27 @@ _PATTERNS: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = 
     # "=", so the value runs to the next separator, not the next non-word.
     (
         re.compile(
-            r"(\b(?:signature|accountkey|sharedaccesskey|sharedaccesssignature)[\"']?\s*+=\s*+[\"']?)[^\s\"',;&}]{6,}",
+            r"((?<![a-z0-9_])(?:signature|accountkey|sharedaccesskey|sharedaccesssignature)[\"']?\s*+=\s*+[\"']?)[^\s\"',;&}]{6,}",
             re.I,
         ),
         mask_after_prefix,
     ),
+)
+_TOKEN_RULES: tuple[_Rule, ...] = (
     # OpenAI, OpenRouter, Anthropic, DashScope style: sk-..., sk-or-v1-..., sk-ant-...
-    (re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}"), MARK),
+    (re.compile(r"(?a)\bsk-[A-Za-z0-9_\-]{8,}"), MARK),
     # Slack tokens: xoxb- (bot), xoxp- (user), xoxa-, xoxo-, xoxs-, xoxr-
-    (re.compile(r"\bxox[abposr]-[A-Za-z0-9\-]{8,}"), MARK),
+    (re.compile(r"(?a)\bxox[abposr]-[A-Za-z0-9\-]{8,}"), MARK),
     # Vercel AI Gateway keys
-    (re.compile(r"\bvck_[A-Za-z0-9_\-]{16,}"), MARK),
+    (re.compile(r"(?a)\bvck_[A-Za-z0-9_\-]{16,}"), MARK),
     # Google API keys
-    (re.compile(r"\bAIza[0-9A-Za-z_\-]{30,}"), MARK),
+    (re.compile(r"(?a)\bAIza[0-9A-Za-z_\-]{30,}"), MARK),
     # JWTs: three base64url segments, the first carrying the {"alg"... header (eyJ...)
-    (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}"), MARK),
+    (re.compile(r"(?a)\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}"), MARK),
     # Match distinctive service credentials in one pass over each message.
     (
         re.compile(
-            r"\b(?:"
+            r"(?a)\b(?:"
             r"gh[pousr]_[A-Za-z0-9]{36}\b"  # GitHub classic
             r"|github_pat_[A-Za-z0-9]{20,40}_[A-Za-z0-9]{40,90}\b"  # GitHub fine-grained
             r"|glpat-[A-Za-z0-9_-]{20,}"  # GitLab
@@ -152,7 +167,9 @@ _PATTERNS: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = 
         ),
         MARK,
     ),
-]
+)
+_PATTERNS = (_SCHEME_RULE, *_FIELD_RULES, *_TOKEN_RULES)
+_PLAIN_PATTERNS = (_SCHEME_RULE, *_TOKEN_RULES)
 
 
 def remember_env(name: str) -> None:
@@ -169,6 +186,15 @@ def _native_environment_views() -> (
     binary = getattr(os, "environb", None)
     if binary is None:
         return None
+    # The host can replace the text environment *before* importing us.
+    # Weak references alone cannot establish that these are paired views.
+    # Without a verified native pair, classify the current text keys.
+    native = getattr(os, "_Environ", None)
+    if not all(type(view) is native for view in (os.environ, binary)):
+        return None
+    backing = getattr(binary, "_data", None)
+    if type(backing) is not dict or backing is not getattr(os.environ, "_data", None):
+        return None
     try:
         return weakref.ref(os.environ), weakref.ref(binary)
     except TypeError:
@@ -176,6 +202,23 @@ def _native_environment_views() -> (
 
 
 _native_views = _native_environment_views()
+
+
+def _mac_proxy_readers():
+    if sys.platform == "darwin" and sys.implementation.name == "cpython":
+        from urllib import request
+
+        # Only specialize the original CPython resolvers. Applications can
+        # supply a proxy source independent of the process environment.
+        readers = request.getproxies, getattr(request, "getproxies_environment", None)
+        # A wrapper can copy __module__ and __name__. Only use the shortcut
+        # when both functions actually execute in urllib.request's namespace.
+        if all(getattr(f, "__globals__", None) is vars(request) for f in readers):
+            return readers
+    return None
+
+
+_mac_readers = _mac_proxy_readers()
 
 
 @lru_cache(maxsize=1)
@@ -196,7 +239,7 @@ def _credential_names(
     return tuple(keys), tuple(proxies)
 
 
-def _environment_values(proxy_urls: list[str] | None = None) -> set[str]:
+def _environment_names() -> tuple[tuple[str, ...], tuple[str, ...]]:
     from .config import DEFAULT_KEY_ENVS
 
     registered = {n for envs in DEFAULT_KEY_ENVS.values() for n in envs} | _extra_envs
@@ -212,7 +255,11 @@ def _environment_values(proxy_urls: list[str] | None = None) -> set[str]:
         names = tuple(data) if data is getattr(os.environ, "_data", None) and type(data) is dict else tuple(binary)
     else:
         names = tuple(os.environ)
-    keys, proxies = _credential_names(names, frozenset(registered))
+    return _credential_names(names, frozenset(registered))
+
+
+def _environment_values(proxy_urls: list[str] | None = None) -> set[str]:
+    keys, proxies = _environment_names()
     # A key or URL can rotate without any change to its name. The cache
     # must never retain its value, even between writes in the same frame.
     values = {os.environ.get(name, "") for name in keys}
@@ -236,7 +283,23 @@ def proxy_passwords() -> list[str]:
     import urllib.request
 
     try:
-        proxies = urllib.request.getproxies()
+        reader = urllib.request.getproxies
+        system = getattr(urllib.request, "getproxies_macosx_sysconf", None)
+        if (
+            _mac_readers is not None
+            and reader is _mac_readers[0]
+            and getattr(urllib.request, "getproxies_environment", None) is _mac_readers[1]
+            and callable(system)
+            and _native_views is not None
+            and _native_views[0]() is os.environ
+            and not _environment_names()[1]
+        ):
+            # With no *_proxy names, the environment branch is necessarily
+            # empty. Skip its Python walk, not the live system lookup. Any
+            # named setting (even empty, mixed case or CGI) takes the normal
+            # path. No credential value is cached.
+            reader = system
+        proxies = reader()
     except Exception:
         return []
     return sorted(_proxy_passwords_from(proxies.values()))
@@ -298,7 +361,15 @@ def batch_redactor(
                 text = text.replace(value, MARK)
         if "://" in text:
             text = _TOKEN.sub(_scrub_url_credentials, text)
-        for pattern, repl in _PATTERNS:
+        rules = _PATTERNS
+        if type(text) is str:
+            # Short non-Latin notes and plain action receipts dominate live
+            # memory. Check only after literal secrets and URL userinfo.
+            if (not text.isascii() or len(text) >= 256) and not _LETTER_PAIR.search(text):
+                return text
+            if ":" not in text and "=" not in text:
+                rules = _PLAIN_PATTERNS
+        for pattern, repl in rules:
             text = pattern.sub(repl, text)
         return text
 
