@@ -55,6 +55,9 @@ public struct SessionConfig {
     /// Applies in Drive and Dry-run; Background keeps Standard.
     public var pointerTolerance: PointerTolerance = .standard
     public var takeoverTolerance: PointerTolerance { pointerTolerance.effective(for: mode) }
+    /// Quiescent cooldown (seconds) after physical user takeover during which
+    /// mutating commands are vetoed as `stale_context`. 0 disables the window.
+    public var takeoverCooldownSeconds: Double = 0.0
     /// Live mode: play the agent's voice (brain -> client PCM). Off for stardive-client.
     public var speakLive = false
     /// This client streams the microphone (the app). The command-line client
@@ -426,6 +429,7 @@ public final class ClientSession {
         confirmCountdown = config.confirmCountdown
         speakLive = config.speakLive
         self.overlay = overlay
+        finalReviewGate.setTakeoverCooldown(config.takeoverCooldownSeconds)
         executor = Executor(mode: config.mode, targetApp: config.targetApp,
                             poster: poster ?? (config.recordInputOnly ? RecordingPoster() : nil), clock: clock)
         executor.linkedDisplay = config.linkedDisplays?.geometries.first
@@ -514,6 +518,7 @@ public final class ClientSession {
 
     public func start() {
         KeyboardLayout.shared.warmUp()
+        executor.periodSubstitutionGuard?.recoverIfNeeded()
         start(installTap: { $0.start() }) {
             connection.connect()
             bindOverlay()
@@ -540,6 +545,9 @@ public final class ClientSession {
             t.agentBusy = { [weak self] in self?.acceptsTakeover ?? false }
             t.onDecision = { [weak self] d, input in
                 self?.handleTapDecision(d, input)
+            }
+            t.onPhysicalActivity = { [weak self] input in
+                self?.handlePhysicalActivity(input)
             }
             t.onEscape = { [weak self] in
                 DispatchQueue.main.async { self?.escapePressed() }
@@ -3000,6 +3008,7 @@ public final class ClientSession {
             frameTs: cmd.frame_ts,
             capturedTs: frameCapturedTs,
             epoch: cmd.epoch,
+            nowTs: clock.now(),
             readonlyMode: cmd.readonly_mode == true,
             // Match READONLY_BLOCKED_VERBS. Local emergency release does
             // not use the wire command queue and remains unconditional.
@@ -3743,6 +3752,26 @@ public final class ClientSession {
         return isOwnIslandWindowPoint(x: x, y: y)
     }
 
+    func handlePhysicalActivity(_ input: ObservedInput) {
+        if let x = input.x, let y = input.y, isOwnIslandWindowPoint(x: x, y: y) {
+            return
+        }
+        if input.kind == .keyDown, let code = input.keyCode, !exemptShortcuts.isEmpty {
+            let isExempt = exemptShortcuts.contains { s in
+                if let raw = input.rawFlags {
+                    return s.matchesEventTap(keyCode: code, rawFlags: raw)
+                }
+                let mask = s.cgModifierFlags
+                let effective = (input.flags ?? 0) & Shortcut.significantModifierMask
+                return code == s.keyCode && (mask == 0 || pendingMuteModifierWork != nil || effective == mask)
+            }
+            if isExempt { return }
+        }
+        if finalReviewGate.inTakeoverCooldown(at: input.time) || takeoverPending {
+            finalReviewGate.recordPhysicalActivity(at: input.time)
+        }
+    }
+
     private func releaseExemptModifierHold() {
         exemptReleaseCapWork?.cancel()
         exemptReleaseCapWork = nil
@@ -3765,7 +3794,7 @@ public final class ClientSession {
                 return
             }
             let now = self.clock.now()
-            self.finalReviewGate.recordInterrupt(at: now, advanceEpoch: false)
+            self.finalReviewGate.recordInterrupt(at: now, advanceEpoch: false, physicalTakeover: true)
             self.executor.cancel()
             self.userInput(.interrupt, at: now, alreadyRecorded: true)
         }
@@ -3854,7 +3883,7 @@ public final class ClientSession {
         let recorded = decision == .interrupt || decision == .killAll
         let takeoverToken: UUID?
         if recorded {
-            finalReviewGate.recordInterrupt(at: input.time, advanceEpoch: false)
+            finalReviewGate.recordInterrupt(at: input.time, advanceEpoch: false, physicalTakeover: true)
             takeoverToken = generationLock.withLock {
                 let next = UUID()
                 _generation = next
@@ -3994,7 +4023,8 @@ public final class ClientSession {
             // Preserve exact hardware event timestamp once without speculatively advancing epoch
             // until we confirm an input.nack is actually emitted to the server.
             if !alreadyRecorded {
-                finalReviewGate.recordInterrupt(at: fenceTs, advanceEpoch: false)
+                let isPhysical = scope == .userInput || scope == .escape
+                finalReviewGate.recordInterrupt(at: fenceTs, advanceEpoch: false, physicalTakeover: isPhysical)
             }
             initialRequest = nil
         }

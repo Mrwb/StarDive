@@ -41,30 +41,32 @@ def _replace_once(path: Path, pattern: str, replacement: str, *, flags: int = 0)
     path.write_text(updated, encoding="utf-8")
 
 
-def _release_crate(package: dict, *, desktop: bool = False) -> bool:
-    name = package.get("name", "")
-    return "source" not in package and (name.startswith("freefall-") or (desktop and name == "stardive-desktop"))
-
-
-def _update_cargo_lock(path: Path, version: str, *, desktop: bool = False) -> int:
+def _update_cargo_lock(path: Path, package_prefix: str, version: str, *, exact_name: str | None = None) -> int:
     text = path.read_text(encoding="utf-8")
     blocks = text.split("\n[[package]]\n")
-    changed = []
+    changed = 0
     for idx in range(1, len(blocks)):
         block = blocks[idx]
-        package = tomllib.loads(block)
-        if not _release_crate(package, desktop=desktop):
+        m = re.search(r'^name = "([^"]+)"', block, re.M)
+        if not m:
             continue
-        name = package["name"]
+        name = m.group(1)
+        if "\nsource = " in block:
+            continue
+        if exact_name is not None:
+            if name != exact_name:
+                continue
+        elif not name.startswith(package_prefix):
+            continue
         new_block, count = re.subn(r'^version = "[^"]+"', f'version = "{version}"', block, count=1, flags=re.M)
         if count != 1:
             raise SystemExit(f"bump_version: failed to update {name} in {path.relative_to(ROOT)}")
         blocks[idx] = new_block
-        changed.append(name)
-    if not changed or (desktop and "stardive-desktop" not in changed):
+        changed += 1
+    if changed == 0:
         raise SystemExit(f"bump_version: no matching packages updated in {path.relative_to(ROOT)}")
     path.write_text("\n[[package]]\n".join(blocks), encoding="utf-8")
-    return len(changed)
+    return changed
 
 
 def current_version(root: Path = ROOT) -> str:
@@ -100,7 +102,7 @@ def bump(version: str, root: Path = ROOT) -> list[str]:
         rf'\g<1>"{version}"',
         flags=re.M,
     )
-    _update_cargo_lock(track("clients/Cargo.lock"), version)
+    _update_cargo_lock(track("clients/Cargo.lock"), "freefall-", version)
 
     plist_path = root / "app/Resources/StarDive-Info.plist"
     if plist_path.is_file():
@@ -144,7 +146,8 @@ def bump(version: str, root: Path = ROOT) -> list[str]:
 
     tauri_lock = root / "clients/windows-app/src-tauri/Cargo.lock"
     if tauri_lock.is_file():
-        _update_cargo_lock(tauri_lock, version, desktop=True)
+        _update_cargo_lock(tauri_lock, "", version, exact_name="stardive-desktop")
+        _update_cargo_lock(tauri_lock, "freefall-", version)
         touched.append("clients/windows-app/src-tauri/Cargo.lock")
 
     nsi = root / "windows-ui/Setup.nsi"
@@ -192,7 +195,9 @@ def check_versions(root: Path = ROOT) -> list[str]:
     clients_lock = root / "clients/Cargo.lock"
     if clients_lock.is_file():
         lock_data = tomllib.loads(clients_lock.read_text(encoding="utf-8"))
-        local_pkgs = [p for p in lock_data.get("package", []) if _release_crate(p)]
+        local_pkgs = [
+            p for p in lock_data.get("package", []) if p.get("name", "").startswith("freefall-") and "source" not in p
+        ]
         if not local_pkgs or any(p.get("version") != ver for p in local_pkgs):
             problems.append("clients/Cargo.lock")
 
@@ -237,9 +242,16 @@ def check_versions(root: Path = ROOT) -> list[str]:
     tauri_lock = root / "clients/windows-app/src-tauri/Cargo.lock"
     if tauri_lock.is_file():
         lock_data = tomllib.loads(tauri_lock.read_text(encoding="utf-8"))
-        desktop_pkgs = [p for p in lock_data.get("package", []) if _release_crate(p, desktop=True)]
-        if not any(p["name"] == "stardive-desktop" for p in desktop_pkgs) or any(
-            p.get("version") != ver for p in desktop_pkgs
+        desktop_pkgs = [
+            p for p in lock_data.get("package", []) if p.get("name") == "stardive-desktop" and "source" not in p
+        ]
+        tauri_local_pkgs = [
+            p for p in lock_data.get("package", []) if p.get("name", "").startswith("freefall-") and "source" not in p
+        ]
+        if (
+            not desktop_pkgs
+            or any(p.get("version") != ver for p in desktop_pkgs)
+            or any(p.get("version") != ver for p in tauri_local_pkgs)
         ):
             problems.append("clients/windows-app/src-tauri/Cargo.lock")
 
