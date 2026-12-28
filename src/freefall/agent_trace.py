@@ -20,11 +20,15 @@ from freefall.redact import batch_redactor, redact
 PREFIX = "agent.trace"
 MAX_LINE_LEN = 400
 _MAX_TOKEN_VALUE_LEN = 80
+_MAX_VERBS = 8
+_MAX_RECEIPTS = 6
 DEFAULT_LOG_LIMIT = 300
 DEFAULT_LINE_LIMIT = 400
 
 AGENTS = frozenset({"stardive", "planner", "seed"})
-EVENTS = frozenset({"session_start", "step", "timing", "tool", "turn_end", "session_end", "speaker_rejected"})
+EVENTS = frozenset(
+    {"session_start", "step", "timing", "tool", "turn_end", "session_end", "speaker_rejected", "voice_context"}
+)
 SPEAKER_REASONS = frozenset(
     {
         "too_short",
@@ -225,6 +229,10 @@ _KEY_ORDER: tuple[str, ...] = (
     "code",
     "voiced_ms",
     "speaker_reason",
+    "context",
+    "intent",
+    "asr",
+    "utterance_id",
     "speaker_similarity",
     "effect",
     "outcome",
@@ -303,6 +311,7 @@ _INT_KEYS = frozenset(
         "roi",
         "code",
         "voiced_ms",
+        "utterance_id",
     }
 )
 _ENUM_KEYS: dict[str, frozenset[str]] = {
@@ -319,6 +328,9 @@ _ENUM_KEYS: dict[str, frozenset[str]] = {
     "outcome": OUTCOMES,
     "tool": TOOLS,
     "speaker_reason": SPEAKER_REASONS,
+    "context": frozenset({"independent", "continuation", "reference"}),
+    "asr": frozenset({"final", "partial", "absent"}),
+    "intent": frozenset({"missing_object", "target_conflict", "weak_audio", "extra_action"}),
 }
 
 _TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
@@ -435,25 +447,35 @@ def normalize_error(raw: object) -> str:
     return "other"
 
 
-def _normalize_list(raw: object, allow: frozenset[str], normalizer, *, max_items: int = 8) -> str:
+def _normalize_list(
+    raw: object, allow: frozenset[str], normalizer, *, max_items: int = _MAX_VERBS, compact_at: int | None = None
+) -> str:
     if isinstance(raw, str):
         items: list[object] = [part for part in raw.split(",") if part.strip()]
     elif isinstance(raw, Iterable):
         items = list(raw)
     else:
         items = []
+    # Repeated successes can hide a later failure. In a crowded failure
+    # summary keep the last occurrence of each normalized token, in order.
+    compact = compact_at is not None and len(items) >= compact_at
     out: list[str] = []
-    for item in items[:max_items]:
+    selected = reversed(items) if compact else items[:max_items]
+    for item in selected:
         norm = normalizer(item)
-        if norm in allow:
+        if norm in allow and (not compact or norm not in out):
             out.append(norm)
+            if len(out) == max_items:
+                break
+    if compact:
+        out.reverse()
     # Keep recent whole tokens within the per-value limit enforced by both desktop reports.
     while out and len(",".join(out)) > _MAX_TOKEN_VALUE_LEN:
         out.pop(0)
     return ",".join(out) if out else "none"
 
 
-def _sanitize_field(key: str, value: object) -> str | None:
+def _sanitize_field(key: str, value: object, *, compact_at: int | None = None) -> str | None:
     if value is None or key not in ALLOWED_KEYS:
         return None
     if key == "ts":
@@ -490,9 +512,9 @@ def _sanitize_field(key: str, value: object) -> str | None:
     if key == "model":
         return normalize_model(value)
     if key == "verbs":
-        return _normalize_list(value, VERBS, normalize_verb, max_items=8)
+        return _normalize_list(value, VERBS, normalize_verb, max_items=_MAX_VERBS, compact_at=compact_at)
     if key == "rcpt":
-        return _normalize_list(value, RECEIPTS, normalize_receipt, max_items=6)
+        return _normalize_list(value, RECEIPTS, normalize_receipt, max_items=_MAX_RECEIPTS, compact_at=compact_at)
     if key == "caps":
         return _normalize_list(value, CAPS, lambda x: str(x).strip().lower(), max_items=6)
     if key == "err":
@@ -509,16 +531,54 @@ def _sanitize_field(key: str, value: object) -> str | None:
     return None
 
 
+def _failure_summary(fields: dict[str, object], compact_at: int) -> dict[str, str]:
+    # Reserve the scalar fields that fit the original line before changing the
+    # lists. A late failure or error code can otherwise cost us the timing.
+    tokens: dict[str, str] = {}
+    available = MAX_LINE_LEN - len(PREFIX)
+    for key in _KEY_ORDER:
+        if key not in fields:
+            continue
+        value = fields[key]
+        if key in ("verbs", "rcpt") and isinstance(value, Iterable) and not isinstance(value, (str, list, tuple)):
+            value = list(value)  # A generator may only be consumed once.
+        val = _sanitize_field(key, value)
+        if val is None:
+            continue
+        cost = len(key) + len(val) + 2  # space and "="
+        if cost <= available:
+            available -= cost
+        elif key not in ("verbs", "ctrl", "rcpt", "err", "outcome"):
+            continue
+        if key in ("verbs", "rcpt"):
+            val = _sanitize_field(key, value, compact_at=compact_at) or val
+        tokens[key] = val
+
+    # Reclaim room from older actions first, never split a token.
+    size = len(PREFIX) + sum(len(k) + len(v) + 2 for k, v in tokens.items())
+    for key in ("verbs", "rcpt"):
+        while size > MAX_LINE_LEN and "," in tokens.get(key, ""):
+            oldest, _, tokens[key] = tokens[key].partition(",")
+            size -= len(oldest) + 1
+    return tokens
+
+
 def format_agent_trace(**fields: object) -> str:
     """Build one strictly allowlisted, single-line ``agent.trace ...`` record."""
     if "ts" not in fields or not fields["ts"]:
         fields["ts"] = utc_stamp()
     parts: list[str] = [PREFIX]
     total_len = len(PREFIX)
+    summary = None
+    if fields.get("agent") == "stardive":
+        if fields.get("ev") == "step" and fields.get("ctrl") == "failed":
+            summary = _failure_summary(fields, _MAX_RECEIPTS)
+        elif fields.get("ev") == "turn_end" and fields.get("outcome") == "failed":
+            summary = _failure_summary(fields, _MAX_VERBS)
     for key in _KEY_ORDER:
         if key not in fields:
             continue
-        val = _sanitize_field(key, fields[key])
+        val = summary.get(key) if summary is not None else _sanitize_field(key, fields[key])
         if val is None:
             continue
         token = f"{key}={val}"
