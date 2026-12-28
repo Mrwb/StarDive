@@ -6,13 +6,14 @@
 //! on the target's window in Private mode; what the agent holds is tracked
 //! and released (`keys::drive`, `Input::release_all`).
 
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::Input;
 use freefall_client_core::plan::{Held, PlannedEvent};
 use freefall_client_core::privacy::TargetBinding;
 use freefall_client_core::protocol::Mode;
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{E_ACCESSDENIED, ERROR_ACCESS_DENIED, GetLastError, HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -77,6 +78,27 @@ fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
     move |e| format!("input: {what}: {e}")
 }
 
+thread_local! {
+    static LAST_SEND_UIPI_DENIED: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn uipi_send_error(accepted: usize, expected: usize, win32_err: u32) -> Option<&'static str> {
+    if expected > 0 && accepted == 0 && win32_err == ERROR_ACCESS_DENIED.0 {
+        Some("post_permission_denied")
+    } else {
+        None
+    }
+}
+
+pub(crate) fn is_post_access_denied(err: &windows::core::Error) -> bool {
+    let code = err.code();
+    code == E_ACCESSDENIED || code == windows::core::HRESULT::from_win32(ERROR_ACCESS_DENIED.0)
+}
+
+fn take_last_send_uipi_denied() -> bool {
+    LAST_SEND_UIPI_DENIED.with(|flag| flag.replace(false))
+}
+
 /// The window is the bound instance's (same pid, same start time).
 pub(super) fn owned_by(h: HWND, target: TargetBinding) -> bool {
     !h.0.is_null() && probe::pid_of(h) == target.pid && probe::start_time(target.pid) == Some(target.start_time)
@@ -122,7 +144,13 @@ fn post(target: TargetBinding, h: HWND, msg: u32, wparam: usize, lparam: isize) 
 pub(super) fn post_raw(h: HWND, msg: u32, wparam: usize, lparam: isize) -> Result<Instant, String> {
     let at = Instant::now();
     // SAFETY: PostMessageW copies the values; the window was checked to be the target's.
-    unsafe { PostMessageW(Some(h), msg, WPARAM(wparam), LPARAM(lparam)) }.map_err(err("post"))?;
+    unsafe { PostMessageW(Some(h), msg, WPARAM(wparam), LPARAM(lparam)) }.map_err(|e| {
+        if is_post_access_denied(&e) {
+            "post_permission_denied".to_string()
+        } else {
+            err("post")(e)
+        }
+    })?;
     Ok(at)
 }
 
@@ -594,6 +622,7 @@ pub(super) fn send_release_raw(records: &[Record], swapped: bool) -> usize {
 }
 
 pub(super) fn send_raw(records: &[Record], swapped: bool) -> usize {
+    LAST_SEND_UIPI_DENIED.with(|flag| flag.set(false));
     let inputs: Vec<INPUT> = records.iter().filter_map(|r| input(r, swapped)).collect();
     if inputs.is_empty() {
         return records.len();
@@ -603,6 +632,13 @@ pub(super) fn send_raw(records: &[Record], swapped: bool) -> usize {
     }
     // SAFETY: a slice of fully initialized INPUT records.
     let accepted = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) as usize };
+    if accepted == 0 {
+        // SAFETY: immediate GetLastError() on the same thread after SendInput == 0.
+        let win32_err = unsafe { GetLastError().0 };
+        if uipi_send_error(accepted, inputs.len(), win32_err).is_some() {
+            LAST_SEND_UIPI_DENIED.with(|flag| flag.set(true));
+        }
+    }
     for r in records
         .iter()
         .filter(|r| !matches!(r, Record::Sleep { .. }))
@@ -1026,6 +1062,7 @@ impl WinInput {
             // SAFETY: a plain system metric read.
             unsafe { GetSystemMetrics(SM_SWAPBUTTON) != 0 }
         });
+        let _ = take_last_send_uipi_denied();
         let driven = keys::drive_checked(
             events,
             screen,
@@ -1059,10 +1096,17 @@ impl WinInput {
             &super::interrupt::check,
         );
         self.held_layout.after_batch(&self.held, layout);
+        let uipi_denied = take_last_send_uipi_denied();
         if let Some(reason) = refused.or(dispatch_err) {
             return Err(reason);
         }
-        driven?;
+        if let Err(e) = driven {
+            return Err(if uipi_denied {
+                "post_permission_denied".into()
+            } else {
+                e
+            });
+        }
         if delayed.get() && std::env::var("STARDIVE_RESULT").as_deref() == Ok("1") {
             println!("SD landing settled");
         }
@@ -1546,5 +1590,20 @@ mod motion_tests {
         assert_eq!(seen, [(1, 1)]);
         let result = play_glide(&path, |_| true, |_| Err("input: interrupted".to_string()));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn uipi_access_denied_maps_to_post_permission_denied() {
+        use windows::Win32::Foundation::{E_ACCESSDENIED, ERROR_ACCESS_DENIED};
+
+        assert_eq!(
+            uipi_send_error(0, 2, ERROR_ACCESS_DENIED.0),
+            Some("post_permission_denied")
+        );
+        assert_eq!(uipi_send_error(1, 2, ERROR_ACCESS_DENIED.0), None);
+        assert_eq!(uipi_send_error(0, 2, 0), None);
+        assert_eq!(uipi_send_error(0, 0, ERROR_ACCESS_DENIED.0), None);
+        assert!(is_post_access_denied(&windows::core::Error::from(E_ACCESSDENIED)));
+        assert!(is_post_access_denied(&windows::core::Error::from(ERROR_ACCESS_DENIED)));
     }
 }

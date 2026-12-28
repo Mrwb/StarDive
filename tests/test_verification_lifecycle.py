@@ -611,3 +611,86 @@ def test_post_action_settle_detects_revert_to_raw_frame(monkeypatch):
             await agent.close()
 
     asyncio.run(run())
+
+
+def test_windows_drive_type_with_client_ax_readback_verifies_and_keeps_wire_gate(monkeypatch, tmp_path):
+    """Owner-proof Windows WS foreground `drive` `type` accepts content-free AX insertion proof while keeping WireGate."""
+    from freefall.config import Config, RAIXIS_SEED, RAIXIS_STARDIVE
+    from freefall.server.dispatch import WireGate
+    from freefall.server.session import Session
+
+    brain_host.as_brain_host(monkeypatch, "windows")
+    base = _jpeg(640, 400, (240, 240, 240))
+    typed = _jpeg(640, 400, (40, 120, 220))
+
+    async def run(private_capture: bool, with_proof: bool):
+        loop = asyncio.get_running_loop()
+
+        def on_command(ws, session, cmd):
+            at = session.clock.now()
+            observed = {"via": "hid-events", "ax_result": "insertion_verified"}
+            session.resolve(
+                cmd["cmd_id"],
+                {"cmd_id": cmd["cmd_id"], "ok": True, "at": at, "observed": observed},
+            )
+            loop.call_later(0.02, lambda: _push_frame(session, 2, 640, 400, typed, ts=at + 0.02))
+
+        holder = []
+        ws = _FakeMacWS(holder, on_command=on_command)
+        cfg = Config(provider=RAIXIS_SEED, live_provider=RAIXIS_STARDIVE, decider="local", stt="none")
+        session = Session(cfg, ws)
+        session.owner = True
+        session.owner_proof = "a" * 64 if with_proof else None
+        session.platform = "windows"
+        session.desktop = None
+        session.modes = {"drive", "background"}
+        session.mode = "drive"
+        session.capture_mode = "app" if private_capture else "screen"
+        session.target_app = "Notepad" if private_capture else None
+        session.capabilities.update({"ax.query", "live", "voice.out"})
+        holder.append(session)
+
+        # Direct live client stays False on Windows (WireGate remains enforced).
+        assert session.direct_live_client is False
+        brain = session.brain(planning=False, live_step=1)
+        assert isinstance(brain.gate, WireGate)
+        assert brain.gate.direct is False
+
+        class _CaptureTurnAdapter(_ScriptedAdapter):
+            def __init__(self, replies):
+                super().__init__(replies)
+                self.full_turns: list[str] = []
+
+            async def stream_turn(self, **kwargs):
+                ctx = kwargs["context"]
+                self.full_turns.append(kwargs.get("user_text") or ctx.latest_turn_text())
+                async for delta in super().stream_turn(**kwargs):
+                    yield delta
+
+        adapter = _CaptureTurnAdapter(["type 早上好\n", "done 已输入早上好\n"])
+        agent = session.live = QwenDirectLiveAgent(session, adapter=adapter, heartbeat_s=0.5, flywheel_dir=tmp_path)
+        try:
+            _push_frame(session, 1, 640, 400, base)
+            await agent._run_utterance(None, "输入早上好", text_input=True)
+            if with_proof:
+                assert any("type->field_value_verified" in t for t in adapter.full_turns)
+            else:
+                assert not any("type->field_value_verified" in t for t in adapter.full_turns)
+        finally:
+            await agent.close()
+
+    asyncio.run(run(private_capture=False, with_proof=True))
+    asyncio.run(run(private_capture=True, with_proof=True))
+    asyncio.run(run(private_capture=False, with_proof=False))
+
+
+def test_windows_post_permission_denied_reply_mentions_windows_uipi_not_macos():
+    """Windows `post_permission_denied` reply must describe Windows elevated/UIPI block instead of macOS Accessibility."""
+    from freefall.live.qwen_direct import _failure_reply_message
+
+    win_msg = _failure_reply_message("post_permission_denied", platform="windows")
+    assert "Windows" in win_msg
+    assert "权限" in win_msg
+    assert "macOS" not in win_msg and "辅助功能" not in win_msg
+    mac_msg = _failure_reply_message("post_permission_denied", platform="macos")
+    assert "辅助功能" in mac_msg

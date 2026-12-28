@@ -15,7 +15,9 @@
 
 use std::time::Instant;
 
-use freefall_client_core::backend::{Accessibility, AxAction, BoundText, Inspection};
+use freefall_client_core::backend::{
+    Accessibility, AxAction, BoundText, DRIVE_TYPE_MAX_AX_CHARS, DriveFocusedText, Inspection,
+};
 use freefall_client_core::plan::Mapping;
 use freefall_client_core::privacy::{AxNode, TargetBinding};
 use freefall_client_core::protocol::AxElement;
@@ -23,12 +25,12 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, CUIAutomation8, IUIAutomation, IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationElement,
     IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern, IUIAutomationLegacyIAccessiblePattern,
-    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Subtree,
-    UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId,
-    UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId, UIA_InvokePatternId, UIA_IsDialogPropertyId,
-    UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId, UIA_NamePropertyId,
-    UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
-    UIA_WindowIsModalPropertyId,
+    IUIAutomationSelectionItemPattern, IUIAutomationTextPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
+    TreeScope_Subtree, UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId,
+    UIA_ControlTypePropertyId, UIA_ExpandCollapsePatternId, UIA_HelpTextPropertyId, UIA_InvokePatternId,
+    UIA_IsDialogPropertyId, UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId, UIA_LegacyIAccessiblePatternId,
+    UIA_NamePropertyId, UIA_PROPERTY_ID, UIA_ProcessIdPropertyId, UIA_SelectionItemPatternId, UIA_TextPatternId,
+    UIA_TogglePatternId, UIA_ValuePatternId, UIA_WindowIsModalPropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use windows::core::{BSTR, Interface};
@@ -566,6 +568,144 @@ impl Accessibility for WinAx {
 
     fn review_focused(&mut self, target: Option<TargetBinding>) -> freefall_client_core::ax_guard::AxReadOutcome {
         self.risk_probe.review_focused(target)
+    }
+
+    fn snapshot_drive_focused_text(&mut self, target: Option<TargetBinding>) -> Option<Box<dyn DriveFocusedText>> {
+        if self.background || super::desktop_guard::require_dispatch().is_err() {
+            return None;
+        }
+        snapshot_drive_focused_uia(target).map(|snap| Box::new(snap) as Box<dyn DriveFocusedText>)
+    }
+}
+
+struct WinDriveFocusedText {
+    uia: IUIAutomation,
+    el: IUIAutomationElement,
+    pid: u32,
+    start_time: u64,
+    before: String,
+}
+
+fn is_drive_text_control(control_type: i32) -> bool {
+    matches!(
+        control_type,
+        uia::control::EDIT | uia::control::DOCUMENT | uia::control::COMBO_BOX
+    )
+}
+
+/// Fail-closed check: element itself must report `IsPassword == false`, and
+/// none of its immediate ancestors (up to 8 hops) may be a password control.
+unsafe fn is_safe_non_password(uia: &IUIAutomation, el: &IUIAutomationElement) -> bool {
+    // SAFETY: read-only UIA queries on the current MTA thread.
+    unsafe {
+        if !el.CurrentIsPassword().is_ok_and(|b| !b.as_bool()) {
+            return false;
+        }
+        let Ok(walker) = uia.ControlViewWalker() else {
+            return false;
+        };
+        let mut cur = el.clone();
+        for _ in 0..8 {
+            let Ok(parent) = walker.GetParentElement(&cur) else {
+                break;
+            };
+            if parent.CurrentIsPassword().is_ok_and(|b| b.as_bool()) {
+                return false;
+            }
+            cur = parent;
+        }
+        true
+    }
+}
+
+/// Bounded single-element text read: tries `ValuePattern`, with bounded
+/// `TextPattern::DocumentRange().GetText(max_utf16 + 1)` fallback for rich-text
+/// controls (RichEdit / Electron / WebView) that omit or leave `ValuePattern` empty.
+unsafe fn read_bounded_focused_text(el: &IUIAutomationElement, max_utf16: usize) -> Option<String> {
+    // SAFETY: read-only pattern queries on a verified non-password text control.
+    unsafe {
+        let mut value_result: Option<String> = None;
+        if let Ok(pattern) = el.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            && let Ok(val) = pattern.CurrentValue()
+        {
+            let s = val.to_string();
+            if s.encode_utf16().count() > max_utf16 {
+                return None;
+            }
+            if !s.is_empty() {
+                return Some(s);
+            }
+            value_result = Some(s);
+        }
+        if let Ok(pattern) = el.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
+            && let Ok(range) = pattern.DocumentRange()
+            && let Ok(limit) = i32::try_from(max_utf16.saturating_add(1))
+            && let Ok(val) = range.GetText(limit)
+        {
+            let s = val.to_string();
+            if s.encode_utf16().count() > max_utf16 {
+                return None;
+            }
+            return Some(s);
+        }
+        value_result
+    }
+}
+
+fn snapshot_drive_focused_uia(target: Option<TargetBinding>) -> Option<WinDriveFocusedText> {
+    // SAFETY: single-element UIA read on the active COM apartment; bounded to 50 ms transaction timeout.
+    unsafe {
+        let uia: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
+        if let Ok(u2) = uia.cast::<IUIAutomation2>() {
+            let _ = u2.SetTransactionTimeout(50);
+        }
+        let el = uia.GetFocusedElement().ok()?;
+        let pid = el.CurrentProcessId().ok().and_then(|p| u32::try_from(p).ok())?;
+        if pid == 0 || pid == std::process::id() {
+            return None;
+        }
+        let start_time = probe::start_time(pid)?;
+        if let Some(bound) = target
+            && (bound.pid != pid || bound.start_time != start_time)
+        {
+            return None;
+        }
+        let control_type = el.CurrentControlType().ok()?.0;
+        if !is_drive_text_control(control_type) || !is_safe_non_password(&uia, &el) {
+            return None;
+        }
+        let before = read_bounded_focused_text(&el, DRIVE_TYPE_MAX_AX_CHARS)?;
+        Some(WinDriveFocusedText {
+            uia,
+            el,
+            pid,
+            start_time,
+            before,
+        })
+    }
+}
+
+impl DriveFocusedText for WinDriveFocusedText {
+    fn before(&self) -> &str {
+        &self.before
+    }
+
+    fn read_after(&mut self) -> Option<String> {
+        if super::desktop_guard::require_dispatch().is_err() {
+            return None;
+        }
+        // SAFETY: re-verifies process identity, control type, and non-password status before reading.
+        unsafe {
+            let pid = self.el.CurrentProcessId().ok().and_then(|p| u32::try_from(p).ok())?;
+            if pid != self.pid || probe::start_time(pid) != Some(self.start_time) {
+                return None;
+            }
+            let control_type = self.el.CurrentControlType().ok()?.0;
+            if !is_drive_text_control(control_type) || !is_safe_non_password(&self.uia, &self.el) {
+                return None;
+            }
+            read_bounded_focused_text(&self.el, DRIVE_TYPE_MAX_AX_CHARS + 4096)
+        }
     }
 }
 

@@ -2008,8 +2008,15 @@ class WireSink(Executor):
             elif (
                 cmd.verb == "type"
                 and s.mode == "drive"
-                and s.direct_live_client
-                and resolve_platform(s.platform) == "macos"
+                and (
+                    (s.direct_live_client and resolve_platform(s.platform) == "macos")
+                    or (
+                        resolve_platform(s.platform) == "windows"
+                        and s.owner
+                        and bool(s.owner_proof)
+                        and s.desktop is None
+                    )
+                )
             ):
                 step.text_verified = _drive_text_verified(observed)
             elif (

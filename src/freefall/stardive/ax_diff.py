@@ -172,7 +172,12 @@ def _layer_of(node: Mapping[str, Any]) -> str:
     if role in _LAYER_ROLES:
         return _LAYER_ROLES[role]
     subrole = str(node.get("subrole") or "")
-    return _LAYER_SUBROLES.get(subrole, "")
+    if subrole in _LAYER_SUBROLES:
+        return _LAYER_SUBROLES[subrole]
+    dialog = node.get("dialog")
+    if isinstance(dialog, str) and dialog.strip():
+        return "dialog"
+    return ""
 
 
 def _canonical_role(raw_role: str) -> str:

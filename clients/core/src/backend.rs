@@ -1,7 +1,7 @@
 //! The OS seams. Each client implements these for its platform; `fakes`
 //! implements them for tests on any OS.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::ax_guard::AxReadOutcome;
 use crate::plan::PlannedEvent;
@@ -187,6 +187,116 @@ pub enum ElementSource {
     Object(String, String, &'static [&'static str]),
 }
 
+/// Maximum UTF-16 code units read during foreground `drive` `type` readback
+/// so huge documents never stall accessibility IPC (1:1 with macOS #717).
+pub const DRIVE_TYPE_MAX_AX_CHARS: usize = 32_768;
+/// Bounded post-type polling timeout for foreground `drive` `type` readback (1:1 with macOS #717/#721).
+pub const DRIVE_TYPE_READBACK_TIMEOUT: Duration = Duration::from_millis(60);
+/// Polling interval between foreground `drive` `type` readback attempts.
+pub const DRIVE_TYPE_READBACK_STEP: Duration = Duration::from_millis(15);
+
+/// Lightweight single-element read-only accessibility snapshot taken before
+/// foreground `drive` `type` dispatch and polled strictly within 60 ms afterwards.
+/// Implementations must never read secure/password fields and callers must never
+/// serialize any field text onto the wire.
+pub trait DriveFocusedText {
+    fn before(&self) -> &str;
+    fn read_after(&mut self) -> Option<String>;
+}
+
+/// Normalize CRLF/CR line endings and NBSP spaces (1:1 with macOS `Executor.normalizeAXText`).
+pub fn normalize_ax_text(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\r', "\n").replace('\u{00A0}', " ")
+}
+
+/// Count non-overlapping occurrences of `needle` in `haystack`.
+pub fn occurrence_count(needle: &str, haystack: &str) -> usize {
+    if needle.is_empty() {
+        return 0;
+    }
+    haystack.match_indices(needle).count()
+}
+
+/// True when `after` reflects inserting `text` into `before` (requiring a
+/// strict occurrence-count increase whenever `before` already contained `text`).
+pub fn did_ax_insert(text: &str, before: &str, after: &str) -> bool {
+    let norm_text = normalize_ax_text(text);
+    if norm_text.is_empty() {
+        return false;
+    }
+    let norm_before = normalize_ax_text(before);
+    let norm_after = normalize_ax_text(after);
+    if norm_after == norm_before || !norm_after.contains(&norm_text) {
+        return false;
+    }
+    let before_count = occurrence_count(&norm_text, &norm_before);
+    before_count == 0 || occurrence_count(&norm_text, &norm_after) > before_count
+}
+
+/// Poll `snapshot` within `timeout` to verify foreground `drive` `type` insertion
+/// without leaking any plaintext and without starting a new readback past `deadline` (#721).
+pub fn verify_drive_type_readback(
+    text: &str,
+    snapshot: &mut dyn DriveFocusedText,
+    timeout: Duration,
+    step: Duration,
+    mut now: impl FnMut() -> Instant,
+    mut sleep: impl FnMut(Duration),
+    mut cancelled: impl FnMut() -> bool,
+) -> bool {
+    let before = snapshot.before().to_owned();
+    if before.encode_utf16().count() > DRIVE_TYPE_MAX_AX_CHARS {
+        return false;
+    }
+    let norm_text = normalize_ax_text(text);
+    if norm_text.is_empty() {
+        return false;
+    }
+    let norm_before = normalize_ax_text(&before);
+    let before_contains = norm_before.contains(&norm_text);
+    let before_count = if before_contains {
+        occurrence_count(&norm_text, &norm_before)
+    } else {
+        0
+    };
+    let max_after_utf16 = DRIVE_TYPE_MAX_AX_CHARS + text.encode_utf16().count() + 256;
+    let deadline = now() + timeout;
+    let max_attempts = if step.is_zero() {
+        1
+    } else {
+        ((timeout.as_secs_f64() / step.as_secs_f64()).round() as usize)
+            .saturating_add(1)
+            .max(1)
+    };
+    let mut attempt = 0;
+    while attempt < max_attempts {
+        if cancelled() {
+            return false;
+        }
+        // #721: never launch a fresh accessibility readback once past deadline.
+        if attempt > 0 && now() > deadline {
+            break;
+        }
+        if let Some(after) = snapshot.read_after()
+            && after.encode_utf16().count() <= max_after_utf16
+        {
+            let norm_after = normalize_ax_text(&after);
+            if norm_after != norm_before
+                && norm_after.contains(&norm_text)
+                && (!before_contains || occurrence_count(&norm_text, &norm_after) > before_count)
+            {
+                return true;
+            }
+        }
+        attempt += 1;
+        if attempt >= max_attempts || now() + step > deadline {
+            break;
+        }
+        sleep(step);
+    }
+    false
+}
+
 /// A local one-shot reference. Implementations never return the draft or
 /// fall back to keystrokes, even when verification fails after a write.
 pub trait BoundText {
@@ -258,6 +368,11 @@ pub trait Accessibility {
     /// to the model).
     fn review_focused(&mut self, _target: Option<TargetBinding>) -> AxReadOutcome {
         AxReadOutcome::Empty
+    }
+    /// Scheme A foreground `drive` `type` single-element read-only snapshot
+    /// (zero tree traversal, skips password/secure controls and >32,768 char docs).
+    fn snapshot_drive_focused_text(&mut self, _target: Option<TargetBinding>) -> Option<Box<dyn DriveFocusedText>> {
+        None
     }
 }
 

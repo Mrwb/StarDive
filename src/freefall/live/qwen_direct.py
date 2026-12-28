@@ -398,7 +398,7 @@ def _is_confirm_cancel_phrase(text: str) -> bool:
     )
 
 
-def _failure_reply_message(rcpt: str) -> str:
+def _failure_reply_message(rcpt: str, *, platform: str | None = None) -> str:
     code = (rcpt or "").strip()
     if code == "local_ax_guard_timeout":
         return "敏感操作等待辅助功能核验超时，未执行操作。"
@@ -423,6 +423,8 @@ def _failure_reply_message(rcpt: str) -> str:
     if code == "frame_held":
         return "画面共享已暂停（如密码保护或权限受限），未执行操作。"
     if code == "post_permission_denied" or "no permission to post events" in code or "accessibility" in code.lower():
+        if platform is not None and resolve_platform(platform) == "windows":
+            return "当前目标窗口权限高于客户端（如管理员窗口或系统安全弹窗），Windows 已拦截键鼠操作。请先切回普通权限窗口后重试。"
         return "缺少 macOS 辅助功能权限，无法发送键鼠操作。请在「系统设置 → 隐私与安全性 → 辅助功能」中授权后重试。"
     if code == "bad_command" or code.startswith("bad_command:"):
         return "生成的控制指令格式不被客户端接受，已停止执行。"
@@ -2859,13 +2861,16 @@ class QwenDirectLiveAgent:
             await self._ask_confirmation(summary, text_input=text_input)
         elif step.sent and not getattr(step, "not_executed", False) and not acknowledged:
             self.stats["last_error"] = step.error or "effect_unknown"
-            await self._emit_reply(_failure_reply_message(step.error or "effect_unknown"), text_input=text_input)
+            await self._emit_reply(
+                _failure_reply_message(step.error or "effect_unknown", platform=self.s.platform),
+                text_input=text_input,
+            )
         elif not step.sent or getattr(step, "not_executed", False):
             # Denied by SafetyGate or explicitly zero-delivery vetoed by client FinalReviewGate:
             # never poison replay state and report the exact refusal cleanly.
             self.stats["last_error"] = step.error or "denied"
             if step.error in ("local_ax_guard_cancelled", "local_ax_guard_timeout", "stale_context"):
-                denied_msg = _failure_reply_message(step.error)
+                denied_msg = _failure_reply_message(step.error, platform=self.s.platform)
             elif any(isinstance(r, str) and "denied" in r.lower() for r in results) or step.error in (
                 "denied",
                 "readonly_mode",
@@ -4090,7 +4095,9 @@ class QwenDirectLiveAgent:
                                 err=rcpt,
                                 dur_ms=round((time.monotonic() - step_t0_confirm) * 1000),
                             )
-                            await self._emit_reply(_failure_reply_message(rcpt), text_input=text_input)
+                            await self._emit_reply(
+                                _failure_reply_message(rcpt, platform=self.s.platform), text_input=text_input
+                            )
                             outcome = "failed"
                             early_confirm_done = True
                         else:
@@ -4947,7 +4954,9 @@ class QwenDirectLiveAgent:
                         elif control == "failed":
                             self._unconfirmed = f"{cmd.verb}->{rcpt}"
                             self.stats["last_error"] = rcpt
-                            await self._emit_reply(_failure_reply_message(rcpt), text_input=text_input)
+                            await self._emit_reply(
+                                _failure_reply_message(rcpt, platform=self.s.platform), text_input=text_input
+                            )
                             replied_this_step = True
 
                 try:

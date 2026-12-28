@@ -24,6 +24,15 @@ pub const LOCAL_SAMPLE_INTERVAL: Duration = Duration::from_millis(33);
 pub const DEFAULT_MIN_INTERVAL: Duration = Duration::from_millis(250);
 /// Maximum time between frames on a completely static screen (1 Hz heartbeat).
 pub const DEFAULT_HEARTBEAT: Duration = Duration::from_secs(1);
+/// Minimum spacing between successive changed frames during post-action
+/// verification so multi-stage UI transitions upload immediately without
+/// waiting for cruise `min_interval` (250 ms) while still capping burst rate.
+/// Kept above backend settle-step (45 ms) so continuous spinners do not
+/// stretch post-action settle drain to its full cap (1:1 with macOS #717).
+pub const DEFAULT_VERIFICATION_MIN_INTERVAL: Duration = Duration::from_millis(60);
+/// Maximum duration post-action verification stays armed before auto-expiring
+/// back to cruise pacing if a turn stalls or disconnects (1:1 with macOS #717).
+pub const DEFAULT_VERIFICATION_WINDOW: Duration = Duration::from_millis(3500);
 
 /// Dense 256x160 sample grid (roughly 1 point every ~5 px on a 1280 px frame),
 /// storing all three BGR/RGB color planes so isoluminant status changes
@@ -205,8 +214,13 @@ impl Boundary {
 pub struct FramePacer {
     pub min_interval: Duration,
     pub heartbeat: Duration,
+    pub verification_min_interval: Duration,
+    pub verification_window: Duration,
     change_boundary: Option<Boundary>,
     action_boundary: Option<Boundary>,
+    verification_boundary: Option<Boundary>,
+    verification_expires_at: Option<Instant>,
+    last_verification_change_at: Option<Instant>,
     has_pending: bool,
     pending_captured: Option<Instant>,
     last_sent: Option<Instant>,
@@ -224,8 +238,13 @@ impl FramePacer {
         Self {
             min_interval,
             heartbeat,
+            verification_min_interval: DEFAULT_VERIFICATION_MIN_INTERVAL,
+            verification_window: DEFAULT_VERIFICATION_WINDOW,
             change_boundary: None,
             action_boundary: None,
+            verification_boundary: None,
+            verification_expires_at: None,
+            last_verification_change_at: None,
             has_pending: false,
             pending_captured: None,
             last_sent: None,
@@ -241,11 +260,46 @@ impl FramePacer {
         self.action_boundary.is_some()
     }
 
+    pub fn has_verification_boundary(&self) -> bool {
+        self.verification_boundary.is_some()
+    }
+
+    /// Arm post-action verification change capture without requesting a quiet
+    /// fallback frame (1:1 with macOS `FramePacer.noteVerification`).
+    pub fn note_verification(&mut self, after: Option<Instant>) {
+        let prev = self.verification_boundary.and_then(|b| b.after);
+        self.verification_boundary = Some(Boundary {
+            after: later(prev, after),
+        });
+        self.verification_expires_at = None;
+        self.last_verification_change_at = None;
+    }
+
+    /// Exit post-action verification mode (final reply, error, stop, or idle).
+    pub fn end_verification(&mut self) {
+        self.verification_boundary = None;
+        self.verification_expires_at = None;
+        self.last_verification_change_at = None;
+    }
+
     /// Record a post-action boundary (`allow_unchanged = true`) or a user/voice
     /// boundary (`allow_unchanged = false`). Returns `true` when an already
     /// pending cooled-down change already satisfies the boundary and should be
     /// flushed immediately via a fresh recapture.
     pub fn note_boundary(&mut self, after: Option<Instant>, allow_unchanged: bool) -> bool {
+        self.note_boundary_with_verification(after, allow_unchanged, false)
+    }
+
+    /// Like [`FramePacer::note_boundary`], optionally arming the post-action
+    /// verification window (`arm_verification = true` for real mutating actions)
+    /// so real UI repaints arriving after an early quiet frame still flush at
+    /// `verification_min_interval` (60 ms) instead of cruise `min_interval` (250 ms).
+    pub fn note_boundary_with_verification(
+        &mut self,
+        after: Option<Instant>,
+        allow_unchanged: bool,
+        arm_verification: bool,
+    ) -> bool {
         let incoming = Boundary { after };
         // A pending recapture is not a delivered frame: keep action_boundary
         // armed until note_sent confirms a delivered frame strictly after `after`.
@@ -254,6 +308,9 @@ impl FramePacer {
             self.action_boundary = Some(Boundary {
                 after: later(prev, after),
             });
+        }
+        if arm_verification {
+            self.note_verification(after);
         }
         if self.has_pending && incoming.satisfied(self.pending_captured) {
             if self.change_boundary.is_some_and(|b| b.satisfied(self.pending_captured)) {
@@ -272,23 +329,57 @@ impl FramePacer {
         false
     }
 
+    fn refresh_verification_window(&mut self, now: Instant) {
+        if self.verification_boundary.is_some() {
+            if let Some(expires) = self.verification_expires_at {
+                if now >= expires {
+                    self.end_verification();
+                }
+            } else {
+                self.verification_expires_at = Some(now + self.verification_window);
+            }
+        }
+    }
+
     /// Decide whether a freshly sampled frame at `now` should be encoded/sent
     /// immediately, deferred for trailing recapture, or skipped.
     pub fn on_sample(&mut self, changed: bool, now: Instant, captured: Option<Instant>, after_hold: bool) -> Decision {
         if after_hold {
             self.change_boundary = None;
             self.action_boundary = None;
+            self.end_verification();
             self.has_pending = false;
             self.pending_captured = None;
             return Decision::SendNow;
         }
+        self.refresh_verification_window(now);
         let hit_action = self.action_boundary.is_some_and(|b| b.satisfied(captured));
         let hit_change = changed && self.change_boundary.is_some_and(|b| b.satisfied(captured));
         if hit_action || hit_change {
             self.clear_satisfied_change_boundary(captured);
+            if changed && self.verification_boundary.is_some_and(|b| b.satisfied(captured)) {
+                self.last_verification_change_at = Some(now);
+            }
             self.has_pending = false;
             self.pending_captured = None;
             return Decision::SendNow;
+        }
+        if changed && self.verification_boundary.is_some_and(|b| b.satisfied(captured)) {
+            let floor = self.min_interval.min(self.verification_min_interval);
+            let elapsed = self
+                .last_verification_change_at
+                .map_or(Duration::MAX, |t| now.saturating_duration_since(t));
+            if elapsed >= floor {
+                self.clear_satisfied_change_boundary(captured);
+                self.last_verification_change_at = Some(now);
+                self.has_pending = false;
+                self.pending_captured = None;
+                return Decision::SendNow;
+            }
+            self.has_pending = true;
+            self.pending_captured = later(self.pending_captured, captured);
+            let delay = floor.saturating_sub(elapsed).max(Duration::from_millis(1));
+            return Decision::DeferUntil(delay);
         }
         let sent_elapsed = self
             .last_sent
@@ -328,8 +419,9 @@ impl FramePacer {
     /// Decide what to do on an idle poll (no new OS frame arrived from WGC).
     /// Unlike `on_sample(changed: false)`, an idle poll does NOT clear a
     /// pending trailing recapture intent — instead it flushes the trailing
-    /// recapture once `min_interval` elapses!
+    /// recapture once the active pacing floor elapses!
     pub fn on_idle(&mut self, now: Instant, last_captured: Option<Instant>) -> Decision {
+        self.refresh_verification_window(now);
         let sent_elapsed = self
             .last_sent
             .map_or(Duration::MAX, |t| now.saturating_duration_since(t));
@@ -339,8 +431,24 @@ impl FramePacer {
         // 1) Trailing recapture due: an earlier change occurred during cooldown
         //    and the screen then went still -> recapture fresh pixels now.
         if self.has_pending {
+            let cap = later(self.pending_captured, last_captured);
+            let in_verify = self.verification_boundary.is_some_and(|b| b.satisfied(cap));
+            if in_verify {
+                let floor = self.min_interval.min(self.verification_min_interval);
+                let elapsed = self
+                    .last_verification_change_at
+                    .map_or(Duration::MAX, |t| now.saturating_duration_since(t));
+                if elapsed >= floor {
+                    self.clear_satisfied_change_boundary(cap);
+                    self.last_verification_change_at = Some(now);
+                    self.has_pending = false;
+                    self.pending_captured = None;
+                    return Decision::SendNow;
+                }
+                let delay = floor.saturating_sub(elapsed).max(Duration::from_millis(1));
+                return Decision::DeferUntil(delay);
+            }
             if pace_elapsed >= self.min_interval {
-                let cap = later(self.pending_captured, last_captured);
                 self.clear_satisfied_change_boundary(cap);
                 self.has_pending = false;
                 self.pending_captured = None;
@@ -378,6 +486,16 @@ impl FramePacer {
         let recent_attempt = later(self.last_sent, self.last_attempt);
         let pace_elapsed = recent_attempt.map_or(Duration::MAX, |t| now.saturating_duration_since(t));
         if self.has_pending {
+            let verify_active = self.verification_boundary.is_some_and(|b| {
+                self.verification_expires_at.is_none_or(|exp| now < exp) && b.satisfied(self.pending_captured)
+            });
+            if verify_active {
+                let floor = self.min_interval.min(self.verification_min_interval);
+                let elapsed = self
+                    .last_verification_change_at
+                    .map_or(Duration::MAX, |t| now.saturating_duration_since(t));
+                return Some(floor.saturating_sub(elapsed));
+            }
             return Some(self.min_interval.saturating_sub(pace_elapsed));
         }
         let sent_elapsed = self
@@ -390,9 +508,21 @@ impl FramePacer {
 
     /// Record that a frame was actually sent at `now` (captured at `captured`).
     pub fn note_sent(&mut self, now: Instant, captured: Option<Instant>) {
+        self.note_sent_with_change(now, captured, None);
+    }
+
+    /// Like [`FramePacer::note_sent`], additionally recording `changed_at` when
+    /// the sent frame carried a visual change so post-action verification pacing
+    /// enforces `verification_min_interval` from the last changed frame.
+    pub fn note_sent_with_change(&mut self, now: Instant, captured: Option<Instant>, changed_at: Option<Instant>) {
         self.last_sent = Some(now);
         self.last_attempt = Some(now);
         self.clear_satisfied_boundaries(captured);
+        if let Some(at) = changed_at
+            && self.verification_boundary.is_some_and(|b| b.satisfied(captured))
+        {
+            self.last_verification_change_at = Some(at);
+        }
         self.has_pending = false;
         self.pending_captured = None;
     }
@@ -421,6 +551,7 @@ impl FramePacer {
     pub fn reset(&mut self) {
         self.change_boundary = None;
         self.action_boundary = None;
+        self.end_verification();
         self.has_pending = false;
         self.pending_captured = None;
         self.last_sent = None;
@@ -725,5 +856,64 @@ mod tests {
         }
         // ~2.97s elapsed -> exactly 2 heartbeats (~1s and ~2s).
         assert_eq!(heartbeats, 2);
+    }
+
+    #[test]
+    fn verification_window_stays_armed_after_quiet_frame_and_flushes_real_ui_change() {
+        let mut pacer = FramePacer::new(Duration::from_millis(250), Duration::from_secs(1));
+        let t0 = Instant::now();
+        pacer.note_sent(t0, Some(t0));
+
+        // Real action completes at t=40ms -> arm both action_boundary and verification_boundary.
+        let posted = t0 + Duration::from_millis(40);
+        assert!(!pacer.note_boundary_with_verification(Some(posted), true, true));
+        assert!(pacer.has_action_boundary());
+        assert!(pacer.has_verification_boundary());
+
+        // Quiet unchanged frame at +50ms satisfies action_boundary but leaves verification_boundary armed.
+        let t50 = t0 + Duration::from_millis(50);
+        assert_eq!(pacer.on_sample(false, t50, Some(t50), false), Decision::SendNow);
+        pacer.note_sent_with_change(t50, Some(t50), None);
+        assert!(!pacer.has_action_boundary());
+        assert!(pacer.has_verification_boundary());
+
+        // Real UI repaint at +90ms (well inside 250ms cruise cooldown) flushes immediately!
+        let t90 = t0 + Duration::from_millis(90);
+        assert_eq!(pacer.on_sample(true, t90, Some(t90), false), Decision::SendNow);
+        pacer.note_sent_with_change(t90, Some(t90), Some(t90));
+        assert!(pacer.has_verification_boundary());
+
+        // A second change 20ms later respects verification_min_interval (60ms), NOT cruise 250ms.
+        let t110 = t0 + Duration::from_millis(110);
+        assert_eq!(
+            pacer.on_sample(true, t110, Some(t110), false),
+            Decision::DeferUntil(Duration::from_millis(40))
+        );
+        assert!(pacer.has_pending());
+        assert_eq!(pacer.next_due_in(t110), Some(Duration::from_millis(40)));
+
+        // At +155ms (65ms after t90, still inside 250ms cruise), trailing recapture fires!
+        let t155 = t0 + Duration::from_millis(155);
+        assert_eq!(pacer.on_idle(t155, Some(t110)), Decision::SendNow);
+        pacer.note_sent_with_change(t155, Some(t155), Some(t155));
+
+        // Auto-expires after verification_window (3.5s) back to 250ms cruise pacing.
+        let t_exp = t50 + Duration::from_millis(3600);
+        assert_eq!(pacer.on_sample(false, t_exp, Some(t_exp), false), Decision::SendNow);
+        pacer.note_sent(t_exp, Some(t_exp));
+        assert!(!pacer.has_verification_boundary());
+
+        // end_verification, after_hold, and reset all clear verification_boundary cleanly.
+        pacer.note_verification(Some(t_exp));
+        assert!(pacer.has_verification_boundary());
+        pacer.end_verification();
+        assert!(!pacer.has_verification_boundary());
+
+        pacer.note_verification(Some(t_exp));
+        assert_eq!(
+            pacer.on_sample(false, t_exp + Duration::from_millis(10), None, true),
+            Decision::SendNow
+        );
+        assert!(!pacer.has_verification_boundary());
     }
 }

@@ -2744,6 +2744,13 @@ fn execute_live(
     }))
 }
 
+fn should_end_verification(ev: Option<&BrainEvent>) -> bool {
+    matches!(ev, Some(BrainEvent::Error(_)))
+        || matches!(ev, Some(BrainEvent::LiveTranscript(t)) if t.role == Speaker::Agent && t.is_final == Some(true))
+        || matches!(ev, Some(BrainEvent::Label(l)) if matches!(l.label.as_str(), "Listening" | "Paused"))
+        || matches!(ev, Some(BrainEvent::TaskUpdated(t)) if t.state != "active")
+}
+
 fn step_frame_pacer(
     client: &mut Client<PrioritizedWsTransport>,
     pacer: &mut FramePacer,
@@ -2753,15 +2760,18 @@ fn step_frame_pacer(
     ev: Option<&BrainEvent>,
 ) -> Result<(), String> {
     let now = Instant::now();
+    if should_end_verification(ev) {
+        pacer.end_verification();
+    }
     let mut flush_now = false;
     if let Some(posted) = client.take_action_posted_at() {
         *action_armed_at = Some(posted);
-        if pacer.note_boundary(Some(posted), true) {
+        if pacer.note_boundary_with_verification(Some(posted), true, true) {
             flush_now = true;
         }
     } else if prev_results != client.results_total() {
         *action_armed_at = Some(now);
-        if pacer.note_boundary(Some(now), true) {
+        if pacer.note_boundary_with_verification(Some(now), true, false) {
             flush_now = true;
         }
     }
@@ -2788,7 +2798,7 @@ fn step_frame_pacer(
         pacer.note_attempt(now);
         let _ = client.capture_once()?;
         let done = Instant::now();
-        pacer.note_sent(done, client.last_frame_captured_at());
+        pacer.note_sent_with_change(done, client.last_frame_captured_at(), Some(done));
         if !pacer.has_action_boundary() {
             *action_armed_at = None;
         }
@@ -2817,7 +2827,7 @@ fn step_frame_pacer(
                     pacer.note_attempt(now);
                     let _ = client.capture_once()?;
                     let done = Instant::now();
-                    pacer.note_sent(done, client.last_frame_captured_at());
+                    pacer.note_sent_with_change(done, client.last_frame_captured_at(), changed.then_some(done));
                     if !pacer.has_action_boundary() {
                         *action_armed_at = None;
                     }
@@ -3876,6 +3886,50 @@ mod tests {
             }),
             rx,
         )
+    }
+
+    #[test]
+    fn verification_ends_on_agent_final_transcript_error_idle_and_task_end() {
+        let parse = |ev_type: &str, data: Value| {
+            let line = json!({"type": ev_type, "id": "1", "ts": 1.0, "data": data}).to_string();
+            BrainEvent::parse(&line).expect("valid brain event")
+        };
+        assert!(should_end_verification(Some(&parse(
+            "error",
+            json!({"code": "e", "message": "m"})
+        ))));
+        assert!(should_end_verification(Some(&parse(
+            "live.transcript",
+            json!({"role": "agent", "text": "done", "final": true})
+        ))));
+        assert!(!should_end_verification(Some(&parse(
+            "live.transcript",
+            json!({"role": "agent", "text": "partial", "final": false})
+        ))));
+        assert!(!should_end_verification(Some(&parse(
+            "live.transcript",
+            json!({"role": "user", "text": "hi", "final": true})
+        ))));
+        assert!(should_end_verification(Some(&parse(
+            "computer.label.updated",
+            json!({"label": "Listening"})
+        ))));
+        assert!(should_end_verification(Some(&parse(
+            "computer.label.updated",
+            json!({"label": "Paused"})
+        ))));
+        assert!(!should_end_verification(Some(&parse(
+            "computer.label.updated",
+            json!({"label": "Working"})
+        ))));
+        assert!(should_end_verification(Some(&parse(
+            "task.updated",
+            json!({"task_id": "t1", "title": "t", "state": "done"})
+        ))));
+        assert!(!should_end_verification(Some(&parse(
+            "task.updated",
+            json!({"task_id": "t1", "title": "t", "state": "active"})
+        ))));
     }
 
     #[test]

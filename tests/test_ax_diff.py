@@ -373,3 +373,160 @@ def test_qwen_direct_http_compaction_resets_ax_diff_on_same_turn():
     assert "[AX snapshot (0..1000)]" in seen[0]
     assert "[AX: unchanged]" in seen[1]
     assert "[AX snapshot (0..1000)]" in seen[2]
+
+
+def test_windows_private_live_ax_elements_drive_incremental_ax_diff_with_dialog_layer():
+    """Windows Private Live `ax.elements` (uia::to_ax + privacy::element_table) drives QwenDirectLiveAgent AX diff."""
+
+    async def _run():
+        holder: list[Session | None] = [None]
+        s = Session(Config(stt="none"), _AXFakeWS(holder))
+        holder[0] = s
+        s.owner = True
+        s.owner_proof = "a" * 64
+        s.platform = "windows"
+        s.mode = "drive"
+        s.modes.update({"drive", "background"})
+        s.capture_mode = "app"
+        s.target_app = "Notepad"
+
+        adapter = _AXStubAdapter(
+            [
+                ("done initial\n", ""),
+                ("done unchanged\n", ""),
+                ("done updated\n", ""),
+                ("done after hold\n", ""),
+            ]
+        )
+        agent = QwenDirectLiveAgent(
+            s, "raixis:qwen3.8-omni-flash-realtime", adapter=adapter, max_steps=2, heartbeat_s=0.15
+        )
+        s.live = agent
+        await agent.start()
+
+        # Frame 1: exact Windows client `ax.elements` wire schema (lowercase roles, enabled omitted when true,
+        # `dialog` string carried from UIA modal/IsDialog/#32770).
+        await _push_frame_and_table(
+            s,
+            1,
+            [
+                {
+                    "n": 1,
+                    "role": "field",
+                    "title": "Search",
+                    "value": "quarterly",
+                    "x": 100,
+                    "y": 50,
+                    "w": 200,
+                    "h": 30,
+                },
+                {
+                    "n": 2,
+                    "role": "button",
+                    "title": "Confirm Delete",
+                    "dialog": "Delete report? This cannot be undone.",
+                    "x": 400,
+                    "y": 200,
+                    "w": 120,
+                    "h": 40,
+                },
+                {
+                    "n": 3,
+                    "role": "button",
+                    "title": "Export",
+                    "enabled": False,
+                    "x": 600,
+                    "y": 50,
+                    "w": 100,
+                    "h": 40,
+                },
+            ],
+        )
+        await agent._run_utterance(None, "turn 1", text_input=True)
+
+        # Frame 2: Windows client sends `unchanged: True` for identical UIA tree -> `[AX: unchanged]`.
+        s.media(HEADER.pack(1, 2.0, 2) + _jpeg(1000, 500, color=(205, 205, 205)))
+        await s.receive(
+            json.dumps(
+                {
+                    "type": "media.frame.meta",
+                    "id": "m_2",
+                    "session": s.id,
+                    "ts": 2.0,
+                    "data": {"seq": 2, "width": 1000, "height": 500, "display": 1, "scale": 1},
+                }
+            )
+        )
+        await s.receive(
+            json.dumps(
+                {
+                    "type": "ax.elements",
+                    "id": "e_2",
+                    "session": s.id,
+                    "ts": 2.0,
+                    "data": {"table": "t_1", "frame_seq": 2, "frame": [1000, 500], "unchanged": True},
+                }
+            )
+        )
+        await agent._run_utterance(None, "turn 2", text_input=True)
+
+        # Frame 3: dialog closes and Export becomes enabled -> incremental diff (`-c1`, `~c3`).
+        await _push_frame_and_table(
+            s,
+            3,
+            [
+                {
+                    "n": 1,
+                    "role": "field",
+                    "title": "Search",
+                    "value": "quarterly",
+                    "x": 100,
+                    "y": 50,
+                    "w": 200,
+                    "h": 30,
+                },
+                {
+                    "n": 2,
+                    "role": "button",
+                    "title": "Export",
+                    "x": 600,
+                    "y": 50,
+                    "w": 100,
+                    "h": 40,
+                },
+            ],
+        )
+        await agent._run_utterance(None, "turn 3", text_input=True)
+
+        # Frame 4 after hold/resume without new element table -> tables_from blocks stale table 3.
+        await s.receive(
+            json.dumps(
+                {
+                    "type": "client.state",
+                    "id": "h1",
+                    "session": s.id,
+                    "ts": 3.5,
+                    "data": {"frames_held": "secure_field"},
+                }
+            )
+        )
+        await s.receive(
+            json.dumps({"type": "client.state", "id": "h2", "session": s.id, "ts": 3.6, "data": {"frames_held": None}})
+        )
+        await _push_frame_and_table(s, 4, None, color=(150, 150, 150))
+        await agent._run_utterance(None, "turn 4", text_input=True)
+
+        await agent.close()
+        return adapter.seen_texts
+
+    seen = asyncio.run(_run())
+    assert "[AX snapshot (0..1000)]" in seen[0]
+    # Dialog button is tagged `(in dialog)` and prioritized as c1 ahead of non-dialog controls.
+    assert '+c1 button "Confirm Delete" (in dialog) @460,440' in seen[0]
+    assert '+c2 textfield "Search" = "quarterly" @200,130' in seen[0]
+    assert '+c3 button "Export" (disabled) @650,140' in seen[0]
+    assert "[AX: unchanged]" in seen[1]
+    assert "[AX diff (0..1000)]" in seen[2]
+    assert "-c1" in seen[2]
+    assert '~c3 button "Export" @650,140' in seen[2]
+    assert "[AX " not in seen[3]

@@ -2688,6 +2688,14 @@ impl<T: Transport> Client<T> {
             return Ok(json!({"via":via}));
         }
         let no_held_before = self.b.input.held().is_empty() && self.unreported_buttons.is_empty();
+        let mut drive_text_snapshot = if self.cfg.mode == Mode::Drive && no_held_before && !self.bound_type_active() {
+            match &line {
+                Line::Type { text } if !text.is_empty() => self.b.ax.snapshot_drive_focused_text(target),
+                _ => None,
+            }
+        } else {
+            None
+        };
         let outcome = if self.bound_type_active() {
             self.b
                 .input
@@ -2695,9 +2703,23 @@ impl<T: Transport> Client<T> {
         } else {
             self.b.input.post(&events, self.cfg.mode, target)
         };
-        let receipt = self
+        let mut receipt = self
             .finish_post(c, &events, outcome)
             .inspect(|_| self.note_posted_buttons(&events))?;
+        if let (Some(snap), Line::Type { text }) = (drive_text_snapshot.as_mut(), &line)
+            && crate::backend::verify_drive_type_readback(
+                text,
+                snap.as_mut(),
+                crate::backend::DRIVE_TYPE_READBACK_TIMEOUT,
+                crate::backend::DRIVE_TYPE_READBACK_STEP,
+                Instant::now,
+                std::thread::sleep,
+                || self.stopped || self.final_gate.stopped(),
+            )
+            && let Some(obj) = receipt.as_object_mut()
+        {
+            obj.insert("ax_result".into(), json!("insertion_verified"));
+        }
         if let (
             Some(target),
             true,
@@ -5738,5 +5760,150 @@ mod tests {
         assert_eq!(c.results_total(), total);
         assert_eq!(c.results.first().unwrap().cmd_id, "c25");
         assert_eq!(c.results.last().unwrap().cmd_id, format!("c{}", total - 1));
+    }
+
+    #[test]
+    fn drive_type_readback_verifies_insertion_respects_deadline_and_leaks_zero_plaintext() {
+        use crate::backend::{
+            DRIVE_TYPE_MAX_AX_CHARS, DriveFocusedText, did_ax_insert, normalize_ax_text, occurrence_count,
+            verify_drive_type_readback,
+        };
+        use std::cell::Cell;
+
+        assert_eq!(normalize_ax_text("a\r\nb\rc\u{00A0}d"), "a\nb\nc d");
+        assert_eq!(occurrence_count("ok", "ok ok ok"), 3);
+        assert!(did_ax_insert("hello", "", "hello"));
+        assert!(did_ax_insert("ok", "ok", "ok ok"));
+        assert!(!did_ax_insert("ok", "ok", "ok!"));
+        assert!(!did_ax_insert("hi", "hi", "hi"));
+
+        // #721 deadline check: slow first readback crossing deadline must NOT launch a second IPC read.
+        struct SlowSnapshot {
+            before: String,
+            reads: usize,
+            clock: std::rc::Rc<Cell<Instant>>,
+        }
+        impl DriveFocusedText for SlowSnapshot {
+            fn before(&self) -> &str {
+                &self.before
+            }
+            fn read_after(&mut self) -> Option<String> {
+                self.reads += 1;
+                // Simulate 80 ms slow UIA IPC (past 60 ms deadline).
+                self.clock.set(self.clock.get() + Duration::from_millis(80));
+                Some(self.before.clone())
+            }
+        }
+        let clock = std::rc::Rc::new(Cell::new(Instant::now()));
+        let mut slow = SlowSnapshot {
+            before: "draft".into(),
+            reads: 0,
+            clock: clock.clone(),
+        };
+        let verified = verify_drive_type_readback(
+            "abc",
+            &mut slow,
+            Duration::from_millis(60),
+            Duration::from_millis(15),
+            || clock.get(),
+            |d| clock.set(clock.get() + d),
+            || false,
+        );
+        assert!(!verified);
+        assert_eq!(slow.reads, 1, "must not start a second readback past deadline (#721)");
+
+        // Oversized document (> 32,768 UTF-16 chars) skips verification immediately without reading.
+        struct HugeSnapshot {
+            before: String,
+            reads: usize,
+        }
+        impl DriveFocusedText for HugeSnapshot {
+            fn before(&self) -> &str {
+                &self.before
+            }
+            fn read_after(&mut self) -> Option<String> {
+                self.reads += 1;
+                Some(format!("{}x", self.before))
+            }
+        }
+        let mut huge = HugeSnapshot {
+            before: "a".repeat(DRIVE_TYPE_MAX_AX_CHARS + 1),
+            reads: 0,
+        };
+        let t0 = Instant::now();
+        assert!(!verify_drive_type_readback(
+            "x",
+            &mut huge,
+            Duration::from_millis(60),
+            Duration::from_millis(15),
+            || t0,
+            |_| {},
+            || false,
+        ));
+        assert_eq!(huge.reads, 0);
+
+        // Session-level foreground Drive `type` returns content-free insertion_verified.
+        struct ScriptedDriveAx {
+            after_values: Vec<String>,
+        }
+        struct ScriptedSnap {
+            before: String,
+            afters: std::collections::VecDeque<String>,
+        }
+        impl DriveFocusedText for ScriptedSnap {
+            fn before(&self) -> &str {
+                &self.before
+            }
+            fn read_after(&mut self) -> Option<String> {
+                self.afters.pop_front()
+            }
+        }
+        impl crate::backend::Accessibility for ScriptedDriveAx {
+            fn tree(&mut self, _: TargetBinding, _: [f64; 4], _: [u32; 2]) -> Result<Vec<privacy::AxNode>, String> {
+                Ok(vec![])
+            }
+            fn act(&mut self, _: TargetBinding, _: &AxElement, _: &AxAction) -> Result<&'static str, String> {
+                Err("unused".into())
+            }
+            fn snapshot_drive_focused_text(&mut self, _: Option<TargetBinding>) -> Option<Box<dyn DriveFocusedText>> {
+                Some(Box::new(ScriptedSnap {
+                    before: "Hi ".into(),
+                    afters: self.after_values.clone().into(),
+                }))
+            }
+        }
+
+        let (mut backends, _) = fakes::backends(None);
+        backends.ax = Box::new(ScriptedDriveAx {
+            after_values: vec!["Hi ".into(), "Hi SecretDraft".into()],
+        });
+        let mut cfg = ClientConfig::new("stardive-windows/0.1");
+        cfg.mode = Mode::Drive;
+        cfg.platform = Some("windows".into());
+        let (end, mut peer) = mem_pair();
+        let mut client = Client::new(cfg, end, backends);
+        client.capture_once().unwrap();
+        drain(&mut peer);
+        peer.send_text(encode(
+            ev::COMMANDS,
+            Some("s1"),
+            1.0,
+            1,
+            &json!({"cmds": [{"cmd_id": "t1", "line": "type SecretDraft", "mode": "drive", "frame_seq": 1}]}),
+        ))
+        .unwrap();
+        client.pump(Duration::from_millis(50)).unwrap();
+        let sent = drain(&mut peer);
+        let serialized = serde_json::to_string(&sent).unwrap();
+        assert!(
+            !serialized.contains("SecretDraft"),
+            "plaintext must NEVER leak into CommandResult wire payload"
+        );
+        let res = client.results.last().expect("command result");
+        assert!(res.ok);
+        assert_eq!(
+            res.observed,
+            Some(json!({"via": "hid-events", "ax_result": "insertion_verified"}))
+        );
     }
 }
