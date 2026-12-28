@@ -1164,7 +1164,7 @@ impl WinCapture {
     /// with Z-order Funnel L1/L2 window awareness, single-pass WIC Q90 JPEG encode
     /// without altering full-surface gate/tile state.
     fn encode_roi(&mut self, img: Bgra, req: RoiEncodeRequest<'_>) -> Result<Frame, String> {
-        let ([x0, y0, cw, ch], crop_region) = frame::resolve_roi_pixel_bounds(
+        let ([x0, y0, cw, ch], crop_region) = frame::resolve_roi_with_focus(
             img.width,
             img.height,
             req.surface_region,
@@ -1216,11 +1216,14 @@ impl WinCapture {
     }
 }
 
+/// The requested normalized region and its optional focus travel together.
+type RoiSelection = ([u32; 4], Option<[u32; 2]>);
+
 struct RoiEncodeRequest<'a> {
     surface_region: [f64; 4],
     dpi: u32,
     owner: Option<TargetBinding>,
-    norm_region: [u32; 4],
+    norm_region: RoiSelection,
     max_edge: u32,
     visible_windows: &'a [frame::VisibleWindow],
     preferred_pid: Option<u32>,
@@ -1384,6 +1387,10 @@ impl Capture for WinCapture {
         true
     }
 
+    fn supports_frame_inspect_region_focus(&self) -> bool {
+        true
+    }
+
     fn take_last_crop_region(&mut self) -> Option<[f64; 4]> {
         self.last_crop_region.take()
     }
@@ -1399,7 +1406,7 @@ impl Capture for WinCapture {
             plan,
             opts.timed,
             opts.inspect_max_edge,
-            opts.inspect_region,
+            opts.inspect_region.map(|region| (region, opts.inspect_focus)),
             opts.idle_confirm,
         )
     }
@@ -1723,7 +1730,7 @@ impl WinCapture {
         plan: &CapturePlan,
         timed: bool,
         inspect_max_edge: Option<u32>,
-        inspect_region: Option<[u32; 4]>,
+        inspect_region: Option<RoiSelection>,
         idle_confirm: bool,
     ) -> Result<(Frame, FrameCaptureTime), String> {
         self.last_crop_region = None;
@@ -1792,7 +1799,7 @@ impl WinCapture {
         plan: &CapturePlan,
         grab_started: Instant,
         inspect_max_edge: Option<u32>,
-        inspect_region: Option<[u32; 4]>,
+        inspect_region: Option<RoiSelection>,
         idle_confirm: bool,
     ) -> Result<(Frame, FrameCaptureTime, Option<PendingRecheck>), String> {
         let dpi = self.display_dpi(display);

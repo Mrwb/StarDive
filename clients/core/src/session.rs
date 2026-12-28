@@ -346,8 +346,10 @@ pub struct Client<T: Transport> {
     pending_inspect_max_edge: Option<u32>,
     /// Optional normalized `[x, y, w, h]` sub-region paired with `pending_inspect_max_edge`.
     pending_inspect_region: Option<[u32; 4]>,
+    pending_inspect_focus: Option<[u32; 2]>,
     /// Region popped by `take_pending_inspect` for the immediate `capture_inspect` call.
     active_inspect_region: Option<[u32; 4]>,
+    active_inspect_focus: Option<[u32; 2]>,
     /// True when the most recent `capture_inspect` call emitted a cropped native ROI frame
     /// (read-only evidence that must not clear full-surface pacer pending state).
     last_inspect_was_roi: bool,
@@ -407,7 +409,9 @@ impl<T: Transport> Client<T> {
             pointer_serial: 0,
             pending_inspect_max_edge: None,
             pending_inspect_region: None,
+            pending_inspect_focus: None,
             active_inspect_region: None,
+            active_inspect_focus: None,
             last_inspect_was_roi: false,
         }
     }
@@ -538,8 +542,8 @@ impl<T: Transport> Client<T> {
 
     fn clear_pending_inspect(&mut self) {
         self.pending_inspect_max_edge = None;
-        self.pending_inspect_region = None;
-        self.active_inspect_region = None;
+        (self.pending_inspect_region, self.pending_inspect_focus) = (None, None);
+        (self.active_inspect_region, self.active_inspect_focus) = (None, None);
     }
 
     /// True when the last `capture_inspect` call emitted a cropped ROI frame rather
@@ -550,7 +554,8 @@ impl<T: Transport> Client<T> {
 
     /// Take any coalesced `frame.request(max_edge[, region])` waiting for immediate capture.
     pub fn take_pending_inspect(&mut self) -> Option<u32> {
-        self.active_inspect_region = self.pending_inspect_region.take();
+        (self.active_inspect_region, self.active_inspect_focus) =
+            (self.pending_inspect_region.take(), self.pending_inspect_focus.take());
         self.pending_inspect_max_edge.take()
     }
 
@@ -712,6 +717,9 @@ impl<T: Transport> Client<T> {
             capabilities.push("frame.inspect".into());
             if self.b.capture.supports_frame_inspect_region() {
                 capabilities.push("frame.inspect.region".into());
+                if self.b.capture.supports_frame_inspect_region_focus() {
+                    capabilities.push("frame.inspect.region.focus".into());
+                }
             }
         }
         if self.cfg.platform.as_deref() == Some("windows")
@@ -1107,6 +1115,7 @@ impl<T: Transport> Client<T> {
         self.seed_live = false;
         self.hosted_qwen_text = false;
         self.raixis_qwen_live = false;
+        self.clear_pending_inspect();
         self.reset_private_state();
         self.send(ev::LIVE_STOP, &json!({}))
     }
@@ -1151,13 +1160,13 @@ impl<T: Transport> Client<T> {
     /// Capture and send one frame if the scope allows it, then the target's
     /// element table (Private mode). Returns whether a frame was sent.
     pub fn capture_once(&mut self) -> Result<bool, String> {
-        self.capture_once_with(None, None, false)
+        self.capture_once_with(None, None, None, false)
     }
 
     /// Capture and send one confirmed-unchanged post-action fallback frame
     /// after the idle confirmation window elapsed with zero new OS frames.
     pub fn capture_idle_confirm(&mut self) -> Result<bool, String> {
-        self.capture_once_with(None, None, true)
+        self.capture_once_with(None, None, None, true)
     }
 
     /// Capture and send one on-demand high-resolution inspect frame capped at up
@@ -1165,20 +1174,21 @@ impl<T: Transport> Client<T> {
     /// queued by `take_pending_inspect`). Never posts input and never widens
     /// the sharing scope.
     pub fn capture_inspect(&mut self, max_edge: u32) -> Result<bool, String> {
-        let region = self.active_inspect_region.take();
-        self.capture_once_with(Some(max_edge.clamp(1280, 4096)), region, false)
+        let (region, focus) = (self.active_inspect_region.take(), self.active_inspect_focus.take());
+        self.capture_once_with(Some(max_edge.clamp(1280, 4096)), region, focus, false)
     }
 
     /// Capture and send one on-demand native ROI sub-region inspect frame.
     pub fn capture_inspect_region(&mut self, max_edge: u32, region: [u32; 4]) -> Result<bool, String> {
-        self.active_inspect_region = None;
-        self.capture_once_with(Some(max_edge.clamp(1280, 4096)), Some(region), false)
+        (self.active_inspect_region, self.active_inspect_focus) = (None, None);
+        self.capture_once_with(Some(max_edge.clamp(1280, 4096)), Some(region), None, false)
     }
 
     fn capture_once_with(
         &mut self,
         inspect_max_edge: Option<u32>,
         inspect_region: Option<[u32; 4]>,
+        inspect_focus: Option<[u32; 2]>,
         idle_confirm: bool,
     ) -> Result<bool, String> {
         self.last_inspect_was_roi = false;
@@ -1261,6 +1271,7 @@ impl<T: Transport> Client<T> {
                 timed,
                 inspect_max_edge,
                 inspect_region,
+                inspect_focus,
                 idle_confirm,
             },
         );
@@ -1800,34 +1811,34 @@ impl<T: Transport> Client<T> {
                     && self.b.capture.supports_frame_inspect()
                     && (1280..=4096).contains(&req.max_edge)
                 {
-                    let valid_region = match req.region {
-                        None => Some(None),
-                        Some([rx, ry, rw, rh])
+                    match (req.region, req.focus) {
+                        (Some([x, y, w, h]), focus)
                             if self.b.capture.supports_frame_inspect_region()
-                                && rx < 1000
-                                && ry < 1000
-                                && (1..=1000).contains(&rw)
-                                && (1..=1000).contains(&rh) =>
+                                && x < 1000
+                                && y < 1000
+                                && (1..=1000).contains(&w)
+                                && (1..=1000).contains(&h)
+                                && focus.is_none_or(|[fx, fy]| {
+                                    self.b.capture.supports_frame_inspect_region_focus()
+                                        && (x..=(x + w).min(1000)).contains(&fx)
+                                        && (y..=(y + h).min(1000)).contains(&fy)
+                                }) =>
                         {
-                            Some(Some([rx, ry, rw, rh]))
-                        }
-                        Some(_) => None,
-                    };
-                    if let Some(region) = valid_region {
-                        if region.is_some() {
                             self.pending_inspect_max_edge = Some(req.max_edge);
-                            self.pending_inspect_region = region;
-                        } else {
-                            // Newer full-surface inspect request supersedes any queued ROI request.
+                            (self.pending_inspect_region, self.pending_inspect_focus) = (req.region, focus);
+                        }
+                        (None, None) => {
+                            // A full-surface request supersedes a queued ROI and its focus.
                             let prev_full_edge = if self.pending_inspect_region.is_none() {
                                 self.pending_inspect_max_edge
                             } else {
                                 None
                             };
-                            self.pending_inspect_region = None;
+                            (self.pending_inspect_region, self.pending_inspect_focus) = (None, None);
                             self.pending_inspect_max_edge =
                                 Some(prev_full_edge.map_or(req.max_edge, |prev| prev.max(req.max_edge)));
                         }
+                        _ => {}
                     }
                 }
             }
