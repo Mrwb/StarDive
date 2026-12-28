@@ -3472,13 +3472,13 @@ class Brain:
         p = await _judge(frame, state)
         threshold = self.cfg.early_done_threshold
         need = max(threshold if threshold is not None else self.cfg.done_threshold, self.cfg.done_threshold)
-        if (p is None or p < need) and not self._stopping() and not self._frames_held_now():
+        if (p is None or p < need) and not self._stopping() and not self._frames_held_now() and not self._app_check():
             latest = self.ring.newest()
             if latest is not None and latest.seq > frame.seq and latest.jpeg != frame.jpeg:
                 if self._observing:
                     self._last_check_seq = latest.seq
                 latest_state = await self._app_state(latest, wait_s=self._app_state_wait_s)
-                if not self._stopping() and not self._frames_held_now():
+                if not self._stopping() and not self._frames_held_now() and not self._app_check():
                     rechecked = await _judge(latest, latest_state)
                     if rechecked is not None:
                         p = rechecked
@@ -3501,6 +3501,9 @@ class Brain:
             return None
 
         async def _judge(target_frame: Frame) -> float | None:
+            app_state = await self._app_state(target_frame)
+            if self._stopping() or self._frames_held_now():
+                return None
             answers = await self._decide(
                 [dq.step_done()],
                 text=(
@@ -3508,7 +3511,7 @@ class Brain:
                     if self._navigation
                     else f"Task: {self.task}\nExpected effect: {summary}"
                 )
-                + await self._app_state(target_frame),
+                + app_state,
                 images=[target_frame],
             )
             if not answers or answers[0].probability is None:
@@ -3518,7 +3521,12 @@ class Brain:
             return score
 
         p = await _judge(frame)
-        if (p is None or p < self.cfg.done_threshold) and not self._stopping() and not self._frames_held_now():
+        if (
+            (p is None or p < self.cfg.done_threshold)
+            and not self._stopping()
+            and not self._frames_held_now()
+            and not self._app_check()
+        ):
             latest = self.ring.newest()
             if latest is not None and latest.seq > frame.seq and latest.jpeg != frame.jpeg:
                 rechecked = await _judge(latest)

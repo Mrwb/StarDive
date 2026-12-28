@@ -174,15 +174,22 @@ struct VerificationLifecycleTests {
 
         let geom = DisplayGeometry(id: 7, x: 0, y: 0, widthPt: 1280, heightPt: 800, scale: 1)
         let now = s.clock.now()
-        // Seq 1 captured 2.2s ago (> 1.5s staleMs).
+        // Seq 1 captured 2.2s ago (> 1.5s staleMs); capture stalled -> MUST fail closed!
         s.recordFrame(CapturedFrame(
             jpeg: Data([0xFF, 0xD8]), seq: 1, ts: now - 2.2, width: 1280, height: 800,
             display: geom, changedRect: nil, captured: now - 2.2, lumaGrid: Self.uniformGrid()
         ))
-        // Unrelated top-left corner changed 1.7s ago while click target (640, 400) is untouched.
+        let stalledClick = try await send([
+            "cmd_id": "c_stalled", "line": "click 640 400", "mode": "drive", "frame_seq": 1,
+            "target": ["x": 640, "y": 400, "display": 7],
+        ], to: s)
+        #expect(!stalledClick.ok && stalledClick.error == "stale_target",
+                "Stalled capture with no recent heartbeat must fail closed")
+
+        // Unrelated top-left corner changed 0.4s ago (live capture!) while click target (640, 400) is untouched.
         s.recordFrame(CapturedFrame(
-            jpeg: Data([0xFF, 0xD8]), seq: 2, ts: now - 1.7, width: 1280, height: 800,
-            display: geom, changedRect: [0, 0, 40, 40], captured: now - 1.7, lumaGrid: Self.gridWithCornerPatch()
+            jpeg: Data([0xFF, 0xD8]), seq: 2, ts: now - 0.4, width: 1280, height: 800,
+            display: geom, changedRect: [0, 0, 40, 40], captured: now - 0.4, lumaGrid: Self.gridWithCornerPatch()
         ))
         // Model replies now (> 1.5s after seq 1). Target patch is unchanged -> MUST succeed.
         let okClick = try await send([
@@ -212,7 +219,7 @@ struct VerificationLifecycleTests {
         #expect(pacer.onSample(changed: true, now: 0.0, lastSent: -1, heartbeat: 1.0, captured: 0.0, afterHold: false) == .sendNow)
 
         // Action finishes at t=1.00 -> enter verification phase.
-        _ = pacer.noteBoundary(after: 1.00, allowUnchanged: true)
+        _ = pacer.noteBoundary(after: 1.00, allowUnchanged: true, armVerification: true)
 
         // Quiet unchanged frame at t=1.05 proves liveness after action.
         #expect(pacer.onSample(changed: false, now: 1.05, lastSent: 0.0, heartbeat: 1.0, captured: 1.05, afterHold: false) == .sendNow)
@@ -246,7 +253,7 @@ struct VerificationLifecycleTests {
         try #require(box.frames.count == 1)
 
         // Action posted at t=1.00; quiet boundary snapshot fires at t=1.15.
-        c.noteStarDiveBoundary(after: 1.00, allowUnchanged: true)
+        c.noteStarDiveBoundary(after: 1.00, allowUnchanged: true, armVerification: true)
         c.queue.sync {
             now = 1.15
             c.flushActionBoundary()
@@ -402,5 +409,102 @@ struct VerificationLifecycleTests {
         #expect(outC.ok)
         #expect(outC.observed["ax_result"] == nil)
         #expect(readsC == 1 && sleepsC == 0, "Wall-clock budget must stop slow AX reads after a single attempt")
+    }
+
+    @Test("FramePacer verification boundary does not arm for fence/replan frames and auto-expires after verificationWindow")
+    func verificationBoundaryRespectsArmFlagAndAutoExpires() {
+        var pacer = FramePacer(minInterval: 0.25)
+        pacer.verificationWindow = 2.0
+        #expect(pacer.onSample(changed: true, now: 0.0, lastSent: -1, heartbeat: 1.0, captured: 0.0, afterHold: false) == .sendNow)
+
+        // Interrupt fence or replan boundary (`armVerification: false`) must NOT arm verificationBoundary.
+        _ = pacer.noteBoundary(after: 1.0, allowUnchanged: true, armVerification: false)
+        #expect(!pacer.hasVerificationBoundary)
+        #expect(pacer.onSample(changed: false, now: 1.05, lastSent: 0.0, heartbeat: 1.0, captured: 1.05, afterHold: false) == .sendNow)
+        let deferred = pacer.onSample(changed: true, now: 1.10, lastSent: 1.05, lastAttempt: 1.05, heartbeat: 1.0, captured: 1.10, afterHold: false)
+        if case .deferUntil = deferred {} else {
+            Issue.record("Fence boundary without armVerification must stay on 250ms cruise pacing, got \(deferred)")
+        }
+
+        // Real action arms verification, which auto-expires after verificationWindow (2.0s).
+        _ = pacer.noteBoundary(after: 2.0, allowUnchanged: true, armVerification: true)
+        #expect(pacer.hasVerificationBoundary)
+        #expect(pacer.onSample(changed: false, now: 2.05, lastSent: 1.05, heartbeat: 1.0, captured: 2.05, afterHold: false) == .sendNow)
+        #expect(pacer.hasVerificationBoundary)
+        // Past 2.05 + 2.0 = 4.05 -> auto-expired back to cruise pacing.
+        let afterExpiry = pacer.onSample(changed: true, now: 4.20, lastSent: 4.15, lastAttempt: 4.15, heartbeat: 1.0, captured: 4.20, afterHold: false)
+        #expect(!pacer.hasVerificationBoundary)
+        if case .deferUntil = afterExpiry {} else {
+            Issue.record("Expired verificationBoundary must revert to 250ms cruise pacing, got \(afterExpiry)")
+        }
+    }
+
+    @Test("Foreground drive AX readback refuses secure input and large documents without touching readAfter")
+    func driveTypeRespectsSecureInputAndLargeDocumentCap() {
+        // 1. Secure input active before typing -> readDriveFocusedText is never called.
+        let manualSec = ManualClock()
+        let eSec = Executor(mode: .drive, poster: RecordingPoster(), clock: manualSec.clock)
+        eSec.frontmostPID = { 42 }
+        eSec.isSecureInputEnabled = { true }
+        var readInvoked = false
+        eSec.readDriveFocusedText = { _ in
+            readInvoked = true
+            return .init(before: "", readAfter: { "secret" })
+        }
+        let outSec = eSec.execute(CommandParser.parse(#"type "abc""#)!.command!, mapping: nil)
+        #expect(!outSec.ok && outSec.observed["reason"] == "secure_input_active")
+        #expect(!readInvoked, "Must never invoke AX value readback while Secure Event Input is enabled")
+
+        // 2. Large document (> driveTypeMaxAXChars) skips post-type readback immediately.
+        let manualBig = ManualClock()
+        let eBig = Executor(mode: .drive, poster: RecordingPoster(), clock: manualBig.clock)
+        eBig.frontmostPID = { 42 }
+        var afterCalled = false
+        let huge = String(repeating: "a", count: Executor.driveTypeMaxAXChars + 10)
+        eBig.readDriveFocusedText = { _ in
+            .init(before: huge, readAfter: {
+                afterCalled = true
+                return huge + "x"
+            })
+        }
+        let outBig = eBig.execute(CommandParser.parse(#"type "x""#)!.command!, mapping: nil)
+        #expect(outBig.ok)
+        #expect(outBig.observed["ax_result"] == nil)
+        #expect(!afterCalled, "Documents over driveTypeMaxAXChars must bypass readAfter polling")
+    }
+
+    @Test("Executor still enforces afterClickMaxAgeMs cap on click-to-type bindings")
+    func afterClickBindingHonorsMaxAgeCap() {
+        let manual = ManualClock()
+        let e = Executor(mode: .background, poster: RecordingPoster(), clock: manual.clock)
+        let target = ProcessIdentity(pid: 42, startSec: 1, startUsec: 0)
+        e.lastPID = 42
+        e.processIdentity = { _ in target }
+        e.targetAlive = { $0 == target }
+        e.screenClickProcess = { _ in target }
+        e.preferAX = true
+        e.pixelHit = { pid, _ in
+            Executor.PixelHit(pid: pid, frame: CGRect(x: 100, y: 100, width: 100, height: 30),
+                              enabled: true, insert: { _, _ in ExecOutcome(ok: true, via: "ax-insert") }, press: nil)
+        }
+        let mapping = Mapping(shotW: 1280, shotH: 800, display: Self.display)
+        let clickOut = e.execute(CommandParser.parse("click 150 115")!.command!, mapping: mapping,
+                                 commandID: "c1", reviewedProcess: target)
+        #expect(clickOut.ok && clickOut.observed["text_target"] == "bound")
+
+        // Advance past default 5000ms Seed cap -> must fail focus_unverified.
+        manual.advance(seconds: 6.0)
+        let expiredOut = e.execute(CommandParser.parse(#"type "hi""#)!.command!, mapping: mapping,
+                                   commandID: "c2", afterClick: "c1", afterClickMaxAgeMs: 5000)
+        #expect(!expiredOut.ok && expiredOut.error == "focus_unverified")
+
+        // A live non-Seed binding within its 15_000ms cap still succeeds when clicked fresh.
+        let clickOut2 = e.execute(CommandParser.parse("click 150 115")!.command!, mapping: mapping,
+                                  commandID: "c3", reviewedProcess: target)
+        #expect(clickOut2.ok && clickOut2.observed["text_target"] == "bound")
+        manual.advance(seconds: 6.0)
+        let liveOut = e.execute(CommandParser.parse(#"type "hi""#)!.command!, mapping: mapping,
+                                commandID: "c4", afterClick: "c3", afterClickMaxAgeMs: 15_000)
+        #expect(liveOut.ok && liveOut.via == "ax-insert")
     }
 }

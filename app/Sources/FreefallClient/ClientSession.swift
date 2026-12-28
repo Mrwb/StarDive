@@ -2428,6 +2428,7 @@ public final class ClientSession {
                     }
                 }
                 if e.code == "insert" || e.code == "bad_event" { insertPending = false }  // that Insert will not come down
+                capturer?.endStarDiveVerification()
                 // A plain line that fits; the app puts the whole reason in the answer card.
                 if overlay?.model.confirm == nil {
                     overlay?.model.showError(CompanionNotice.error(code: e.code, message: e.message).short)
@@ -2865,6 +2866,15 @@ public final class ClientSession {
         return entries[index].effectiveTs
     }
 
+    private static func liveNoScreenChange(since seq: UInt32, history: FrameHistory) -> Bool {
+        let entries = history.entries
+        guard let first = entries.firstIndex(where: { $0.seq == seq }) else { return false }
+        for index in entries.indices.dropFirst(first + 1) {
+            guard let rect = entries[index].changedRect, rect.isEmpty else { return false }
+        }
+        return true
+    }
+
     private static func liveTargetsUnchanged(_ command: Command, since seq: UInt32,
                                              mapping: Mapping, history: FrameHistory, afterMove: Bool) -> Bool {
         guard let point = command.point else { return false }
@@ -3056,6 +3066,7 @@ public final class ClientSession {
                 }
             }
         } else { windowCheck = nil }
+        let captureAlive = history.latest.map { clock.ms(since: $0.effectiveTs) <= history.staleMs } ?? false
         let needsView = command.isMutating || command.point != nil || command.isShow
         if let selected = config.linkedDisplays, needsView {
             guard let original, let seq = cmd.frame_seq, original == latest, framesHeld == nil,
@@ -3064,9 +3075,10 @@ public final class ClientSession {
                   let verified = verifiedTime(seq),
                   seedActions
                       ? clock.ms(since: verified) <= history.staleMs
-                      : (command.point != nil
-                          ? Self.liveTargetsUnchanged(command, since: seq, mapping: original, history: history, afterMove: false)
-                          : (clock.ms(since: verified) <= history.staleMs || !history.isStale(seq: seq, now: clock.now(), point: nil))) else {
+                      : (clock.ms(since: verified) <= history.staleMs
+                          || (captureAlive && (command.point != nil
+                              ? Self.liveTargetsUnchanged(command, since: seq, mapping: original, history: history, afterMove: false)
+                              : Self.liveNoScreenChange(since: seq, history: history)))) else {
                 finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
                 return
             }
@@ -3108,12 +3120,16 @@ public final class ClientSession {
             folder = entry
         } else { folder = nil; scoped = nil }
         let requireSharedSurfaceGuard: Bool
+        let afterClickMaxAgeMs: Double = seedActions ? 5000 : 15_000
         if let prior = cmd.after_click {
             guard case .type = command, seedActions || directReview, backend.mode == .background,
                   prior == reports.command, framesHeld == nil, let original, original.display == latest?.display,
                   let seq = cmd.frame_seq, invalidThrough.map({ seq > $0 }) ?? true,
                   let base = history.entries.first(where: { $0.seq == seq }),
-                  !seedActions || clock.ms(since: base.effectiveTs) <= history.staleMs else {
+                  seedActions
+                      ? clock.ms(since: base.effectiveTs) <= history.staleMs
+                      : (clock.ms(since: base.effectiveTs) <= history.staleMs
+                          || (captureAlive && clock.ms(since: base.effectiveTs) <= afterClickMaxAgeMs)) else {
                 finish(cmd, ExecOutcome(ok: false, error: "focus_unverified", via: "none"))
                 return
             }
@@ -3127,7 +3143,8 @@ public final class ClientSession {
                   let verified = verifiedTime(seq),
                   seedActions
                       ? clock.ms(since: verified) <= history.staleMs
-                      : Self.liveTargetsUnchanged(command, since: seq, mapping: original, history: history, afterMove: false) else {
+                      : (clock.ms(since: verified) <= history.staleMs
+                          || (captureAlive && Self.liveTargetsUnchanged(command, since: seq, mapping: original, history: history, afterMove: false))) else {
                 finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
                 return
             }
@@ -3575,6 +3592,7 @@ public final class ClientSession {
                 } else {
                     out = backend.execute(command, mapping: mapping, directPixels: directPixels,
                                       commandID: liveID, afterClick: cmd.after_click,
+                                      afterClickMaxAgeMs: afterClickMaxAgeMs,
                                       folder: folder, reviewedProcess: owner, singleWindow: windowCheck,
                                       frameRecipient: frameRecipient,
                                       preDispatchCheck: preDispatchCheck)
@@ -3694,7 +3712,8 @@ public final class ClientSession {
         if stardiveSamplingActive {
             let after: Double? = realAction ? (out.postedAt ?? clock.now())
                 : (needsReplanFrame ? clock.now() : nil)
-            capturer?.noteStarDiveBoundary(after: after, allowUnchanged: realAction || needsReplanFrame)
+            capturer?.noteStarDiveBoundary(after: after, allowUnchanged: realAction || needsReplanFrame,
+                                           armVerification: realAction)
         } else if needsDirectReview(cmd), realAction || needsReplanFrame {
             let after = realAction ? (out.postedAt ?? clock.now()) : clock.now()
             capturer?.noteStarDiveBoundary(after: after, allowUnchanged: true, allowOutsideStarDive: true)

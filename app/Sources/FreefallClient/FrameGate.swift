@@ -131,12 +131,18 @@ public struct FramePacer: Sendable {
     /// Minimum spacing between successive changed frames during post-action
     /// verification so multi-stage UI transitions upload immediately without
     /// waiting for cruise `minInterval` (250 ms) while still capping burst rate.
-    public var verificationMinInterval: Double = 0.05
+    /// Kept above backend settle-step (45 ms) so continuous spinners do not
+    /// stretch post-action settle drain to its full cap.
+    public var verificationMinInterval: Double = 0.06
+    /// Maximum duration (seconds) post-action verification stays armed before
+    /// auto-expiring back to cruise pacing if a turn stalls or disconnects.
+    public var verificationWindow: Double = 3.5
     private var changeBoundary: Boundary?
     private var actionBoundary: Boundary?
     /// Armed when a real action completes and kept active across unchanged quiet
     /// proof frames so the real UI repaint immediately emits `.sendNow`.
     private var verificationBoundary: Boundary?
+    private var verificationExpiresAt: Double?
     private var lastVerificationChangeAt: Double = -1
     public private(set) var hasPending = false
     public var hasActionBoundary: Bool { actionBoundary != nil }
@@ -153,24 +159,29 @@ public struct FramePacer: Sendable {
     /// Arm post-action verification change capture without requesting a quiet fallback frame.
     public mutating func noteVerification(after: Double?) {
         verificationBoundary = Boundary(after: Self.later(verificationBoundary?.after, after))
+        verificationExpiresAt = nil
         lastVerificationChangeAt = -1
     }
 
     /// Exit post-action verification mode (new action started, stopped, or returned to idle).
     public mutating func endVerification() {
         verificationBoundary = nil
+        verificationExpiresAt = nil
         lastVerificationChangeAt = -1
     }
 
     /// Record an action or voice/user boundary. Returns true when an already
     /// pending changed intent satisfies the boundary and should flush now.
     public mutating func noteBoundary(after: Double? = nil, allowUnchanged: Bool = false,
+                                      armVerification: Bool = false,
                                       pendingCaptured: Double? = nil) -> Bool {
         let incoming = Boundary(after: after)
         // A pending recapture is not a delivered frame. Its change may
         // disappear before the snapshot, but we still owe the action a frame.
         if allowUnchanged {
             actionBoundary = Boundary(after: Self.later(actionBoundary?.after, after))
+        }
+        if armVerification {
             noteVerification(after: after)
         }
         if hasPending, incoming.satisfied(by: pendingCaptured) {
@@ -191,9 +202,17 @@ public struct FramePacer: Sendable {
             changeBoundary = nil
             actionBoundary = nil
             verificationBoundary = nil
+            verificationExpiresAt = nil
             lastVerificationChangeAt = -1
             hasPending = false
             return .sendNow
+        }
+        if verificationBoundary != nil {
+            if let expires = verificationExpiresAt {
+                if now >= expires { endVerification() }
+            } else {
+                verificationExpiresAt = now + max(0, verificationWindow)
+            }
         }
         let hitAction = actionBoundary?.satisfied(by: captured) == true
         let hitChange = changed && (changeBoundary?.satisfied(by: captured) == true)

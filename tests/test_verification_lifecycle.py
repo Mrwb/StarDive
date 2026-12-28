@@ -148,7 +148,10 @@ def test_open_app_slow_launch_over_1_5s_does_not_falsely_emit_effect_unknown(mon
         def on_command(ws, session, cmd):
             at = session.clock.now()
             observed = {"via": "workspace", "open": "app", "opened_app": "Safari", "opened_bundle": "com.apple.Safari"}
-            session.resolve(cmd["cmd_id"], {"ok": True, "at": at, "observed": observed})
+            session.resolve(
+                cmd["cmd_id"],
+                {"cmd_id": cmd["cmd_id"], "ok": True, "at": at, "observed": observed},
+            )
             loop.call_later(0.15, lambda: _push_frame(session, 2, 640, 400, desktop, ts=at + 0.15))
             loop.call_later(
                 1.70, lambda: session.state.update(frontmost_app="Safari", frontmost_bundle="com.apple.Safari")
@@ -299,7 +302,10 @@ def test_drive_type_with_client_ax_readback_verifies_field_value(monkeypatch, tm
         def on_command(ws, session, cmd):
             at = session.clock.now()
             observed = {"via": "hid-events", "ax_result": "insertion_verified"}
-            session.resolve(cmd["cmd_id"], {"ok": True, "at": at, "observed": observed})
+            session.resolve(
+                cmd["cmd_id"],
+                {"cmd_id": cmd["cmd_id"], "ok": True, "at": at, "observed": observed},
+            )
             loop.call_later(0.02, lambda: _push_frame(session, 2, 640, 400, typed, ts=at + 0.02))
 
         holder = []
@@ -422,5 +428,180 @@ def test_drive_type_without_ax_or_visual_change_still_warns_unverified(monkeypat
             await agent.close()
         rows = [json.loads(line) for line in agent.flywheel.trajectory_path.read_text().splitlines()]
         assert [r["payload"]["status"] for r in rows if r["kind"] == "turn_end"] == ["unknown"]
+
+    asyncio.run(run())
+
+
+def test_drive_type_sticky_unverified_latch_clears_after_ax_verified_retry(monkeypatch, tmp_path):
+    """If an earlier `type` had no visual change, a subsequent AX-verified `type` clears `unverified_typing`."""
+    import json
+
+    brain_host.as_brain_host(monkeypatch, "macos")
+    base = _jpeg(640, 400, (240, 240, 240))
+    clicked = _jpeg(640, 400, (180, 200, 220))
+    typed = _jpeg(640, 400, (40, 120, 220))
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        step = [0]
+
+        def on_command(ws, session, cmd):
+            step[0] += 1
+            at = session.clock.now()
+            if step[0] == 1:
+                # First type had no visual change (box wasn't focused yet).
+                session.resolve(cmd["cmd_id"], {"ok": True, "at": at, "observed": {"via": "hid-events"}})
+                loop.call_later(0.02, lambda: _push_frame(session, 2, 640, 400, base, ts=at + 0.02))
+            elif step[0] == 2:
+                # Click focuses the input box.
+                session.resolve(cmd["cmd_id"], {"ok": True, "at": at, "observed": {"via": "hid-events"}})
+                loop.call_later(0.02, lambda: _push_frame(session, 3, 640, 400, clicked, ts=at + 0.02))
+            else:
+                # Retry type succeeds with real AX insertion proof!
+                session.resolve(
+                    cmd["cmd_id"],
+                    {"ok": True, "at": at, "observed": {"via": "hid-events", "ax_result": "insertion_verified"}},
+                )
+                loop.call_later(0.02, lambda: _push_frame(session, 4, 640, 400, typed, ts=at + 0.02))
+
+        holder = []
+        ws = _FakeMacWS(holder, on_command=on_command)
+        session = _make_mac_session(ws)
+        session.mode = "drive"
+        holder.append(session)
+        adapter = _ScriptedAdapter(["type 早上好\n", "click 500 500\n", "type 早上好\n", "done 已输入早上好\n"])
+        agent = session.live = QwenDirectLiveAgent(session, adapter=adapter, heartbeat_s=0.1, flywheel_dir=tmp_path)
+        try:
+            _push_frame(session, 1, 640, 400, base)
+            await agent._run_utterance(None, "输入早上好", text_input=True)
+            assert [a["text"] for a in ws.answers] == ["已输入早上好"]
+        finally:
+            await agent.close()
+        rows = [json.loads(line) for line in agent.flywheel.trajectory_path.read_text().splitlines()]
+        assert [r["payload"]["status"] for r in rows if r["kind"] == "turn_end"] == ["done"]
+
+    asyncio.run(run())
+
+
+def test_background_mode_type_without_ax_still_warns_even_on_changed_frame(monkeypatch, tmp_path):
+    """Safety guard: `background` mode `type` without AX readback MUST still warn even when screen pixels change."""
+    import json
+
+    brain_host.as_brain_host(monkeypatch, "macos")
+    base = _jpeg(640, 400, (240, 240, 240))
+    changed = _jpeg(640, 400, (40, 120, 220))
+
+    async def run():
+        loop = asyncio.get_running_loop()
+
+        def on_command(ws, session, cmd):
+            at = session.clock.now()
+            session.resolve(cmd["cmd_id"], {"ok": True, "at": at, "observed": {"via": "pid-events"}})
+            loop.call_later(0.02, lambda: _push_frame(session, 2, 640, 400, changed, ts=at + 0.02))
+
+        holder = []
+        ws = _FakeMacWS(holder, on_command=on_command)
+        session = _make_mac_session(ws)
+        session.mode = "background"
+        holder.append(session)
+        adapter = _ScriptedAdapter(["type 早上好\n", "done 已输入\n"])
+        agent = session.live = QwenDirectLiveAgent(session, adapter=adapter, heartbeat_s=0.5, flywheel_dir=tmp_path)
+        try:
+            _push_frame(session, 1, 640, 400, base)
+            await agent._run_utterance(None, "后台输入", text_input=True)
+            assert [a["text"] for a in ws.answers] == ["未能核实文字是否写入目标输入框。\n模型回复「已输入」"]
+        finally:
+            await agent.close()
+        rows = [json.loads(line) for line in agent.flywheel.trajectory_path.read_text().splitlines()]
+        assert [r["payload"]["status"] for r in rows if r["kind"] == "turn_end"] == ["unknown"]
+
+    asyncio.run(run())
+
+
+def test_windows_open_slow_launch_over_1_5s_passes_extended_budget_to_verify(monkeypatch):
+    """Windows `open` taking 1.65s (> 1.5s heartbeat_s) must pass `open_obs_s` (4.0s) into `_verify_windows_open`."""
+    from unittest.mock import Mock
+
+    from freefall.server import windows_click, windows_ui
+
+    brain_host.as_brain_host(monkeypatch, "windows")
+    monkeypatch.setattr(windows_ui, "send", Mock())
+    monkeypatch.setattr(windows_click, "foreground", lambda point=None: (100, 4242, 0, 0, 640, 400))
+    desktop = _jpeg(640, 400, (240, 240, 240))
+    notepad = _jpeg(640, 400, (40, 100, 220))
+
+    async def run():
+        loop = asyncio.get_running_loop()
+
+        def on_command(ws, session, cmd):
+            at = session.clock.now()
+            observed = {"via": "windows-app", "open": "app", "opened_app": "Notepad"}
+            session.resolve(
+                cmd["cmd_id"],
+                {"cmd_id": cmd["cmd_id"], "ok": True, "at": at, "observed": observed},
+            )
+            loop.call_later(0.10, lambda: _push_frame(session, 2, 640, 400, desktop, ts=at + 0.10))
+            loop.call_later(1.65, lambda: _push_frame(session, 3, 640, 400, notepad, ts=at + 1.65))
+
+        holder = []
+        ws = _FakeMacWS(holder, on_command=on_command)
+        session = _make_mac_session(ws, platform="windows")
+        session.local = False
+        session.owner_proof = "a" * 64
+        session.desktop = windows_ui
+        session.capture_mode = "screen"
+        session.capabilities.update({"ax.query", "input.open_app"})
+        holder.append(session)
+
+        seen_timeouts = []
+        orig_request = session.request
+
+        async def fake_request(req_id, kind, timeout, **kwargs):
+            if kind != "ax.query":
+                return await orig_request(req_id, kind, timeout, **kwargs)
+            seen_timeouts.append(timeout)
+            assert timeout > 0.0
+            return {"open_state": "foreground"}
+
+        monkeypatch.setattr(session, "request", fake_request)
+        agent = session.live = QwenDirectLiveAgent(session, adapter=_ScriptedAdapter([]), heartbeat_s=1.5)
+        try:
+            raw = _push_frame(session, 1, 640, 400, desktop)
+            result = await agent._dispatch_dsl(parse_dsl_line("open Notepad"), raw, time.monotonic())
+            assert result == ("dispatched_check_new_frame", "observe")
+            assert len(seen_timeouts) == 1 and seen_timeouts[0] > 0.0
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_post_action_settle_detects_revert_to_raw_frame(monkeypatch):
+    """If an intermediate frame reverts back to `raw_frame.jpeg` during settle drain, do not return the stale flash."""
+    brain_host.as_brain_host(monkeypatch, "macos")
+    base = _jpeg(640, 400, (240, 240, 240))
+    flash = _jpeg(640, 400, (120, 140, 160))
+
+    async def run():
+        loop = asyncio.get_running_loop()
+
+        def on_command(ws, session, cmd):
+            at = session.clock.now()
+            session.resolve(cmd["cmd_id"], {"ok": True, "at": at, "observed": {"via": "hid-events"}})
+            # Brief flash at +20ms, then immediately reverts back to identical base frame at +40ms.
+            loop.call_later(0.02, lambda: _push_frame(session, 2, 640, 400, flash, ts=at + 0.02))
+            loop.call_later(0.04, lambda: _push_frame(session, 3, 640, 400, base, ts=at + 0.04))
+
+        holder = []
+        ws = _FakeMacWS(holder, on_command=on_command)
+        session = _make_mac_session(ws)
+        holder.append(session)
+        agent = session.live = QwenDirectLiveAgent(session, adapter=_ScriptedAdapter([]), heartbeat_s=1.0)
+        try:
+            raw = _push_frame(session, 1, 640, 400, base)
+            result = await agent._dispatch_dsl(parse_dsl_line("click 500 500"), raw, time.monotonic())
+            assert result == ("dispatched_no_visual_change", "observe")
+        finally:
+            await agent.close()
 
     asyncio.run(run())

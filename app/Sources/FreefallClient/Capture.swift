@@ -391,6 +391,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
             if !enabled {
                 self.cancelPending(resetPacer: true)
             } else {
+                self.pacer.endVerification()
                 self.pacer.minInterval = self.stardiveMinSendInterval
             }
             self.applyStreamRateIfNeeded()
@@ -398,6 +399,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func noteStarDiveBoundary(after: Double? = nil, allowUnchanged: Bool = false,
+                              armVerification: Bool = false,
                               allowOutsideStarDive: Bool = false) {
         let allowed = stardiveSampling || (allowOutsideStarDive && allowUnchanged)
         guard !stopped, allowed else { return }
@@ -405,11 +407,13 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         queue.async { [weak self] in
             guard let self, !self.stopped, self.pendingToken == token,
                   self.stardiveSampling || (allowOutsideStarDive && allowUnchanged) else { return }
+            let shouldArmVerification = armVerification && self.stardiveSampling
             if allowUnchanged, let after, self.newestProvenCapture > after {
-                if self.stardiveSampling { self.pacer.noteVerification(after: after) }
+                if shouldArmVerification { self.pacer.noteVerification(after: after) }
                 return
             }
             let flush = self.pacer.noteBoundary(after: after, allowUnchanged: allowUnchanged,
+                                                armVerification: shouldArmVerification,
                                                 pendingCaptured: self.trailing?.observedAt)
             if allowUnchanged { self.scheduleActionFallback(token: token) }
             if flush, self.stardiveSampling { self.flushPending(token: token, bypassPace: true) }
@@ -417,7 +421,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     func endStarDiveVerification() {
-        guard !stopped, stardiveSampling else { return }
+        guard !stopped else { return }
         queue.async { [weak self] in
             self?.pacer.endVerification()
         }

@@ -411,6 +411,8 @@ public final class Executor {
     }
     /// Bounded post-type readback window for foreground `drive` `type` (seconds).
     var driveTypeReadbackTimeout: TimeInterval = 0.06
+    /// Character ceiling for foreground `drive` AX text readback to avoid large-document IPC/copy stalls.
+    static let driveTypeMaxAXChars = 32_768
     var readDriveFocusedText: (pid_t) -> DriveFocusedTextSnapshot?
     /// Bounded read-only recheck window for Finder's File -> Open (⌘O) menu item
     /// after selecting a row from an initially empty selection (G8). Never replays input.
@@ -425,36 +427,71 @@ public final class Executor {
         self.poster = resolvedPoster
         self.clock = clock
         let isLivePoster = resolvedPoster is CGEventPoster
+        let secureCheck: () -> Bool = isLivePoster ? { IsSecureEventInputEnabled() } : { false }
         self.frontmostBundleID = isLivePoster ? { Apps.frontmost?.bundleIdentifier } : { nil }
-        self.isSecureInputEnabled = isLivePoster ? { IsSecureEventInputEnabled() } : { false }
+        self.isSecureInputEnabled = secureCheck
         self.periodSubstitutionGuard = isLivePoster ? PeriodSubstitutionGuard.shared : nil
-        self.readDriveFocusedText = isLivePoster ? Self.defaultReadDriveFocusedText : { _ in nil }
+        self.readDriveFocusedText = isLivePoster
+            ? { pid in Self.defaultReadDriveFocusedText(pid: pid, isSecureInputEnabled: secureCheck) }
+            : { _ in nil }
     }
 
-    private static func defaultReadDriveFocusedText(pid: pid_t) -> DriveFocusedTextSnapshot? {
-        guard AXPermission.trusted else { return nil }
+    /// Reads ONLY role, subrole, and character count BEFORE ever touching `kAXValueAttribute`
+    /// so password/secure fields and huge documents never trigger a value IPC read (ADR 0001).
+    private static func defaultReadDriveFocusedText(
+        pid: pid_t,
+        isSecureInputEnabled: @escaping () -> Bool
+    ) -> DriveFocusedTextSnapshot? {
+        guard AXPermission.trusted, !isSecureInputEnabled() else { return nil }
         let app = AXNode.application(pid: pid)
         AXUIElementSetMessagingTimeout(app.element, 0.05)
         guard let focused = app.focused, focused.pid == pid else { return nil }
         AXUIElementSetMessagingTimeout(focused.element, 0.05)
-        let attrs = focused.attributes([kAXRoleAttribute, kAXSubroleAttribute, kAXValueAttribute])
-        let role = attrs.string(kAXRoleAttribute) ?? ""
-        let subrole = attrs.string(kAXSubroleAttribute) ?? ""
-        guard AXNode.textRoles.contains(role), !AXSearch.isSecure(role: role, subrole: subrole),
-              let before = attrs.string(kAXValueAttribute) else { return nil }
-        return DriveFocusedTextSnapshot(before: before, readAfter: { focused.value })
+        let meta = focused.attributes([kAXRoleAttribute, kAXSubroleAttribute, kAXNumberOfCharactersAttribute])
+        let role = meta.string(kAXRoleAttribute) ?? ""
+        let subrole = meta.string(kAXSubroleAttribute) ?? ""
+        guard AXNode.textRoles.contains(role), !AXSearch.isSecure(role: role, subrole: subrole) else { return nil }
+        if let count = (meta.values[kAXNumberOfCharactersAttribute] as? NSNumber)?.intValue,
+           count > driveTypeMaxAXChars {
+            return nil
+        }
+        guard !isSecureInputEnabled(), let before = focused.value,
+              before.utf16.count <= driveTypeMaxAXChars else { return nil }
+        return DriveFocusedTextSnapshot(before: before, readAfter: {
+            guard !isSecureInputEnabled(), focused.pid == pid else { return nil }
+            let postMeta = focused.attributes([kAXRoleAttribute, kAXSubroleAttribute, kAXNumberOfCharactersAttribute])
+            let postRole = postMeta.string(kAXRoleAttribute) ?? ""
+            let postSubrole = postMeta.string(kAXSubroleAttribute) ?? ""
+            guard AXNode.textRoles.contains(postRole),
+                  !AXSearch.isSecure(role: postRole, subrole: postSubrole) else { return nil }
+            if let count = (postMeta.values[kAXNumberOfCharactersAttribute] as? NSNumber)?.intValue,
+               count > driveTypeMaxAXChars + 4096 {
+                return nil
+            }
+            return focused.value
+        })
     }
 
     private func verifyDriveTypeReadback(_ text: String, snapshot: DriveFocusedTextSnapshot) -> Bool {
+        guard !isSecureInputEnabled(), snapshot.before.utf16.count <= Self.driveTypeMaxAXChars else { return false }
+        let normText = Self.normalizeAXText(text)
+        guard !normText.isEmpty else { return false }
+        let normBefore = Self.normalizeAXText(snapshot.before)
+        let beforeContains = normBefore.contains(normText)
+        let beforeCount = beforeContains ? Self.occurrenceCount(of: normText, in: normBefore) : 0
+        let maxAfterLen = Self.driveTypeMaxAXChars + text.utf16.count + 256
         let deadline = clock.now() + max(0, driveTypeReadbackTimeout)
         let stepUs: useconds_t = 15_000
         let maxAttempts = max(1, Int((driveTypeReadbackTimeout * 1000 / 15).rounded()) + 1)
         var attempt = 0
         while attempt < maxAttempts {
-            if cancelled { return false }
-            if let after = snapshot.readAfter(),
-               Self.didAXInsert(text, before: snapshot.before, after: after, requireCountIncrease: true) {
-                return true
+            if cancelled || isSecureInputEnabled() { return false }
+            if let after = snapshot.readAfter(), after.utf16.count <= maxAfterLen {
+                let normAfter = Self.normalizeAXText(after)
+                if normAfter != normBefore, normAfter.contains(normText),
+                   (!beforeContains || Self.occurrenceCount(of: normText, in: normAfter) > beforeCount) {
+                    return true
+                }
             }
             attempt += 1
             if attempt >= maxAttempts || clock.now() >= deadline { break }
@@ -515,6 +552,7 @@ public final class Executor {
 
     public func execute(_ cmd: Command, mapping: Mapping?, directPixels: Bool = false,
                         commandID: String? = nil, afterClick: String? = nil,
+                        afterClickMaxAgeMs: Double = 5000,
                         folder: ElementEntry<AXNode>? = nil, reviewedProcess: ProcessIdentity? = nil,
                         singleWindow: ((ProcessIdentity) -> WindowCheck)? = nil,
                         frameRecipient: ProcessIdentity? = nil,
@@ -585,7 +623,7 @@ public final class Executor {
             guard case .type(let text) = cmd, mode == .background, preferAX, held.isEmpty,
                   let binding, binding.id == afterClick, binding.target.pid == lastPID,
                   targetAlive(binding.target), matchesLiveOpen(binding.target.pid, commandID: commandID),
-                  acceptsLinkedKey(binding.target.pid),
+                  acceptsLinkedKey(binding.target.pid), clock.ms(since: binding.time) <= afterClickMaxAgeMs,
                   targetApp == nil || (restrictClicksToTarget ? boundTarget() : keyTarget()) == binding.target,
                   let outcome = binding.insert(self, text) else {
                 return ExecOutcome(ok: false, error: "focus_unverified", via: "none")
@@ -740,7 +778,7 @@ public final class Executor {
             let via = planned.isEmpty ? "noop"
                 : keysTo != nil && planned.allSatisfy({ Self.isKey($0) || $0.kind == .sleep }) ? "pid-events" : "hid-events"
             let driveTextSnapshot: DriveFocusedTextSnapshot?
-            if case .type(let text) = cmd, !text.isEmpty, preferAX, held.isEmpty,
+            if case .type(let text) = cmd, !text.isEmpty, preferAX, held.isEmpty, !isSecureInputEnabled(),
                let pid = keyPID ?? frontmostPID(), pid > 0, pid != ownPID {
                 driveTextSnapshot = readDriveFocusedText(pid)
             } else {

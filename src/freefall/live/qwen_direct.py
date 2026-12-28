@@ -300,8 +300,9 @@ def _no_visual_change_hint(cmd: ActionCommand) -> str:
 
 _POST_ACTION_LATE_PAINT_S = 0.32
 _POST_ACTION_SMALL_CHANGE_GRACE_S = 0.25
-_POST_ACTION_SETTLE_STEP_S = 0.055
+_POST_ACTION_SETTLE_STEP_S = 0.045
 _POST_ACTION_SETTLE_CAP_S = 0.35
+_POST_ACTION_SETTLE_MAX_HOPS = 4
 _OPEN_APP_OBS_BUDGET_S = 4.0
 
 _CONFIRM_APPROVE_RE = re.compile(
@@ -3734,6 +3735,7 @@ class QwenDirectLiveAgent:
         blocked_by: str | None = None
         input_hint = ""
         unverified_typing = False
+        pending_drive_visual_type_seq: int | None = None
         ws_retry_count = 0
         turn_ws = getattr(self.adapter, "_ws", None)
         dispatched_at_turn_start = self.stats["commands_dispatched"]
@@ -3741,9 +3743,10 @@ class QwenDirectLiveAgent:
         zero_action_plain_reply = False
 
         async def answer(text: str) -> None:
-            # A fresh frame lets the model inspect the result. It does not
-            # establish that the target field received the keystrokes.
-            if unverified_typing:
+            # Keep the unverified-typing prefix whenever typing lacked both AX
+            # readback and model observation of a changed post-typing frame in
+            # drive mode (or lacked AX readback in background mode).
+            if unverified_typing or pending_drive_visual_type_seq is not None:
                 text = "未能核实文字是否写入目标输入框。" + (f"\n模型回复「{text}」" if text else "")
             if text:
                 await self._emit_reply(text, text_input=text_input)
@@ -4399,6 +4402,13 @@ class QwenDirectLiveAgent:
                     if _READONLY_HINT not in base_text:
                         step_text = f"{base_text}\n{_READONLY_HINT}" if base_text else _READONLY_HINT
 
+                if (
+                    pending_drive_visual_type_seq is not None
+                    and scaled is not None
+                    and raw_frame.seq > pending_drive_visual_type_seq
+                ):
+                    pending_drive_visual_type_seq = None
+
                 parser = DSLStreamParser()
                 raw_chunks: list[str] = []
                 executed: list[str] = []
@@ -4527,7 +4537,12 @@ class QwenDirectLiveAgent:
                         blocked_by, \
                         last_action, \
                         step_pixel_changed
-                    nonlocal terminal_event, input_hint, unverified_typing, replied_this_step
+                    nonlocal \
+                        terminal_event, \
+                        input_hint, \
+                        unverified_typing, \
+                        pending_drive_visual_type_seq, \
+                        replied_this_step
                     nonlocal turn_model_inspect, display_readonly, readonly_intent
                     nonlocal sensitive_intent, pending_confirm_for_turn
                     for ev in events:
@@ -4771,9 +4786,14 @@ class QwenDirectLiveAgent:
                                 input_hint = (
                                     "目标应用已打开并在前台，不要重复 open；若窗口内容仍在加载请输出 wait 500。"
                                 )
+                        elif cmd.verb == "type" and rcpt == "field_value_verified":
+                            unverified_typing = False
+                            pending_drive_visual_type_seq = None
                         elif cmd.verb == "type" and rcpt == "dispatched_check_new_frame":
                             input_hint = _CHECK_TYPING
-                            if self.s.mode != "drive":
+                            if self.s.mode == "drive":
+                                pending_drive_visual_type_seq = raw_frame.seq
+                            else:
                                 unverified_typing = True
                         if control == "recall":
                             sid = int(cmd.args["step_id"])
@@ -5385,7 +5405,8 @@ class QwenDirectLiveAgent:
                     if tel.error:
                         outcome = "cancelled" if tel.cancelled else "error"
                     elif terminal:
-                        outcome = "unknown" if control == "done" and unverified_typing else control
+                        typing_unverified = unverified_typing or pending_drive_visual_type_seq is not None
+                        outcome = "unknown" if control == "done" and typing_unverified else control
                     break
 
                 # Evaluate genuine forward progress vs stall budget & cycle detection.
@@ -5612,14 +5633,16 @@ class QwenDirectLiveAgent:
         acknowledged_at: float,
         client_at: float | None,
         changed: Frame | None,
+        obs_budget_s: float | None = None,
     ) -> tuple[bool, Any, Frame | None]:
         """Confirm Windows native `open` landed in front without leaking app names on wire."""
         from ..server import windows_click
 
+        budget = self.heartbeat_s if obs_budget_s is None else obs_budget_s
         confirmed_by_client = False
         if "ax.query" in getattr(self.s, "capabilities", ()):
             for attempt in range(2):
-                remaining = max(0.0, acknowledged_at + self.heartbeat_s - self.s.clock.now())
+                remaining = max(0.0, acknowledged_at + budget - self.s.clock.now())
                 timeout = min(0.8, remaining)
                 if timeout <= 0:
                     return False, None, changed
@@ -6354,12 +6377,14 @@ class QwenDirectLiveAgent:
                         ):
                             changed = latest
                         settle_cap = min(self.s.clock.now() + _POST_ACTION_SETTLE_CAP_S, full_obs_deadline)
-                        while (
-                            not self._cancel_event.is_set()
-                            and not self._closed
-                            and not self.s.stopping
-                            and self.s.clock.now() < settle_cap
-                        ):
+                        for _ in range(_POST_ACTION_SETTLE_MAX_HOPS):
+                            if (
+                                self._cancel_event.is_set()
+                                or self._closed
+                                or self.s.stopping
+                                or self.s.clock.now() >= settle_cap
+                            ):
+                                break
                             rem = min(_POST_ACTION_SETTLE_STEP_S, max(0.0, settle_cap - self.s.clock.now()))
                             if rem <= 0:
                                 break
@@ -6377,6 +6402,17 @@ class QwenDirectLiveAgent:
                             if settled is None:
                                 break
                             changed = settled
+                        post_settle = self.s.ring.newest()
+                        if (
+                            post_settle is not None
+                            and post_settle.seq > changed.seq
+                            and post_settle.jpeg == raw_frame.jpeg
+                            and shows_after(post_settle, acknowledged_at, step.client_at)
+                            and self.s.frame_hold(post_settle) is None
+                        ):
+                            ftiles, fover = frame_diff_tiles(post_settle)
+                            if not (ftiles or fover):
+                                changed = None
                 open_obs_s = (
                     max(self.heartbeat_s, _OPEN_APP_OBS_BUDGET_S)
                     if parsed.verb == "open" and self.heartbeat_s >= 1.0
@@ -6384,7 +6420,12 @@ class QwenDirectLiveAgent:
                 )
                 if parsed.verb == "open" and step.open_cmd_id is not None and windows_desktop_open(self.s):
                     ok, fg_key, changed = await self._verify_windows_open(
-                        step.open_cmd_id, raw_frame, acknowledged_at, step.client_at, changed
+                        step.open_cmd_id,
+                        raw_frame,
+                        acknowledged_at,
+                        step.client_at,
+                        changed,
+                        obs_budget_s=open_obs_s,
                     )
                     if not ok:
                         return "effect_unknown", "failed"
