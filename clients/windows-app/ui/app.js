@@ -91,7 +91,7 @@ const providers = {
   fake:"本地演示（Demo）",
   raixis:"星图锐识（可选）"
 };
-const isMemoryProvider=provider=>provider==="raixis"||provider==="ark";
+const isMemoryProvider=provider=>Boolean(provider)&&Object.hasOwn(providers,provider)&&provider!=="fake"&&(!official||provider==="raixis");
 let shortcutSyncChain=Promise.resolve();
 function syncShortcutPair(voiceSpec,taskSpec){
   const run=async()=>{

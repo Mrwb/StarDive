@@ -15,7 +15,7 @@
 //!   in-process `NativeVoicePlayer` (WASAPI render thread) — zero 500 ms Base64 chunks
 //!   and zero WebView2 `AudioContext` playback.
 //! - Native multi-turn context inside the resident Brain synced via `memory.set`
-//!   (no `struct Context` or `STARDIVE_CONTEXT_PIPE` process-to-process shuffling).
+//!   (no legacy context-pipe process-to-process shuffling).
 
 #![allow(dead_code)]
 
@@ -4368,7 +4368,20 @@ fn clean_memory_text(text: &str, limit: usize) -> String {
 }
 
 pub(crate) fn is_memory_provider(provider: &str) -> bool {
-    matches!(provider, "raixis" | "ark")
+    matches!(
+        provider,
+        "raixis"
+            | "ark"
+            | "ollama"
+            | "openai-compatible"
+            | "deepseek"
+            | "bailian"
+            | "openai"
+            | "anthropic"
+            | "gemini"
+            | "openrouter"
+            | "chatgpt"
+    )
 }
 
 fn memory_path(home: &Path, provider: &str) -> PathBuf {
@@ -5339,9 +5352,23 @@ mod tests {
         let fake = resolve_oss_service("fake", &json!({}), &temp).unwrap();
         assert_eq!(fake.spec, "fake");
         assert!(fake.keys.is_empty());
-        assert!(is_memory_provider("raixis"));
-        assert!(is_memory_provider("ark"));
+        for provider in [
+            "raixis",
+            "ark",
+            "ollama",
+            "openai-compatible",
+            "deepseek",
+            "bailian",
+            "openai",
+            "anthropic",
+            "gemini",
+            "openrouter",
+            "chatgpt",
+        ] {
+            assert!(is_memory_provider(provider), "expected memory support for {provider}");
+        }
         assert!(!is_memory_provider("fake"));
+        assert!(!is_memory_provider("../escape"));
         assert!(validate_base_url("http://example.com/v1").is_err());
         assert!(validate_base_url("https://example.com/v1").is_ok());
         let _ = fs::remove_dir_all(&temp);
