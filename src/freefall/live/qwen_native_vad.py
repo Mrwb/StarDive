@@ -66,6 +66,7 @@ FLUSH_TRAILING_SILENCE_BYTES = CHUNK_BYTES * 45  # 900 ms @ 16 kHz PCM16
 _GATE_ERROR_EMIT_COOLDOWN_S = 5.0
 _SHORT_SPEAKER_FINALIZE_SILENCE_MS = 650
 _BARGE_IN_WAIT_TIMEOUT_S = 1.5
+_NATIVE_SPEECH_EVENT_KINDS = frozenset({"begin", "open", "audio", "close", "flush", "speaker"})
 _BARGE_IN_ANCHOR = (
     "[VOICE BARGE-IN: User interrupted an ongoing task. Listen carefully to the new audio. "
     "If the user asked to stop or cancel, reply with `done 已停止` and perform no desktop actions. "
@@ -120,6 +121,8 @@ class NativeVoiceTurn:
     sent_cursor: tuple[Any, Any, tuple[int, int]] | None = None
     transcript: str = ""
     transcript_partial: str = ""
+    output_ids: set[str] = field(default_factory=set)
+    response_ready: asyncio.Event = field(default_factory=asyncio.Event)
     telemetry: TurnTelemetry | None = None
     error: BaseException | None = None
     audio_only_confirm: bool = False
@@ -486,6 +489,54 @@ class QwenNativeVadDuplex:
         if self.worker is None or self.worker.done():
             self.worker = asyncio.create_task(self.process(), name="qwen-native-vad-events")
 
+    def has_pending_speech(self) -> bool:
+        with self._gate_lock:
+            gate_open = self.gate.state == "open"
+        if gate_open or self.current is not None:
+            return True
+        return any(kind in _NATIVE_SPEECH_EVENT_KINDS for kind, _ in getattr(self.events, "_queue", ()))
+
+    def flush_for_pause(self) -> bool:
+        """Close any open local gate and finalize an in-flight idle utterance while muting.
+
+        Returns True when a candidate utterance remains to finalize on the server/speaker
+        gate, or False when completely silent/idle.
+        """
+        close_metrics: dict[str, Any] = {}
+        with self._gate_lock:
+            self._gate_epoch += 1
+            gate_open = self.gate.state == "open"
+            uid = self.gate.utterance_id
+            if gate_open and self.audio_eval:
+                close_metrics = self.gate.last_utterance_metrics()
+            self.gate.reset()
+            self.calibrate = True
+        if gate_open:
+            self.put("flush", (uid, "flush", close_metrics))
+            return True
+        queued = list(getattr(self.events, "_queue", ()))
+        has_speech_events = any(kind in _NATIVE_SPEECH_EVENT_KINDS for kind, _ in queued)
+        has_close_or_flush = any(kind in ("close", "flush") for kind, _ in queued)
+        if self.current is not None and not has_close_or_flush and not self.current.server_speech_stopped:
+            self.put("flush", (int(self.current.key[1]), "flush", close_metrics))
+            return True
+        if not has_close_or_flush:
+            pending_uid: int | None = None
+            for kind, val in reversed(queued):
+                if kind == "begin" and isinstance(val, NativeVoiceTurn):
+                    pending_uid = int(val.key[1])
+                    break
+                if kind in ("open", "audio") and isinstance(val, tuple) and val:
+                    ev = val[0]
+                    ev_uid = getattr(ev, "utterance_id", None)
+                    if ev_uid is not None:
+                        pending_uid = int(ev_uid)
+                        break
+            if pending_uid is not None:
+                self.put("flush", (pending_uid, "flush", close_metrics))
+                return True
+        return bool(has_speech_events or self.current is not None)
+
     def flush(self) -> None:
         """Explicitly finish current mic capture (e.g., push-to-talk stop) without losing speech."""
         with self._gate_lock:
@@ -526,6 +577,7 @@ class QwenNativeVadDuplex:
                 extra["speaker_similarity"] = round(float(spk.similarity), 3)
         payload = dict(
             c.metrics,
+            trace_sid=self.agent._trace_sid,
             utterance_id=int(c.key[1]),
             duration_ms=len(c.pcm_buf) // 32,
             voiced_ms=c.voiced_ms,
@@ -675,7 +727,7 @@ class QwenNativeVadDuplex:
                     self.speaker.begin_utterance(*value.key)
                 elif kind == "speaker":
                     candidate, task = value
-                    if candidate is self.current:
+                    if candidate is self.current and candidate.verification is task:
                         candidate.verification = None
                         result = task.result()
                         if result == "cancel_to_closed":
@@ -720,6 +772,8 @@ class QwenNativeVadDuplex:
                     queue.task_done()
                 else:
                     verification.add_done_callback(partial(self._verification_done, queue, c))
+        if queue is self.events and self.worker is my_worker and not self.has_pending_speech():
+            self.agent._should_retire_paused()
 
     async def _discard(self, c: NativeVoiceTurn, reason: str) -> None:
         self._evaluate(c, "discarded", reason)
@@ -827,6 +881,22 @@ class QwenNativeVadDuplex:
             await self._discard(c, "steady")
             return
         if not c.upload_started:
+            # Wait for any in-flight background speaker verification before finalizing so
+            # an immediate mute during ERes2NetV2 scoring doesn't drop a valid utterance.
+            ver_task = c.verification
+            if ver_task is not None:
+                c.verification = None
+                try:
+                    ver_result = await ver_task
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    ver_result = None
+                if self.current is not c:
+                    return
+                if ver_result == "cancel_to_closed":
+                    await self._discard(c, "speaker_rejected")
+                    return
             # Finalize speaker lock for short utterances before deciding whether to upload.
             if self.speaker.state.status in ("collecting", "borderline"):
                 verdict = await self.speaker.feed_16k(*c.key, b"", voiced=False, final=True)
@@ -1017,12 +1087,13 @@ class QwenNativeVadDuplex:
                 if cursor is not None:
                     c.sent_cursor = cursor
                     _, _, (cx, cy) = cursor
-                    hint = f"cursor=({cx},{cy}) 表示用户说话时的鼠标位置，只用于解析指代。"
-                    if a.s.mode in ("drive", "background"):
-                        hint += "用户指着某处并请你点击时，用 click 和该处坐标。"
-                    hint += "用户请你指出位置时，只画圈。语音明确指定的目标优先。"
-                    extra_parts.append(hint)
+                    extra_parts.append(f"cursor=({cx},{cy})")
 
+            if a._voice_question and not (c.steering or c.audio_only_confirm):
+                extra_parts.append(a._voice_question)
+            a.context.begin_voice(
+                continuing=bool(c.steering or paused_goal or a._pending_ask_options or c.audio_only_confirm)
+            )
             prep = await adapter.prepare_native_vad_turn(
                 a.context,
                 steering=c.steering,
@@ -1152,6 +1223,8 @@ class QwenNativeVadDuplex:
                 c.transcript = text
 
             def _on_delta(delta: str) -> None:
+                if c.transcript:
+                    c.response_ready.set()
                 if not c.enqueued:
                     c.stop_tx()
                     self._enqueue_for_execution(c)
@@ -1168,6 +1241,7 @@ class QwenNativeVadDuplex:
                 on_transcript_delta=_on_transcript_delta,
                 on_transcript_completed=_on_transcript_completed,
                 on_delta=_on_delta,
+                output_ids=c.output_ids,
             )
             c.telemetry = tel
 
@@ -1225,12 +1299,18 @@ class QwenNativeVadDuplex:
                 await a._emit_reply(message, text_input=False)
                 self.report_dial_failure(exc)
         finally:
+            c.response_ready.set()
             if eof_watchdog is not None and not eof_watchdog.done():
                 eof_watchdog.cancel()
                 with suppress(Exception):
                     await asyncio.gather(eof_watchdog, return_exceptions=True)
             with suppress(asyncio.QueueFull):
                 c.delta_queue.put_nowait(None)
+            if not c.enqueued:
+                if self.current is c:
+                    self.current = None
+                if not self.has_pending_speech():
+                    self.agent._should_retire_paused()
 
     async def run(self, c: NativeVoiceTurn) -> None:
         a = self.agent
@@ -1242,6 +1322,16 @@ class QwenNativeVadDuplex:
                 if c.session_task is not None and not c.session_task.done():
                     await asyncio.gather(c.session_task, return_exceptions=True)
                 return
+            # No separate ASR request or timeout. If the first token races a
+            # transcript, the existing reader buffers until response completion.
+            if c.session_task is not None and not c.audio_only_confirm and a._pending_confirm is None:
+                await c.response_ready.wait()
+                if c.cancel_event.is_set() or a._authority_block_reason(c.authority) or not c.authorized():
+                    c.cancel_event.set()
+                    c.stop_tx()
+                    if not c.session_task.done():
+                        await asyncio.gather(c.session_task, return_exceptions=True)
+                    return
             if c.steering:
                 a.context.steering = True
             await a._run_utterance(
@@ -1249,7 +1339,7 @@ class QwenNativeVadDuplex:
                 "",
                 interrupted=c.barge_in or c.steering,
                 authority=c.authority,
-                local_transcript=c.transcript or c.transcript_partial,
+                local_transcript=c.transcript,
                 audio_seq=c.seq,
                 speech_cursor=c.sent_cursor,
                 prestreamed_audio=True,

@@ -1086,3 +1086,41 @@ def test_native_vad_queued_reply_keeps_reader_ttft(monkeypatch):
             assert "dur_ms" in timing
 
     asyncio.run(run())
+
+
+def test_native_vad_followup_times_the_answer_instead_of_the_discarded_prediction(monkeypatch):
+    from types import SimpleNamespace
+
+    now = [10.0]
+    delays = iter([0.110, 0.180, 0.410])
+    monkeypatch.setattr(qwen_realtime, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    class DelayedPeer(_NativeVadPeer):
+        async def recv(self):
+            raw = await super().recv()
+            if json.loads(raw)["type"] == "response.text.delta":
+                now[0] += next(delays)
+            return raw
+
+    async def run():
+        peer = DelayedPeer(
+            vad_replies=[
+                {"transcript": "解释一下这个图", "reply": "done FirstAnswer\n"},
+                {"transcript": "再详细一点", "reply": "done Draft\n"},
+            ],
+            manual_replies=["done Explanation\n"],
+        )
+        async with _native_live(monkeypatch, [peer]) as (agent, client, mic, dial):
+            await mic.feed(12, VOICE)
+            await _until(lambda: agent.turn is not None and agent.turn.done())
+            peer._vad_triggered = False
+            await mic.feed(12, VOICE)
+            await _until(lambda: agent.stats["turns"] == 2 and agent.turn.done())
+            assert dial.call_count == 1 and not client.commands
+            assert "Explanation" in client.answers and "Draft" not in client.answers
+            assert round(agent.adapter.last_telemetry.ttft_ms) == 410
+            timing = agent.stats["stage_timings"][-1]
+            assert timing["ttft_ms"] == 410
+            assert "prep_ms" in timing and "submit_tok_ms" in timing
+
+    asyncio.run(run())
