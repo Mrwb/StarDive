@@ -534,6 +534,51 @@ def test_verified_long_prompt_survives_pause_and_correction(monkeypatch):
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("outcome", ["failed", "cancelled", "replaced"])
+def test_reuse_preview_encoding_releases_only_its_failed_task(monkeypatch, outcome):
+    async def run():
+        async with live(monkeypatch, [_Peer([])]) as (a, client, mic, _):
+            started, release = asyncio.Event(), asyncio.Event()
+            failure = OSError("preview encoding")
+
+            async def encode(*args, **kwargs):
+                if started.is_set():
+                    await asyncio.Future()  # Keep the successor pending until cancelled.
+                started.set()
+                await release.wait()
+                raise failure
+
+            monkeypatch.setattr(a, "_run_vision", encode)
+            mic.text = "查看窗口"
+            await mic.feed(12)
+            await mic.feed(15, SILENCE)
+            await until(started.is_set)
+            speech = a.duplex.current
+            first = speech.preview
+            assert a.duplex._preview_image.task is first
+            if outcome == "replaced":
+                a.duplex.preview(speech)
+                assert speech.preview is not first
+            if outcome == "cancelled":
+                first.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await first
+            else:
+                release.set()
+                with pytest.raises(OSError) as exc:
+                    await first
+                assert exc.value is failure
+            if outcome == "replaced":
+                assert a.duplex._preview_image.task is speech.preview
+                speech.preview.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await speech.preview
+            assert a.duplex._preview_image is None
+            assert not client.commands and not client.answers
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("change", ["none", "cursor", "budget", "retire"])
 def test_reuse_preview_encoding_only_for_identical_settings(monkeypatch, change):
     async def run():
