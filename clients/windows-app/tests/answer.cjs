@@ -173,20 +173,24 @@ const {chromium}=require("playwright");
     const voice=m=>island.evaluate(m=>handlers.live({payload:{stream,...m}}),m);
     await voice({kind:"state",on:true});
     await islandShot("listening");
-    // The reading panel gets a single string. Include the next step only while listening.
+    // A problem card can outlast the microphone state that published it.
     const annotationFailure=async expected=>{
       await voice({kind:"turn_error",text:"本次未能显示标注。"});
       const notice=await display("problem");
       assert.equal(await answer.innerText("#reading"),expected);
-      await send("answer_action",{id:notice.id,action:"dismiss"});
+      return notice.id;
     };
-    await annotationFailure("本次未能显示标注。可继续说下一句。");
+    const annotationText="本次未能显示标注。小岛正在聆听时，可继续说下一句。";
+    const activeNotice=await annotationFailure(annotationText);
     await island.mouse.move(0,0);
     await advance(13000);
     await shape(412,58);
     await send("voice-toggle");
     assert.equal(await island.innerText("#caption strong"),"暂停聆听");
-    await annotationFailure("本次未能显示标注。");
+    assert.equal(await island.evaluate(()=>card?.text),annotationText);
+    await send("answer_action",{id:activeNotice,action:"dismiss"});
+    const pausedNotice=await annotationFailure("本次未能显示标注。");
+    await send("answer_action",{id:pausedNotice,action:"dismiss"});
     assert.equal(await island.evaluate(()=>calls.findLast(c=>c.name==="live_audio").args.active),false);
     await advance(6100);
     await shape(132,34);

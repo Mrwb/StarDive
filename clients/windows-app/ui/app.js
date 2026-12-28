@@ -3027,7 +3027,7 @@ function island(){
         live.problem=true;
         scheduleIdlePause(true);
         if(m.text==="本次未能显示标注。"&&connected&&!muted)
-          say("本次未标注",cornerEnabled?m.text+"可继续说下一句。":"可继续说下一句","failure_visible");
+          say("本次未标注",cornerEnabled?m.text+"小岛正在聆听时，可继续说下一句。":"可继续说下一句","failure_visible");
         else say("本句未完成",m.text,"failure_visible");
       }else if(m.kind==="turn"&&gateway){
         live.working=false;
