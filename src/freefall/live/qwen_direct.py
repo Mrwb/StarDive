@@ -481,7 +481,9 @@ def dsl_to_stardive_line(
             return None
         parsed_keys = parse_combo(raw)
         if parsed_keys:
-            return "press " + "+".join(parsed_keys)
+            # A bare "+" is a separator in a press line. Keep the named key on its own.
+            chord = "plus" if parsed_keys == ["+"] else "+".join(parsed_keys)
+            return "press " + chord
         parts = [_KEY_NORM.get(p.strip().lower(), p.strip().lower()) for p in raw.split("+") if p.strip()]
         return ("press " + "+".join(parts)) if parts else None
     if v == "copy":

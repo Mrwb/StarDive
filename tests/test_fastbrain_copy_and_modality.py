@@ -103,6 +103,11 @@ def test_dsl_parses_copy_and_keyboard_edge_cases():
     # Canonical wire translation via parse_combo and quote()
     assert dsl_to_stardive_line(parse_dsl_line("key rightctrl+c"), 1280, 800) == "press rightcontrol+c"
     assert dsl_to_stardive_line(parse_dsl_line("key cmd++"), 1280, 800) == "press cmd++"
+    assert dsl_to_stardive_line(parse_dsl_line("key cmd+plus"), 1280, 800) == "press cmd++"
+    for request in ("key plus", "key PLUS", 'key "plus"'):
+        line = dsl_to_stardive_line(parse_dsl_line(request), 1280, 800)
+        assert line == "press plus"
+        assert parse_line(line).args["keys"] == ["+"]
     assert dsl_to_stardive_line(c1, 1280, 800) == "copy 128 160 512 240"
 
     # ROI crop remapping for copy (inspect X Y -> copy X Y W H)
