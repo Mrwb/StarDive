@@ -665,10 +665,11 @@ impl<T: Transport> Client<T> {
                 } else {
                     snap.label.clone()
                 };
-                if !snap.role.is_empty() && !focus_title.is_empty() {
+                let role = normalize_focus_role(&snap.role);
+                if !role.is_empty() && (!focus_title.is_empty() || !snap.dialog.is_empty() || role != "control") {
                     self.last_ax_focus = Some((
                         crate::protocol::AxFocus {
-                            role: normalize_focus_role(&snap.role),
+                            role,
                             title: focus_title,
                             context: (!snap.dialog.is_empty()).then(|| snap.dialog.clone()),
                             after_cmd: self.last_finished_cmd_id.clone(),

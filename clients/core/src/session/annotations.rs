@@ -36,10 +36,20 @@ impl<T: Transport> Client<T> {
             self.b.overlay.as_mut().unwrap().clear();
             return Ok(json!({"via":"overlay"}));
         }
+        let verb = c
+            .line
+            .trim()
+            .split(|ch: char| !(ch.is_ascii_alphabetic() || ch == '_'))
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if verb != "copy" && !draw::is_draw_verb(&draw::alias(&verb)) {
+            return Err(original);
+        }
+        let seq = c.frame_seq.or(c.seq).ok_or_else(|| original.clone())?;
         if self.frames_held.is_some() {
             return Err("stale_target".into());
         }
-        let seq = c.frame_seq.or(c.seq).ok_or_else(|| original.clone())?;
         let Some((_, mapping)) = self.frames.iter().find(|(s, _)| *s == seq) else {
             return Err("no_frame_mapping".into());
         };
