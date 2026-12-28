@@ -272,11 +272,14 @@ impl Run {
     }
 
     fn check(&self) -> Result<(), String> {
-        if let Some(guard) = self.desktop.get()
-            && let Err(reason) = guard.check()
-        {
+        if let Some(guard) = self.desktop.get() {
+            if let Err(reason) = guard.session_ok() {
+                self.interrupt();
+                return Err(reason.message().into());
+            }
+        } else if let Err(msg) = freefall_windows::win::desktop_guard::require_session() {
             self.interrupt();
-            return Err(reason.message().into());
+            return Err(msg);
         }
         self.input
             .token
@@ -1491,7 +1494,7 @@ fn run_session_worker(
                 if session.as_mut().is_some_and(|s| {
                     // There is no active generation. Never execute a late
                     // command or replay voice while keeping the socket warm.
-                    freefall_windows::win::desktop_guard::require().is_err()
+                    freefall_windows::win::desktop_guard::require_session().is_err()
                         || s.sender.is_closed()
                         || s.sender.fatal_error().is_some()
                         || s.client.discard_idle().is_err()
@@ -1643,7 +1646,7 @@ fn ensure_connected_session<'a>(
         let mut transport =
             PrioritizedWsTransport::connect(&endpoint.ws_url, CONNECT_TIMEOUT, BackpressureConfig::default())?;
         run.check()?;
-        transport.set_media_guard(|| freefall_windows::win::desktop_guard::require().is_ok());
+        transport.set_media_guard_verdict(freefall_windows::win::desktop_guard::media_verdict);
         let sender = transport.sender();
 
         let mut cfg = ClientConfig::new(freefall_windows::CLIENT_NAME);
@@ -1654,6 +1657,7 @@ fn ensure_connected_session<'a>(
         cfg.advertise_ui_surface = true;
         cfg.advertise_ui_pinned = true;
         cfg.pointer_visual = pointer_visual;
+        cfg.takeover_cooldown_secs = 0.45;
         cfg.owner_token = Some(endpoint.owner_token.clone());
 
         let mut client = Client::new(cfg, transport, backends);
@@ -2770,12 +2774,14 @@ fn step_frame_pacer(
     if let Some(max_edge) = client.take_pending_inspect() {
         pacer.note_attempt(now);
         if client.capture_inspect(max_edge)? {
-            let done = Instant::now();
-            pacer.note_sent(done, client.last_frame_captured_at());
-            if !pacer.has_action_boundary() {
-                *action_armed_at = None;
+            if !client.last_inspect_was_roi() {
+                let done = Instant::now();
+                pacer.note_sent(done, client.last_frame_captured_at());
+                if !pacer.has_action_boundary() {
+                    *action_armed_at = None;
+                }
+                *last_sample = done;
             }
-            *last_sample = done;
             return Ok(());
         }
     }
