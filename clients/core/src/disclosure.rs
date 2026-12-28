@@ -33,13 +33,17 @@ fn company(vendor: &str) -> Option<&'static str> {
         "openai" | "openai-responses" | "openai-realtime" | "realtime" | "openai-decisions" | "decisions"
         | "chatgpt" | "codex" => "OpenAI",
         "anthropic" | "claude" => "Anthropic",
-        "gemini" | "google" | "gemini-live" | "gemini-computer-use" => "Google",
+        "gemini" | "google" | "gemini-live" | "gemini-duplex" | "gemini-computer-use" => "Google",
         "deepseek" => "DeepSeek",
-        "bailian" | "dashscope" | "qwen" | "qwen-omni" => "Alibaba Cloud",
+        "bailian" | "dashscope" | "qwen" | "qwen-omni" | "qwen-direct" => "Alibaba Cloud",
         "ark" => "Volcengine Ark (Doubao)",
+        "seed-realtime" => "Doubao Voice (Seed-Realtime)",
         "raixis" => "Raixis",
+        "raixis-realtime" => "Raixis (Doubao Live A/V)",
+        "raixis-jev" => "Raixis (Jev)",
         "vercel" => "Vercel",
         "groq" => "Groq",
+        "xai" | "grok" => "xAI",
         "jev" | "typesafe" => "TypeSafe",
         _ => return None,
     })
@@ -83,12 +87,14 @@ fn default_host(vendor: &str) -> Option<&'static str> {
             "api.openai.com"
         }
         "anthropic" | "claude" => "api.anthropic.com",
-        "gemini" | "google" | "gemini-live" | "gemini-computer-use" => "generativelanguage.googleapis.com",
+        "gemini" | "google" | "gemini-live" | "gemini-duplex" | "gemini-computer-use" => {
+            "generativelanguage.googleapis.com"
+        }
         "openrouter" => "openrouter.ai",
         "ark" => "ark.cn-beijing.volces.com",
         "deepseek" => "api.deepseek.com",
         "vercel" => "ai-gateway.vercel.sh",
-        "bailian" | "dashscope" | "qwen" | "qwen-omni" => "maas.qianwenaiapi.com",
+        "bailian" | "dashscope" | "qwen" | "qwen-omni" | "qwen-direct" => "maas.qianwenaiapi.com",
         _ => return None,
     })
 }

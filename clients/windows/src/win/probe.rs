@@ -254,7 +254,7 @@ pub fn process_at(x: i32, y: i32) -> Option<TargetBinding> {
         }
     }
     for w in raw_windows() {
-        if !w.visible || w.cloaked || w.iconic || w.tool {
+        if !w.visible || w.cloaked || w.iconic || winlist::is_ime_tool_overlay(&w) {
             continue;
         }
         let [l, t, r, b] = w.bounds;
@@ -265,9 +265,9 @@ pub fn process_at(x: i32, y: i32) -> Option<TargetBinding> {
         if pid == 0 || pid == self_pid {
             continue;
         }
-        if let Some(st) = start_time(pid) {
-            return Some(TargetBinding { pid, start_time: st });
-        }
+        // Fail closed on the topmost non-self window under (x, y): never fall
+        // through past an elevated/inaccessible window to a lower background app.
+        return start_time(pid).map(|st| TargetBinding { pid, start_time: st });
     }
     None
 }
@@ -295,6 +295,23 @@ impl ProcessProbe for WinProbe {
         Some(Point {
             x: f64::from(pt.x),
             y: f64::from(pt.y),
+        })
+    }
+
+    fn frontmost_bundle(&self, binding: TargetBinding) -> Option<String> {
+        if start_time(binding.pid) != Some(binding.start_time) {
+            return None;
+        }
+        if let Some(aumid) = package_app_id(binding.pid)
+            && !aumid.trim().is_empty()
+        {
+            return Some(aumid);
+        }
+        image_path(binding.pid).and_then(|p| {
+            std::path::Path::new(&p)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
         })
     }
 }

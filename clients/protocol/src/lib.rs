@@ -8,7 +8,7 @@
 //! every field of every client-to-brain payload.
 
 pub mod brain;
-pub use brain::{AxFocus, ClockReport, SafetyEvent, SafetyOutcome, SafetyTarget};
+pub use brain::AxFocus;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -734,6 +734,53 @@ pub struct UiSurfaceClose {
     pub reason: Option<String>,
 }
 
+/// Client-side permissive view of `computer.safety.started` / `finished`
+/// (ignores unknown telemetry fields from newer brains, matching macOS `Protocol.swift`).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct SafetyTarget {
+    pub x: f64,
+    pub y: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<u32>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct SafetyEvent {
+    pub cmd_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<SafetyTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_seq: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawn: Option<bool>,
+}
+
+/// Client-side permissive view of `clock.report` (ignores unknown fields).
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct ClockReport {
+    pub cmd_id: String,
+    #[serde(default)]
+    pub obs: Option<f64>,
+    #[serde(default)]
+    pub net: Option<f64>,
+    #[serde(default)]
+    pub inf: Option<f64>,
+    #[serde(default)]
+    pub line: Option<f64>,
+    #[serde(default)]
+    pub disp: Option<f64>,
+    #[serde(default)]
+    pub app: Option<f64>,
+    #[serde(default)]
+    pub fb: Option<f64>,
+}
+
 /// A decoded brain event. Events this skeleton does not act on stay `Other`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum BrainEvent {
@@ -1045,6 +1092,26 @@ mod tests {
                 assert_eq!(a.interrupted, Some(true));
                 assert_eq!(a.cancel_actions, None);
                 assert_eq!(a.epoch, None);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn safety_and_clock_events_ignore_unknown_forward_fields() {
+        let safety = r#"{"type":"computer.safety.finished","data":{"cmd_id":"c1","outcome":"future_verdict","extra_metric":42}}"#;
+        match BrainEvent::parse(safety).unwrap() {
+            BrainEvent::SafetyFinished(ev) => {
+                assert_eq!(ev.cmd_id, "c1");
+                assert_eq!(ev.outcome.as_deref(), Some("future_verdict"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let clock = r#"{"type":"clock.report","data":{"cmd_id":"c2","obs":12.5,"future_stage":9.0}}"#;
+        match BrainEvent::parse(clock).unwrap() {
+            BrainEvent::ClockReport(r) => {
+                assert_eq!(r.cmd_id, "c2");
+                assert_eq!(r.obs, Some(12.5));
             }
             other => panic!("unexpected {other:?}"),
         }

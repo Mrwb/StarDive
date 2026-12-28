@@ -630,14 +630,21 @@ pub fn crop_roi_norm(src: &Bgra, norm_region: [u32; 4]) -> Result<(Bgra, [f64; 4
 
 /// Convert global physical rectangles `[x, y, w, h]` (e.g. UIA password fields)
 /// into clamped half-open `TilePixelRect`s relative to a surface with top-left
-/// `origin` and dimensions `width x height`.
+/// `origin` and dimensions `width x height`, expanded by a 2 px outward safety
+/// margin matching macOS `Capture.swift` / `MetalTileDiff.swift`.
 pub fn tile_redacted_rects(origin: [f64; 2], width: u32, height: u32, global_rects: &[[f64; 4]]) -> Vec<TilePixelRect> {
+    const MARGIN_PX: f64 = 2.0;
     let mut out = Vec::new();
     for r in global_rects {
         if !r.iter().all(|v| v.is_finite()) || r[2] <= 0.0 || r[3] <= 0.0 {
             continue;
         }
-        let local = [r[0] - origin[0], r[1] - origin[1], r[2], r[3]];
+        let local = [
+            r[0] - origin[0] - MARGIN_PX,
+            r[1] - origin[1] - MARGIN_PX,
+            r[2] + 2.0 * MARGIN_PX,
+            r[3] + 2.0 * MARGIN_PX,
+        ];
         if let Some([x, y, w, h]) = clamp_rect(local, width, height) {
             out.push(TilePixelRect::new(x as i32, y as i32, (x + w) as i32, (y + h) as i32));
         }
@@ -1774,35 +1781,36 @@ mod tests {
     #[test]
     fn redact_bgra_rects_and_tile_redacted_rects_mask_only_overlapping_password_pixels() {
         let mut img = Bgra {
-            width: 10,
-            height: 8,
-            data: vec![200u8; 10 * 8 * 4],
+            width: 14,
+            height: 12,
+            data: vec![200u8; 14 * 12 * 4],
         };
         // Origin at negative left monitor (-100, 50).
-        // Rect 1 overlaps local [2..5) x [1..4); Rect 2 is partially clipped at right edge;
+        // Rect 1 at local [4..7) x [3..6) expands by 2 px outward -> [2..9) x [1..8);
+        // Rect 2 at local [12..22) x [10..15) expands & clips -> [10..14) x [8..12);
         // Rect 3 is completely outside; Rect 4 has non-positive size.
         let global = [
-            [-98.0, 51.0, 3.0, 3.0],
-            [-92.0, 56.0, 10.0, 5.0],
+            [-96.0, 53.0, 3.0, 3.0],
+            [-88.0, 60.0, 10.0, 5.0],
             [500.0, 500.0, 20.0, 20.0],
             [-95.0, 52.0, 0.0, 4.0],
         ];
-        let tile_rects = tile_redacted_rects([-100.0, 50.0], 10, 8, &global);
+        let tile_rects = tile_redacted_rects([-100.0, 50.0], 14, 12, &global);
         assert_eq!(
             tile_rects,
-            vec![TilePixelRect::new(2, 1, 5, 4), TilePixelRect::new(8, 6, 10, 8)]
+            vec![TilePixelRect::new(2, 1, 9, 8), TilePixelRect::new(10, 8, 14, 12)]
         );
         let masked = redact_bgra_rects(&mut img, [-100.0, 50.0], &global);
         assert_eq!(masked, 2);
 
-        // Inside rect 1 -> opaque black.
+        // Inside 2 px expanded rect 1 -> opaque black.
         assert_eq!(img.px(2, 1), &[0, 0, 0, 255]);
-        assert_eq!(img.px(4, 3), &[0, 0, 0, 255]);
-        // Just outside rect 1 -> untouched.
+        assert_eq!(img.px(8, 7), &[0, 0, 0, 255]);
+        // Just outside 2 px expanded rect 1 -> untouched.
         assert_eq!(img.px(1, 1), &[200, 200, 200, 200]);
-        assert_eq!(img.px(5, 3), &[200, 200, 200, 200]);
+        assert_eq!(img.px(9, 7), &[200, 200, 200, 200]);
         // Clipped bottom-right corner -> opaque black.
-        assert_eq!(img.px(9, 7), &[0, 0, 0, 255]);
-        assert_eq!(img.px(7, 7), &[200, 200, 200, 200]);
+        assert_eq!(img.px(13, 11), &[0, 0, 0, 255]);
+        assert_eq!(img.px(9, 11), &[200, 200, 200, 200]);
     }
 }

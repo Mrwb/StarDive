@@ -1870,4 +1870,127 @@ fn dialogue_consent_survives_listening_label_and_clears_on_paused_or_confirm_req
         c.drain_dialogue_diagnostics(),
         vec![("dialogue_retry_reject", Some("no_pending"), None)]
     );
+
+    // 5. Non-acting commands (wait, say, release all) MUST preserve pending dialogue_confirm,
+    //    while LiveState(on=false) MUST clear it, and multi-command batch failure flushes tail.
+    let token_wait = issue_token(&mut c, "ask-wait-keep", 9);
+    for non_acting in ["wait 100", "say 请确认", "release all"] {
+        let mut na = cmd(non_acting);
+        na.cmd_id = format!("na-{non_acting}");
+        na.epoch = Some(9);
+        assert!(c.execute(&na).ok);
+    }
+    retry.cmd_id = "retry-after-wait".into();
+    retry.epoch = Some(10);
+    retry.confirm_token = Some(token_wait);
+    assert!(
+        c.execute(&retry).ok,
+        "non-acting commands must preserve Dialogue Consent"
+    );
+
+    let token_live_off = issue_token(&mut c, "ask-live-off", 11);
+    c.handle(&BrainEvent::LiveState(crate::protocol::brain::LiveState {
+        on: false,
+        audio_on: None,
+        task_active: Some(false),
+        provider: None,
+        fps: None,
+        audio_rate: None,
+        replay_id: None,
+        error: None,
+    }))
+    .unwrap();
+    retry.cmd_id = "retry-after-live-off".into();
+    retry.epoch = Some(12);
+    retry.confirm_token = Some(token_live_off);
+    assert_eq!(c.execute(&retry).error.as_deref(), Some("stale_target"));
+}
+
+#[test]
+fn round1_pr1_batch_flush_dedup_and_send_chord_guards() {
+    let (tx, _peer) = mem_pair();
+    let (mut b, h) = fakes::backends(None);
+    let d = NoStampDesktop {
+        snap: Rc::new(RefCell::new(AxReadOutcome::Resolved(AxTargetSnapshot {
+            role: "Button".into(),
+            title: "删除".into(),
+            ..Default::default()
+        }))),
+    };
+    let probe = DialogueProbe::default();
+    b.capture = Box::new(d.clone());
+    b.ax = Box::new(d.clone());
+    b.probe = Box::new(probe.clone());
+    let mut cfg = ClientConfig::new("windows");
+    cfg.platform = Some("windows".into());
+    cfg.owner_token = Some("owner".into());
+    cfg.confirm = ConfirmPolicy::Defer;
+    let mut c = Client::new(cfg, tx, b);
+    c.session = Some("dialogue".into());
+    c.seed_live = true;
+    c.frames.push_back((
+        1,
+        Mapping {
+            region: [0., 0., 1000., 1000.],
+            frame: [1000, 1000],
+        },
+    ));
+    c.frame_times.push_back((1, 0.0));
+    // Multi-command direct_review batch: first command asks for Dialogue Consent,
+    // second command is flushed immediately as stale_target without running.
+    let mut c1 = cmd("click 500 500");
+    c1.cmd_id = "batch-del-1".into();
+    c1.seq = Some(1);
+    c1.frame_seq = Some(1);
+    c1.epoch = Some(1);
+    c1.confirm_handoff = Some(true);
+    let mut c2 = cmd("type oops");
+    c2.cmd_id = "batch-del-2".into();
+    c2.seq = Some(1);
+    c2.frame_seq = Some(1);
+    c2.epoch = Some(1);
+    c.handle(&BrainEvent::Commands(Commands {
+        cmds: vec![c1.clone(), c2],
+        turn: None,
+        frame_seq: Some(1),
+        frame_ts: None,
+        epoch: Some(1),
+        readonly_mode: None,
+        sensitive_intent: None,
+    }))
+    .unwrap();
+    assert!(
+        h.posted.borrow().is_empty(),
+        "tail command must not run after Gate 4 confirm"
+    );
+    assert_eq!(c.results.len(), 2);
+    assert_eq!(c.results[0].error.as_deref(), Some("local_ax_guard_confirm"));
+    assert_eq!(c.results[1].error.as_deref(), Some("stale_target"));
+
+    // Duplicate cmd_id is dropped by SeenCommands dedup.
+    let before = c.results.len();
+    c.handle(&BrainEvent::Commands(Commands {
+        cmds: vec![c1],
+        turn: None,
+        frame_seq: Some(1),
+        frame_ts: None,
+        epoch: Some(1),
+        readonly_mode: None,
+        sensitive_intent: None,
+    }))
+    .unwrap();
+    assert_eq!(c.results.len(), before, "duplicate cmd_id must be ignored");
+
+    // Ctrl+Return unconditionally requires review even on search/Cancel focus.
+    let (mut c_send, _d2, _p2, _h2) = dialogue_fixture(AxReadOutcome::Resolved(AxTargetSnapshot {
+        role: "Edit".into(),
+        title: "Search".into(),
+        ..Default::default()
+    }));
+    let mut sc = cmd("press ctrl+return");
+    sc.cmd_id = "send-chord-1".into();
+    sc.epoch = Some(1);
+    sc.confirm_handoff = Some(true);
+    let res = c_send.execute(&sc);
+    assert_eq!(res.error.as_deref(), Some("local_ax_guard_confirm"));
 }

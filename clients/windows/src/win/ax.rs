@@ -339,6 +339,9 @@ impl Accessibility for WinAx {
                 e.dialog = None;
                 e.id = None;
                 e.label = None;
+                e.help = None;
+                e.ancestor = None;
+                e.layer = None;
                 // Full-screen hints are read-only. Omit obscured controls and edit contents.
                 if matches!(e.role.as_str(), "field" | "combobox") {
                     e.title = None;

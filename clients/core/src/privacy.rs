@@ -164,6 +164,11 @@ pub trait ProcessProbe {
     fn pointer(&self) -> Option<Point> {
         None
     }
+    /// Bundle/executable identifier for `binding` (only emitted on the wire
+    /// when `frontmost_for_wire` permits naming `binding`).
+    fn frontmost_bundle(&self, _binding: TargetBinding) -> Option<String> {
+        None
+    }
 }
 
 /// Checks every frame before it is sent. In Private mode the first frame from
@@ -371,32 +376,48 @@ pub fn element_table(roots: &[AxNode], binding: TargetBinding, frame: [u32; 2]) 
     for r in roots {
         walk(r, binding, frame, None, None, None, None, &mut found);
     }
-    found.sort_by_key(|(g, n, ..)| (*g, n.rect[1], n.rect[0]));
+    found.sort_by_key(|(g, n, _, _, _, layer)| (layer.is_none(), *g, n.rect[1], n.rect[0]));
     let truncated = found.len() > MAX_ELEMENTS;
     let table = found
         .into_iter()
         .take(MAX_ELEMENTS)
         .enumerate()
-        .map(|(i, (_, n, dialog, row_id, ancestor, layer))| AxElement {
-            local_row: row_id.map(Into::into),
-            n: Some(i as u32 + 1),
-            role: n.role.clone(),
-            title: n.title.clone(),
-            label: n.label.clone(),
-            placeholder: n.placeholder.clone(),
-            id: n.id.clone(),
-            value: n.value.clone(),
-            enabled: (!n.enabled).then_some(false),
-            can_type: n.can_type,
-            help: n.help.clone(),
-            ancestor,
-            dialog,
-            layer,
-            window: n.window,
-            x: n.rect[0],
-            y: n.rect[1],
-            w: n.rect[2],
-            h: n.rect[3],
+        .map(|(i, (_, n, dialog, row_id, ancestor, layer))| {
+            let has_own_name = [
+                n.title.as_deref(),
+                n.label.as_deref(),
+                n.placeholder.as_deref(),
+                n.help.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|s| !s.trim().is_empty());
+            let ancestor = (!has_own_name)
+                .then_some(ancestor)
+                .flatten()
+                .map(|a| a.chars().take(120).collect::<String>())
+                .filter(|a| !a.is_empty());
+            AxElement {
+                local_row: row_id.map(Into::into),
+                n: Some(i as u32 + 1),
+                role: n.role.clone(),
+                title: n.title.clone(),
+                label: n.label.clone(),
+                placeholder: n.placeholder.clone(),
+                id: n.id.clone(),
+                value: n.value.clone(),
+                enabled: (!n.enabled).then_some(false),
+                can_type: n.can_type,
+                help: n.help.clone(),
+                ancestor,
+                dialog,
+                layer,
+                window: n.window,
+                x: n.rect[0],
+                y: n.rect[1],
+                w: n.rect[2],
+                h: n.rect[3],
+            }
         })
         .collect();
     (table, truncated)

@@ -547,7 +547,11 @@ impl Stream {
                                 pending.rel_100ns,
                             );
                         }
-                        self.last = Some(CachedFrame::new(img?, captured_at, Some(summary.clone())));
+                        self.last = Some(CachedFrame::new(
+                            img?,
+                            captured_at,
+                            redacted.is_empty().then(|| summary.clone()),
+                        ));
                         self.dirty = next_dirty;
                     }
                     frame::GpuMonitorCacheAction::ReuseCached { advance_timestamp } => {
@@ -692,7 +696,11 @@ impl Stream {
                         pending = Some(p);
                     }
                 }
-                self.last = Some(CachedFrame::new(img?, captured_at, gpu_summary.clone()));
+                self.last = Some(CachedFrame::new(
+                    img?,
+                    captured_at,
+                    gpu_summary.clone().filter(|_| redacted.is_empty()),
+                ));
                 received_fresh = true;
             }
             if self.last.is_some() || Instant::now() >= deadline {
@@ -1119,8 +1127,15 @@ impl WinCapture {
             return Err("capture: monitor frame and desktop bounds disagree".into());
         }
         if let Some(summary) = gpu_summary {
-            self.last_tile = Some(summary);
+            self.last_tile = Some(summary.clone());
             self.gpu_tile_fresh = true;
+            if full_monitor {
+                let mut img = frame::crop(&cached.image, [m.rect[0] as f64, m.rect[1] as f64], plan_region)?;
+                if !redacted_global.is_empty() {
+                    frame::redact_bgra_rects(&mut img, [plan_region[0], plan_region[1]], redacted_global);
+                }
+                return Ok((img, Arc::new(summary), captured_at, received_fresh, pending));
+            }
         } else if !received_fresh
             && full_monitor
             && mon_redacted.is_empty()
@@ -1132,6 +1147,8 @@ impl WinCapture {
             // consumed a newer image, so this is not the grid for the JPEG.
             self.last_tile = Some(prev.as_unchanged());
             self.gpu_tile_fresh = true;
+        } else if !mon_redacted.is_empty() {
+            self.gpu_tile_fresh = false;
         }
         let (img, tiles) = cached.monitor_view(
             [m.rect[0] as f64, m.rect[1] as f64],
@@ -1149,7 +1166,7 @@ impl WinCapture {
         display: u32,
         plan_region: [f64; 4],
         upper_bound: Instant,
-    ) -> Result<(Bgra, Option<Instant>, bool), String> {
+    ) -> Result<(Bgra, Option<Instant>, bool, Option<PendingRecheck>), String> {
         let m = self
             .monitors
             .get(display.checked_sub(1).ok_or("capture: display numbers start at 1")? as usize)
@@ -1163,12 +1180,14 @@ impl WinCapture {
             self.streams.insert(key, Stream::open(&self.d3d, item)?);
         }
         let d3d = &self.d3d;
-        let (cached, _, received_fresh) = self.streams.get_mut(&key).unwrap().latest_for_roi(d3d, upper_bound)?;
+        let (cached, frame_pending, received_fresh) =
+            self.streams.get_mut(&key).unwrap().latest_for_roi(d3d, upper_bound)?;
         if !same_extent(m.rect, cached.image.width, cached.image.height) {
             return Err("capture: monitor frame and desktop bounds disagree".into());
         }
         let img = frame::crop(&cached.image, [m.rect[0] as f64, m.rect[1] as f64], plan_region)?;
-        Ok((img, cached.captured_at, received_fresh))
+        let pending = frame_pending.map(|p| PendingRecheck { hwnd: key, ..p });
+        Ok((img, cached.captured_at, received_fresh, pending))
     }
 
     fn window_frame_for_roi(
@@ -1271,6 +1290,7 @@ impl WinCapture {
         };
         let img = frame::fit(img, max_edge);
         let (width, height) = (img.width, img.height);
+        let source_tiles = Arc::clone(&tiles);
         let tiles = if (src_w, src_h) != (width, height) {
             if let Some(last) = self.last_tile.as_mut() {
                 freefall_client_core::tile_diff::scale_tile_diff_coords(last, src_w, src_h, width, height);
@@ -1282,7 +1302,7 @@ impl WinCapture {
             tiles
         };
         let jpeg = self.jpeg.encode_with_quality(&img, quality)?;
-        self.sent_tiles.stage(tiles);
+        self.sent_tiles.stage_with_source(tiles, source_tiles);
         self.last_encoded_bgra = Some((region, Arc::new(img), roi_grid));
         Ok(Frame {
             jpeg,
@@ -1556,18 +1576,17 @@ impl Capture for WinCapture {
         if !same_extent(m.rect, cached.image.width, cached.image.height) {
             return Err("capture: reference monitor frame and desktop bounds disagree".into());
         }
-        let (img, _) = cached.monitor_view(
-            [m.rect[0] as f64, m.rect[1] as f64],
-            plan.region,
-            &redacted_global,
-            None,
-        )?;
+        let mut img = frame::crop(&cached.image, [m.rect[0] as f64, m.rect[1] as f64], plan.region)?;
+        if !redacted_global.is_empty() {
+            frame::redact_bgra_rects(&mut img, [plan.region[0], plan.region[1]], &redacted_global);
+        }
         let dpi = self.display_dpi(display);
         let env_edge = std::env::var("STARDIVE_MAX_EDGE").ok();
         let max_edge = frame::resolve_max_edge(img.width, img.height, dpi, env_edge.as_deref());
         let img = frame::fit(img, max_edge);
         let jpeg = self.jpeg.encode_with_quality(&img, super::jpeg::QUALITY)?;
         check_display(display, &self.monitors, &monitors())?;
+        Self::check_capture_guard()?;
         Ok(Frame {
             jpeg,
             width: img.width,
@@ -2044,12 +2063,15 @@ impl WinCapture {
         let Some(keep) = &plan.keep else {
             // Full screen: the monitor, cropped to the plan's region and password-masked.
             if let Some(norm_region) = inspect_region {
-                let (mut img, captured_at, received_fresh) =
+                let (mut img, captured_at, received_fresh, pending) =
                     self.monitor_roi_image(display, plan.region, grab_started)?;
                 if !redacted_global.is_empty() {
                     frame::redact_bgra_rects(&mut img, [plan.region[0], plan.region[1]], &redacted_global);
                 }
                 let capture_time = frame::monitor_capture_time(captured_at, received_fresh, idle_confirm);
+                let pending = (capture_time == FrameCaptureTime::Unavailable)
+                    .then_some(pending)
+                    .flatten();
                 // SAFETY: plain read-only process ID query.
                 let self_pid = unsafe { GetCurrentProcessId() };
                 let visible_windows: Vec<frame::VisibleWindow> =
@@ -2076,7 +2098,7 @@ impl WinCapture {
                         preferred_pid,
                     },
                 )?;
-                return Ok((encoded, capture_time, None));
+                return Ok((encoded, capture_time, pending));
             }
             let (img, tiles, captured_at, received_fresh, pending) =
                 self.monitor_stream(display, plan.region, &redacted_global, grab_started)?;

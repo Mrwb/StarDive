@@ -702,13 +702,70 @@ pub fn exempt_modifier_held() -> bool {
     prefix != 0 && now_ms.saturating_sub(prefix) <= DRIVE_EXEMPT_PREFIX_GRACE_MS
 }
 
+/// Live physical modifier key snapshot used to match global shortcuts directly
+/// inside `win::monitor::keyboard` even when Win32 LIFO `WH_KEYBOARD_LL` hook
+/// ordering invokes the Drive monitor BEFORE the shortcut hook fires.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LiveModifiers {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub win: bool,
+    pub lshift: bool,
+    pub rshift: bool,
+}
+
+impl LiveModifiers {
+    pub fn matches(self, b: ShortcutBinding) -> bool {
+        let shift_ok = if b.left_shift_only {
+            self.lshift && !self.rshift
+        } else if b.shift {
+            self.lshift || self.rshift
+        } else {
+            !self.lshift && !self.rshift
+        };
+        shift_ok && self.ctrl == b.ctrl && self.alt == b.alt && self.win == b.win
+    }
+
+    pub fn any_required_held(self, voice: Option<ShortcutBinding>, task: Option<ShortcutBinding>) -> bool {
+        let check = |b: ShortcutBinding| {
+            (b.ctrl && self.ctrl)
+                || (b.alt && self.alt)
+                || (b.win && self.win)
+                || (b.left_shift_only && self.lshift)
+                || (b.shift && (self.lshift || self.rshift))
+        };
+        voice.is_some_and(check) || task.is_some_and(check)
+    }
+}
+
+#[cfg(windows)]
+fn read_live_modifiers() -> LiveModifiers {
+    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    // SAFETY: plain read-only OS keyboard state queries.
+    let held = |vk: u32| unsafe { GetAsyncKeyState(vk as i32) < 0 };
+    LiveModifiers {
+        ctrl: held(VK_LCONTROL) || held(VK_RCONTROL),
+        alt: held(VK_LMENU) || held(VK_RMENU),
+        win: held(VK_LWIN) || held(VK_RWIN),
+        lshift: held(VK_LSHIFT),
+        rshift: held(VK_RSHIFT),
+    }
+}
+
+#[cfg(not(windows))]
+fn read_live_modifiers() -> LiveModifiers {
+    LiveModifiers::default()
+}
+
 /// Lock-free check called from `win::monitor::keyboard` to exempt StarDive's own
-/// voice/task shortcut prefix (350 ms) and post-trigger release (800 ms) from
-/// triggering Drive physical takeover. `Esc` is NEVER exempt.
+/// voice/task shortcut prefix (350 ms), direct trigger under Win32 LIFO hook
+/// ordering, and post-trigger release (800 ms) from triggering Drive physical
+/// takeover. `Esc` is NEVER exempt.
 pub fn should_exempt_drive_key(vk: u32, is_down: bool) -> bool {
-    should_exempt_drive_key_at(
+    should_exempt_drive_key_with_mods_at(
         vk,
         is_down,
+        read_live_modifiers(),
         exempt_now_ms(),
         unpack_binding(EXEMPT_VOICE_PACKED.load(Ordering::Acquire)),
         unpack_binding(EXEMPT_TASK_PACKED.load(Ordering::Acquire)),
@@ -726,17 +783,65 @@ pub fn should_exempt_drive_key_at(
     prefix_since: &AtomicU64,
     triggered_until: &AtomicU64,
 ) -> bool {
+    should_exempt_drive_key_with_mods_at(
+        vk,
+        is_down,
+        LiveModifiers::default(),
+        now_ms,
+        voice,
+        task,
+        prefix_since,
+        triggered_until,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn should_exempt_drive_key_with_mods_at(
+    vk: u32,
+    is_down: bool,
+    live_mods: LiveModifiers,
+    now_ms: u64,
+    voice: Option<ShortcutBinding>,
+    task: Option<ShortcutBinding>,
+    prefix_since: &AtomicU64,
+    triggered_until: &AtomicU64,
+) -> bool {
     if vk == VK_ESCAPE || (voice.is_none() && task.is_none()) {
         return false;
     }
     let is_mod = is_any_exempt_modifier(vk, voice, task);
     let is_trig = is_any_exempt_trigger(vk, voice, task);
 
+    // Direct match on trigger key-down (handles Win32 LIFO WH_KEYBOARD_LL order
+    // where `win::monitor::keyboard` executes before the global shortcut hook).
+    if is_down && is_trig {
+        let matched = voice.is_some_and(|b| b.vk == vk && live_mods.matches(b))
+            || task.is_some_and(|b| b.vk == vk && live_mods.matches(b));
+        if matched {
+            prefix_since.store(0, Ordering::Release);
+            triggered_until.store(now_ms.saturating_add(DRIVE_EXEMPT_TRIGGER_CAP_MS), Ordering::Release);
+            return true;
+        }
+    }
+
     let until = triggered_until.load(Ordering::Acquire);
     if until != 0 {
         if now_ms <= until && (is_mod || is_trig) {
             if !is_down && is_mod {
-                triggered_until.store(0, Ordering::Release);
+                // Only clear post-trigger suppression once every required modifier
+                // of the active exempt shortcuts is released (matching Mac `effective == 0`).
+                let mut remaining = live_mods;
+                match vk {
+                    VK_LSHIFT => remaining.lshift = false,
+                    VK_RSHIFT => remaining.rshift = false,
+                    VK_LCONTROL | VK_RCONTROL => remaining.ctrl = false,
+                    VK_LMENU | VK_RMENU => remaining.alt = false,
+                    VK_LWIN | VK_RWIN => remaining.win = false,
+                    _ => {}
+                }
+                if !remaining.any_required_held(voice, task) {
+                    triggered_until.store(0, Ordering::Release);
+                }
             }
             return true;
         }
@@ -1030,5 +1135,63 @@ mod tests {
         assert!(!should_exempt_drive_key_at(
             VK_A, true, 2200, voice, task, &prefix, &triggered
         ));
+
+        // LIFO WH_KEYBOARD_LL order: monitor sees trigger key-down BEFORE shortcut hook calls note_drive_exempt_triggered().
+        let p2 = AtomicU64::new(0);
+        let t2 = AtomicU64::new(0);
+        let lshift_held = LiveModifiers {
+            lshift: true,
+            ..Default::default()
+        };
+        assert!(should_exempt_drive_key_with_mods_at(
+            VK_LSHIFT,
+            true,
+            lshift_held,
+            3000,
+            voice,
+            task,
+            &p2,
+            &t2
+        ));
+        assert!(
+            should_exempt_drive_key_with_mods_at(VK_Z, true, lshift_held, 3050, voice, task, &p2, &t2),
+            "LeftShift+Z trigger key-down must be exempt even before shortcut hook fires"
+        );
+        assert!(t2.load(Ordering::Acquire) > 3050);
+
+        // Multi-modifier shortcut (Ctrl+Alt+V): releasing Ctrl while Alt is still held keeps triggered window alive.
+        let multi = ShortcutBinding::parse("Ctrl+Alt+V").unwrap();
+        let p3 = AtomicU64::new(0);
+        let t3 = AtomicU64::new(0);
+        let ctrl_alt = LiveModifiers {
+            ctrl: true,
+            alt: true,
+            ..Default::default()
+        };
+        assert!(should_exempt_drive_key_with_mods_at(
+            'V' as u32, true, ctrl_alt, 4000, multi, None, &p3, &t3
+        ));
+        assert!(should_exempt_drive_key_with_mods_at(
+            VK_LCONTROL,
+            false,
+            ctrl_alt,
+            4050,
+            multi,
+            None,
+            &p3,
+            &t3
+        ));
+        assert!(
+            t3.load(Ordering::Acquire) != 0,
+            "releasing first modifier must not clear triggered window while Alt is still held"
+        );
+        let alt_only = LiveModifiers {
+            alt: true,
+            ..Default::default()
+        };
+        assert!(should_exempt_drive_key_with_mods_at(
+            VK_LMENU, false, alt_only, 4100, multi, None, &p3, &t3
+        ));
+        assert_eq!(t3.load(Ordering::Acquire), 0);
     }
 }

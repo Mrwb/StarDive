@@ -409,7 +409,7 @@ fn client_types_match_mac_protocol_parity() {
     .unwrap();
     assert!(matches!(
         finished,
-        BrainEvent::SafetyFinished(ev) if ev.cmd_id == "c1" && ev.outcome == Some(SafetyOutcome::Allow)
+        BrainEvent::SafetyFinished(ev) if ev.cmd_id == "c1" && ev.outcome.as_deref() == Some("allow")
     ));
 
     let clock = BrainEvent::parse(r#"{"type":"clock.report","data":{"cmd_id":"c1","obs":12.0,"net":34.0,"inf":56.0}}"#)

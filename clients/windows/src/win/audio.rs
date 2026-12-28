@@ -1307,8 +1307,13 @@ fn run_capture_worker(
     }
 
     if let Some(old) = current.take() {
+        // Stop hardware capture first so no new packets race the final drain.
+        unsafe {
+            let _ = old.client.Stop();
+        }
         // On graceful manual mute stop (not emergency interrupt), drain any final
-        // buffered WASAPI mic packet before Stop() so tail syllables aren't truncated.
+        // buffered WASAPI mic packet and flush partial samples still in the packetizer
+        // so tail syllables aren't truncated (1:1 with macOS `MicRecording.finish`).
         if !discard_tail.load(Ordering::Acquire) {
             mono.clear();
             if unsafe { drain_capture_packets(&old.capture, old.format, &mut mono) }.is_ok() && !mono.is_empty() {
@@ -1334,9 +1339,20 @@ fn run_capture_worker(
                     }
                 }
             }
-        }
-        unsafe {
-            let _ = old.client.Stop();
+            match &sink {
+                PacketSink::Base64(cb) => {
+                    packetizer_b64.flush(|b64, rms| {
+                        packets_sent.fetch_add(1, Ordering::Relaxed);
+                        cb(&config.stream_id, b64, rms);
+                    });
+                }
+                PacketSink::Raw20ms(cb) => {
+                    packetizer_20ms.flush(|raw, rms| {
+                        packets_sent.fetch_add(1, Ordering::Relaxed);
+                        cb(&config.stream_id, raw, rms);
+                    });
+                }
+            }
         }
     }
     aec.clear();

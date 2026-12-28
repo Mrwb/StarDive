@@ -254,19 +254,52 @@ const CAPTURE_MASK_FLIGHT_TIMEOUT: Duration = Duration::from_millis(1200);
 const CAPTURE_MASK_MAX_FIELDS: i32 = 128;
 
 /// Fast single-element focused password probe (1:1 with macOS `SecureFieldMask.focusedField`).
-/// Never walks window subtrees so it completes in a few milliseconds and only returns `Hold`
-/// when a confirmed password control lacks valid bounds.
+/// Walks up to 4 same-PID ancestors so Chromium/Electron/XAML inner text nodes inside a
+/// password control never leak, and fails closed (`Hold`) when a foreground UIA query errors
+/// or a password control lacks valid bounds.
 fn probe_focused_password(uia: &IUIAutomation, target: Option<TargetBinding>) -> FocusedPasswordCheck {
     // SAFETY: read-only single-element UIA query on its own fast MTA worker. Only bounds leave.
     unsafe {
-        let Ok(focused) = uia.GetFocusedElement() else {
-            return FocusedPasswordCheck::None;
+        let front = GetForegroundWindow();
+        let front_pid = if front.is_invalid() {
+            0
+        } else {
+            probe::owner_of(front).0
         };
-        let in_scope = target.is_none_or(|t| focused.CurrentProcessId().ok().map(|p| p as u32) == Some(t.pid));
-        if !in_scope || !focused.CurrentIsPassword().is_ok_and(|b| b.as_bool()) {
+        if front_pid == std::process::id() {
             return FocusedPasswordCheck::None;
         }
-        match focused.CurrentBoundingRectangle() {
+        if let Some(t) = target
+            && front_pid != 0
+            && front_pid != t.pid
+        {
+            return FocusedPasswordCheck::None;
+        }
+        let focused = match uia.GetFocusedElement() {
+            Ok(el) => el,
+            Err(_) => {
+                // Fail closed when a real external foreground window is present;
+                // allow empty focus only when there is no foreground window (e.g. desktop).
+                return if front_pid != 0 {
+                    FocusedPasswordCheck::Hold
+                } else {
+                    FocusedPasswordCheck::None
+                };
+            }
+        };
+        let focused_pid = match focused.CurrentProcessId() {
+            Ok(p) if p > 0 => p as u32,
+            _ => return FocusedPasswordCheck::Hold,
+        };
+        if focused_pid == std::process::id() {
+            return FocusedPasswordCheck::None;
+        }
+        if let Some(t) = target
+            && focused_pid != t.pid
+        {
+            return FocusedPasswordCheck::None;
+        }
+        let rect_or_hold = |el: &IUIAutomationElement| match el.CurrentBoundingRectangle() {
             Ok(r) if r.right > r.left && r.bottom > r.top => FocusedPasswordCheck::Rect([
                 r.left as f64,
                 r.top as f64,
@@ -274,29 +307,60 @@ fn probe_focused_password(uia: &IUIAutomation, target: Option<TargetBinding>) ->
                 (r.bottom - r.top) as f64,
             ]),
             _ => FocusedPasswordCheck::Hold,
+        };
+        match focused.CurrentIsPassword() {
+            Ok(b) if b.as_bool() => return rect_or_hold(&focused),
+            Ok(_) => {}
+            Err(_) => return FocusedPasswordCheck::Hold,
         }
+        // Walk up to 4 same-PID ancestors to catch inner text/caret nodes inside password boxes.
+        if let Ok(walker) = uia.RawViewWalker() {
+            let mut cur = focused;
+            for _ in 0..4 {
+                let Ok(parent) = walker.GetParentElement(&cur) else {
+                    break;
+                };
+                let Ok(p_pid) = parent.CurrentProcessId() else {
+                    break;
+                };
+                if p_pid as u32 != focused_pid {
+                    break;
+                }
+                match parent.CurrentIsPassword() {
+                    Ok(b) if b.as_bool() => return rect_or_hold(&parent),
+                    Ok(_) => {}
+                    Err(_) => return FocusedPasswordCheck::Hold,
+                }
+                cur = parent;
+            }
+        }
+        FocusedPasswordCheck::None
     }
 }
 
 /// Best-effort async scan of ONLY the single foreground (or bound target) application's
-/// visible windows (1:1 with macOS `SecureFieldMask.scanSecure(pid:)`).
-/// Never walks unrelated background desktop apps and never holds frames while scanning.
-fn scan_app_secure_fields(uia: &IUIAutomation, region: [f64; 4], scan_pid: u32) -> Vec<[f64; 4]> {
+/// visible windows across ALL displays (1:1 with macOS `SecureFieldMask.scanSecure(pid:)`).
+/// Clips per-frame later in `frame::tile_redacted_rects` so multi-display `#702` caches never
+/// drop another monitor's password fields, and uses `winlist::owner` so Store/UWP apps are covered.
+fn scan_app_secure_fields(uia: &IUIAutomation, scan_pid: u32) -> Vec<[f64; 4]> {
     let mut rects: Vec<[f64; 4]> = Vec::new();
     if scan_pid == 0 || scan_pid == std::process::id() {
         return rects;
     }
-    let region_f = RectF::new(region[0] as f32, region[1] as f32, region[2] as f32, region[3] as f32);
     // SAFETY: read-only UIA queries scoped to one process on the background MTA worker.
     unsafe {
         let Ok(condition) = uia.CreatePropertyCondition(UIA_IsPasswordPropertyId, &VARIANT::from(true)) else {
             return rects;
         };
         for w in probe::raw_windows() {
-            if !w.visible || w.cloaked || w.iconic || w.pid != scan_pid || !rect(w.bounds).intersects(region_f) {
+            if !w.visible || w.cloaked || w.iconic {
                 continue;
             }
-            let Ok(root) = uia.ElementFromHandle(probe::hwnd(w.hwnd)) else {
+            let (owner_pid, root_hwnd) = crate::winlist::owner(&w);
+            if owner_pid != scan_pid {
+                continue;
+            }
+            let Ok(root) = uia.ElementFromHandle(probe::hwnd(root_hwnd)) else {
                 continue;
             };
             let Ok(fields) = root.FindAll(TreeScope_Subtree, &condition) else {
@@ -366,7 +430,7 @@ impl CaptureSecureMask {
 
     pub fn rects_for_capture(
         &mut self,
-        region: [f64; 4],
+        _region: [f64; 4],
         target: Option<TargetBinding>,
         blocking_budget_ms: u64,
     ) -> SecureMaskVerdict {
@@ -375,11 +439,12 @@ impl CaptureSecureMask {
         let now = Instant::now();
 
         // 1. Fast single-element focused password probe (never queued behind subtree scans).
+        // Fail closed (`Hold`) on timeout/busy/COM failure matching macOS `Prober.run`.
         let focus_budget = blocking_budget_ms.clamp(25, 80);
         let focused = query_on(&FOCUSED_MASK_WORKER, focus_budget, move |uia| {
             Some(probe_focused_password(uia, target))
         })
-        .unwrap_or(FocusedPasswordCheck::None);
+        .unwrap_or(FocusedPasswordCheck::Hold);
         if focused == FocusedPasswordCheck::Hold {
             return SecureMaskVerdict::Hold;
         }
@@ -400,11 +465,11 @@ impl CaptureSecureMask {
             }
         }
 
-        // 3. Schedule best-effort async scan for ONLY the bound target PID or current foreground PID.
+        // 3. Schedule best-effort async scan for ONLY the bound target PID or current foreground owner PID.
         // SAFETY: plain read of the current foreground HWND.
         let front_pid = target
             .map(|t| t.pid)
-            .unwrap_or_else(|| probe::pid_of(unsafe { GetForegroundWindow() }));
+            .unwrap_or_else(|| probe::owner_of(unsafe { GetForegroundWindow() }).0);
         if front_pid != 0 && front_pid != std::process::id() {
             let pid_changed = front_pid != self.last_completed_pid;
             let stale = self
@@ -417,7 +482,7 @@ impl CaptureSecureMask {
             if need_new_flight {
                 let (tx, rx) = mpsc::sync_channel(1);
                 let sent = worker(&CAPTURE_MASK_WORKER).try_send(Box::new(move |uia| {
-                    let _ = tx.send(scan_app_secure_fields(uia, region, front_pid));
+                    let _ = tx.send(scan_app_secure_fields(uia, front_pid));
                 }));
                 if sent.is_ok() {
                     self.flight = Some((front_pid, now + CAPTURE_MASK_FLIGHT_TIMEOUT, rx));
@@ -467,7 +532,7 @@ fn read_focused_text_for_pid(uia: &IUIAutomation, pid: u32, max_chars: usize) ->
     // SAFETY: read-only single-element UIA check on the foreground process's focused text control.
     unsafe {
         let front = GetForegroundWindow();
-        if front.is_invalid() || probe::pid_of(front) != pid {
+        if front.is_invalid() || probe::owner_of(front).0 != pid {
             return None;
         }
         let focused = uia.GetFocusedElement().ok()?;
@@ -522,10 +587,11 @@ pub(super) fn verify_drive_type_readback(typed: &str, snapshot: DriveTextSnapsho
         if super::interrupt::check().is_err() {
             return false;
         }
-        if attempt > 0 && Instant::now() > deadline {
+        let rem_ms = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
+        if attempt > 0 && rem_ms == 0 {
             break;
         }
-        if let Some(after) = query_on(&DRIVE_TEXT_WORKER, 40, move |uia| {
+        if let Some(after) = query_on(&DRIVE_TEXT_WORKER, rem_ms.clamp(1, 40), move |uia| {
             read_focused_text_for_pid(uia, pid, max_after)
         }) && text_insertion_verified(typed, &snapshot.before, &after)
         {

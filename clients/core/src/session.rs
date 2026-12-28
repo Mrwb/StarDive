@@ -330,6 +330,23 @@ fn dialogue_verb_tag(line: &Line) -> &'static str {
     }
 }
 
+/// True for non-acting commands (`wait`, `say`/`done`/`note`/`task`/`inspect`/`point`,
+/// `release all`, and overlay `draw`/`clear`/`copy`) that must NOT wipe an issued
+/// Dialogue Consent token (`dialogue_confirm`), matching macOS `ClientSession.pump()`.
+fn preserves_dialogue_confirm(line: &str) -> bool {
+    if matches!(lines::parse(line), Ok(Line::Wait { .. } | Line::NoInput { .. }))
+        || matches!(lines::parse(line), Ok(Line::Release { key }) if key == "all")
+    {
+        return true;
+    }
+    let trimmed = line.trim();
+    if trimmed == "clear" {
+        return true;
+    }
+    let first = trimmed.split_whitespace().next().unwrap_or("");
+    matches!(first, "draw" | "copy")
+}
+
 fn points_within_px(a: Option<(f64, f64)>, b: Option<(f64, f64)>, max_px: f64) -> bool {
     match (a, b) {
         (Some((ax, ay)), Some((bx, by))) => (ax - bx).hypot(ay - by) <= max_px,
@@ -429,6 +446,14 @@ pub struct Client<T: Transport> {
     last_halt_at: Option<f64>,
     /// True when `session.created` confirmed `discard_audio == true`.
     brain_discard_audio: bool,
+    /// Bounded 512-entry per-session deduplication ring for `computer.commands`
+    /// (`cmd_id`), matching macOS `SeenCommands.swift`.
+    seen_cmd_ids: VecDeque<String>,
+    /// Most recent non-password accessibility focus metadata (5 s TTL, never password).
+    last_ax_focus: Option<(crate::protocol::AxFocus, Instant)>,
+    /// Most recent timestamp a high-risk dialog was observed (5 s TTL) so Gate 4
+    /// AX timeouts fail closed even on non-sensitive turns (`LocalAXGuard`).
+    last_high_risk_dialog: Option<Instant>,
 }
 
 impl<T: Transport> Client<T> {
@@ -497,6 +522,9 @@ impl<T: Transport> Client<T> {
             escape_pressed: false,
             last_halt_at: None,
             brain_discard_audio: false,
+            seen_cmd_ids: VecDeque::with_capacity(512),
+            last_ax_focus: None,
+            last_high_risk_dialog: None,
         }
     }
 
@@ -582,9 +610,10 @@ impl<T: Transport> Client<T> {
         let held = self.b.input.held();
         let probe_ptr = self.b.probe.pointer();
         let held_reason = self.frames_held.as_ref().map(|(why, _)| why.clone());
+        let prev_held = self.last_state_wire.as_ref().is_some_and(|k| k.3.is_some());
         if self.binding().is_some() {
             let frontmost_opt = self.b.probe.frontmost();
-            if frontmost_opt.is_none() && probe_ptr.is_none() && held_reason.is_none() {
+            if frontmost_opt.is_none() && probe_ptr.is_none() && held_reason.is_none() && !prev_held {
                 return Ok(());
             }
             let frontmost = frontmost_opt.flatten();
@@ -604,7 +633,7 @@ impl<T: Transport> Client<T> {
         }
 
         let Some(ptr) = probe_ptr else {
-            if held_reason.is_none() {
+            if held_reason.is_none() && !prev_held {
                 return Ok(());
             }
             let key = (held.clone(), None, None, held_reason);
@@ -847,6 +876,11 @@ impl<T: Transport> Client<T> {
     /// Send `session.create` and wait for `session.created`.
     pub fn start(&mut self, timeout: Duration) -> Result<SessionCreated, String> {
         self.review = None;
+        self.dialogue_confirm = None;
+        self.frames_held = None;
+        self.seen_cmd_ids.clear();
+        self.last_ax_focus = None;
+        self.last_high_risk_dialog = None;
         self.private_click_owner = None;
         self.raixis_qwen_live = false;
         self.interrupted = false;
@@ -1278,6 +1312,8 @@ impl<T: Transport> Client<T> {
     fn clear_observations(&mut self) {
         self.review = None;
         self.dialogue_confirm = None;
+        self.last_ax_focus = None;
+        self.last_high_risk_dialog = None;
         self.clear_pending_inspect();
         self.frames.clear();
         self.frame_times.clear();
@@ -1495,6 +1531,7 @@ impl<T: Transport> Client<T> {
             }
             None
         };
+        let inspect_region = (!self.display_segments_active).then_some(inspect_region).flatten();
         let timed = self.private_click_active() && plan.windows == Some(1) && inspect_region.is_none();
         let result = self.b.capture.grab_with_options(
             display,
@@ -1509,11 +1546,17 @@ impl<T: Transport> Client<T> {
         let crop_region = self.b.capture.take_last_crop_region();
         let (frame, reported) = match result {
             Ok(frame) => {
-                self.frames_held = None;
+                if self.frames_held.take().is_some() {
+                    let _ = self.sync_state();
+                }
                 frame
             }
             Err(err) if err == crate::backend::CAPTURE_FRAME_HELD => {
                 self.invalidate_private_frames();
+                self.dialogue_confirm = None;
+                self.review = None;
+                self.last_ax_focus = None;
+                self.clear_pending_inspect();
                 if self.frames_held.is_none() {
                     self.frames_held = Some(("password".into(), self.now()));
                 }
@@ -1544,7 +1587,7 @@ impl<T: Transport> Client<T> {
         let seq = self.seq;
         let size = [frame.width, frame.height];
         let private = plan.keep.is_some();
-        if crop_region.is_some() {
+        if crop_region.is_some() && !self.display_segments_active {
             if let Err(err) = self
                 .t
                 .send_binary(media::encode(MediaKind::ScreenFrame, self.now(), seq, &frame.jpeg))
@@ -1990,6 +2033,7 @@ impl<T: Transport> Client<T> {
             BrainEvent::SessionCreated(c) => {
                 self.session = Some(c.session.clone());
                 self.brain_discard_audio = c.discard_audio == Some(true);
+                self.seen_cmd_ids.clear();
             }
             BrainEvent::Label(l) => {
                 if l.label == "Working" && self.review.as_ref().is_some_and(|r| r.shown && !r.approved) {
@@ -2023,6 +2067,9 @@ impl<T: Transport> Client<T> {
                     }
                     return Ok(());
                 }
+                if self.frames_held.is_some() {
+                    return Ok(());
+                }
                 let captured_ts = self.captured_ts_for(ink.frame_seq);
                 let prior_epoch = self.final_gate.min_accepted_epoch();
                 if !self
@@ -2050,11 +2097,27 @@ impl<T: Transport> Client<T> {
             BrainEvent::Say(s) => push_bounded(&mut self.said, s.text.clone()),
             BrainEvent::Error(e) => push_bounded(&mut self.log, format!("brain error {}: {}", e.code, e.message)),
             BrainEvent::Commands(c) => {
-                if let Some(incoming_epoch) = c.cmds.iter().filter_map(|cmd| cmd.epoch).max() {
+                let mut fresh: Vec<WireCommand> = Vec::with_capacity(c.cmds.len());
+                for cmd in &c.cmds {
+                    if !cmd.cmd_id.is_empty() {
+                        if self.seen_cmd_ids.iter().any(|id| id == &cmd.cmd_id) {
+                            continue;
+                        }
+                        if self.seen_cmd_ids.len() >= 512 {
+                            self.seen_cmd_ids.pop_front();
+                        }
+                        self.seen_cmd_ids.push_back(cmd.cmd_id.clone());
+                    }
+                    fresh.push(cmd.clone());
+                }
+                if fresh.is_empty() {
+                    return Ok(());
+                }
+                if let Some(incoming_epoch) = fresh.iter().filter_map(|cmd| cmd.epoch).max() {
                     let prior_epoch = self.final_gate.min_accepted_epoch();
                     self.preempt_stale_queue_for_epoch(incoming_epoch, prior_epoch);
                 }
-                self.queue.extend(c.cmds.iter().cloned());
+                self.queue.extend(fresh);
                 self.sync_agent_busy(false);
                 self.run_queue()?;
             }
@@ -2145,6 +2208,13 @@ impl<T: Transport> Client<T> {
                 } else {
                     Default::default()
                 };
+                if inspection
+                    .elements
+                    .iter()
+                    .any(|e| e.dialog.as_deref().is_some_and(ax_guard::is_high_risk_dialog_text))
+                {
+                    self.last_high_risk_dialog = Some(Instant::now());
+                }
                 let app = match &self.cfg.scope {
                     CaptureScope::Private { name, .. } => Some(name.clone()),
                     CaptureScope::FullScreen { .. } => None,
@@ -2172,6 +2242,8 @@ impl<T: Transport> Client<T> {
                 if !self.stopped
                     && self.guard.tripped().is_none()
                     && !self.private_click_active()
+                    && !self.display_segments_active
+                    && self.frames_held.is_none()
                     && self.b.capture.supports_frame_inspect()
                     && (1280..=4096).contains(&req.max_edge)
                 {
@@ -2247,6 +2319,17 @@ impl<T: Transport> Client<T> {
             BrainEvent::LiveState(st) => {
                 if !st.on && st.task_active != Some(true) {
                     self.flush_voice();
+                    self.seed_live = false;
+                    self.raixis_qwen_live = false;
+                    self.queue.clear();
+                    self.wake = None;
+                    self.clear_pending_inspect();
+                    self.release_input();
+                    self.sync_agent_busy(false);
+                    self.reset_private_state();
+                    if let Some(overlay) = self.b.overlay.as_mut() {
+                        overlay.clear();
+                    }
                 }
             }
             BrainEvent::LiveTranscript(_)
@@ -2298,11 +2381,21 @@ impl<T: Transport> Client<T> {
                 .ok()
                 .and_then(|l| lines::close_chord(&l, &self.b.input.held(), self.cfg.platform.as_deref()))
                 .is_some();
+            let is_direct_review = (self.seed_live
+                || c.epoch.is_some()
+                || c.sensitive_intent == Some(true)
+                || c.confirm_handoff == Some(true))
+                && !self.private_click_active()
+                && c.private_click_seq.is_none()
+                && c.after_click.is_none();
             let result = self.execute(&c);
             if self.final_gate.stopped() {
                 return self.send_user_stop();
             }
-            let failed_flush = !result.ok && (result.error.as_deref() == Some("effect_unknown") || is_close_cmd);
+            let failed_flush = !result.ok
+                && ((is_direct_review && result.error.as_deref() != Some("stale_context"))
+                    || result.error.as_deref() == Some("effect_unknown")
+                    || is_close_cmd);
             if !self.queue.is_empty() {
                 self.finished.push(result);
                 self.queue.pop_front();
@@ -2407,7 +2500,11 @@ impl<T: Transport> Client<T> {
         let mut pointer_anim: Option<(u64, &'static str)> = None;
         let pre_run = Instant::now();
         let pending = self.review.take();
-        let dialogue_pending = self.dialogue_confirm.take();
+        let dialogue_pending = if c.confirm_token.is_some() || !preserves_dialogue_confirm(&c.line) {
+            self.dialogue_confirm.take()
+        } else {
+            None
+        };
         // Take both challenges before validation so failed, mismatched, and tokenless retries
         // cannot reuse an earlier single-use token.
         let (outcome, bound_at) = if let Some(incoming_token) = c.confirm_token.as_ref() {
@@ -3019,6 +3116,10 @@ impl<T: Transport> Client<T> {
         pointer_anim: &mut Option<(u64, &'static str)>,
     ) -> Result<Value, String> {
         if let Some(raw_latest) = c.private_click_seq.as_ref() {
+            if self.frames_held.is_some() {
+                self.lose_bound_text();
+                return Err("stale_target".into());
+            }
             let res = self.run_private_click(c, raw_latest);
             if res.is_err() {
                 self.lose_bound_text();
@@ -3051,6 +3152,10 @@ impl<T: Transport> Client<T> {
             return Err("stale_target".into());
         }
         if c.after_click.is_some() {
+            if self.frames_held.is_some() {
+                self.lose_bound_text();
+                return Err("stale_target".into());
+            }
             return self.run_bound_type(c).0;
         }
         if self.stopped {
@@ -3154,13 +3259,17 @@ impl<T: Transport> Client<T> {
         self.b.capture.verify_display()?;
         let can_bind = target.is_some() || (self.cfg.owner_token.is_some() && self.b.input.screen_background());
         safety::check_mode(self.cfg.mode, c.mode, can_bind)?;
-        if line.is_element() || c.open_folder.is_some() {
-            return self.run_element(c, &line);
-        }
         if matches!(&line, Line::Release { key } if key == "all") {
             // The brain's own `release all` ends a drag where the pointer is.
             let released = self.release(false);
             return Ok(json!({ "via": "hid-events", "released": released }));
+        }
+        if self.frames_held.is_some() {
+            self.lose_bound_text();
+            return Err("stale_target".into());
+        }
+        if line.is_element() || c.open_folder.is_some() {
+            return self.run_element(c, &line);
         }
         if let Line::Open { target } = &line {
             self.last_open_id = None;
@@ -3271,10 +3380,17 @@ impl<T: Transport> Client<T> {
                 _ => None,
             };
             let pointer_review = ax_guard::needs_pointer_review(&line);
-            let point_f = events.iter().find_map(|e| match e {
-                plan::PlannedEvent::MouseMove { x, y } if pointer_review => Some((*x, *y)),
-                _ => None,
-            });
+            let point_f = if pointer_review {
+                events
+                    .iter()
+                    .find_map(|e| match e {
+                        plan::PlannedEvent::MouseMove { x, y } => Some((*x, *y)),
+                        _ => None,
+                    })
+                    .or_else(|| self.b.probe.pointer().map(|p| (p.x, p.y)))
+            } else {
+                None
+            };
             let drop_point_f = if matches!(&line, Line::Drag { .. }) {
                 events.iter().rev().find_map(|e| match e {
                     plan::PlannedEvent::MouseMove { x, y } => Some((*x, *y)),
@@ -3365,11 +3481,39 @@ impl<T: Transport> Client<T> {
                 };
                 let outcome = if let Some(pt) = point_f {
                     Some(self.inspect_pointer_outcome(pt, drop_point_f, target, ax_budget))
+                } else if pointer_review {
+                    // Pointer press without readable coordinates (e.g. `hold mouse` with no probe):
+                    // fail closed on sensitive turns rather than skipping Gate 4.
+                    Some(ax_guard::AxReadOutcome::Empty)
                 } else if is_focus_key {
                     Some(self.b.ax.review_focused_with_budget(target, ax_budget))
                 } else {
                     None
                 };
+                if let Some(snap) = outcome.as_ref().and_then(|v| v.snapshot()) {
+                    if ax_guard::is_high_risk_dialog_text(&snap.dialog) {
+                        self.last_high_risk_dialog = Some(Instant::now());
+                    }
+                    let focus_title = if !snap.title.is_empty() {
+                        snap.title.clone()
+                    } else {
+                        snap.label.clone()
+                    };
+                    if !snap.role.is_empty() && !focus_title.is_empty() {
+                        self.last_ax_focus = Some((
+                            crate::protocol::AxFocus {
+                                role: snap.role.clone(),
+                                title: focus_title,
+                                context: (!snap.dialog.is_empty()).then(|| snap.dialog.clone()),
+                                after_cmd: Some(c.cmd_id.clone()),
+                            },
+                            Instant::now(),
+                        ));
+                    }
+                }
+                let has_high_risk_dialog = self
+                    .last_high_risk_dialog
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(5));
                 let veto: Option<(&'static str, String)> = if let Some(label) = chord {
                     Some((
                         "local_ax_guard_cancelled",
@@ -3383,40 +3527,33 @@ impl<T: Transport> Client<T> {
                         "local_ax_guard_cancelled",
                         format!("即将执行删除按键（{del_label}），确认仅执行本次操作？"),
                     ))
+                } else if let Some(label) = send_chord {
+                    // Match macOS ClientSession (`sendChordRisk`): Ctrl/Cmd+Return
+                    // unconditionally requires review regardless of focused sub-control.
+                    Some((
+                        "local_ax_guard_cancelled",
+                        format!("快捷键「{label}」可能直接发送消息或提交表单，确认执行？"),
+                    ))
                 } else {
-                    let from_outcome = outcome.as_ref().and_then(|v| {
-                        match ax_guard::evaluate_outcome(v, pointer_review, is_return_submit, sensitive) {
+                    outcome.as_ref().and_then(|v| {
+                        match ax_guard::evaluate_outcome(
+                            v,
+                            pointer_review,
+                            is_return_submit,
+                            sensitive || has_high_risk_dialog,
+                        ) {
                             LocalRiskDecision::RequireReview {
                                 refusal_error, summary, ..
                             } => Some((refusal_error, summary)),
                             LocalRiskDecision::Allow => None,
                         }
-                    });
-                    if from_outcome.is_some() {
-                        from_outcome
-                    } else if let Some(label) = send_chord {
-                        let is_search_or_safe = outcome
-                            .as_ref()
-                            .and_then(|v| v.snapshot())
-                            .is_some_and(|s| ax_guard::is_backs_out(s) || ax_guard::is_search_or_address_field(s));
-                        if !is_search_or_safe {
-                            Some((
-                                "local_ax_guard_cancelled",
-                                format!("快捷键「{label}」可能直接发送消息或提交表单，确认执行？"),
-                            ))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
+                    })
                 };
                 if let Some((error, summary)) = veto {
                     self.final_gate.record_veto(FinalReviewVetoGate::Gate4HighRiskSemantic);
                     let dialogue_handoff = c.confirm_handoff == Some(true)
                         && c.confirm_token.is_none()
                         && (self.seed_live || c.epoch.is_some())
-                        && self.queue.len() <= 1
                         && self.cfg.confirm == ConfirmPolicy::Defer
                         && self.cfg.owner_token.is_some();
                     if dialogue_handoff {
@@ -3887,12 +4024,24 @@ impl<T: Transport> Client<T> {
             Some((why, since)) => (Some(why.clone()), Some(*since)),
             None => (None, None),
         };
+        let frontmost_app = privacy::frontmost_for_wire(frontmost, &self.cfg.scope);
+        let frontmost_bundle = frontmost_app
+            .as_ref()
+            .and_then(|_| frontmost.and_then(|b| self.b.probe.frontmost_bundle(b)));
+        let ax_focus = if self.frames_held.is_none() {
+            self.last_ax_focus
+                .as_ref()
+                .filter(|(_, at)| at.elapsed() < Duration::from_secs(5))
+                .map(|(f, _)| f.clone())
+        } else {
+            None
+        };
         let state = ClientState {
             held,
-            frontmost_app: privacy::frontmost_for_wire(frontmost, &self.cfg.scope),
-            frontmost_bundle: None,
+            frontmost_app,
+            frontmost_bundle,
             pointer,
-            ax_focus: None,
+            ax_focus,
             frames_held,
             frames_held_since,
         };
@@ -5461,7 +5610,8 @@ mod tests {
                 send_cmd(c, peer, json!([plain_click(id, 8)]))[0]["observed"],
                 json!({"via": "pid-events", "screen_x": "500", "screen_y": "350"})
             );
-            assert_eq!(send_cmd(c, peer, json!([bare_type("ok", "ok", 8)]))[0]["ok"], true);
+            let ok_id = format!("ok-{id}");
+            assert_eq!(send_cmd(c, peer, json!([bare_type(&ok_id, "ok", 8)]))[0]["ok"], true);
         };
         confirm_non_text(&mut c, &mut peer, "c_none");
         let mut unicode = posted_unicode(&h);
@@ -5480,20 +5630,25 @@ mod tests {
         confirm_non_text(&mut c, &mut peer, "c_none2");
         unicode += 1;
         assert_eq!(posted_unicode(&h), unicode);
-        for bad in [
+        for (idx, bad) in [
             [10, 20, 0, 20],
             [10, 20, 5, 20],
             [10, 20, 2, 0],
             [10, 20, 2, 129],
             [1279, 20, 2, 20],
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             s.borrow_mut()
                 .bind_results
                 .push_back(Ok(Some(FakeBoundHandle::new(bad))));
+            let cid = format!("bad_c_{idx}");
+            let bid = format!("bc_{idx}");
             let r = send_cmd(
                 &mut c,
                 &mut peer,
-                json!([plain_click("bad_c", 8), bare_type("bc", "x", 8)]),
+                json!([plain_click(&cid, 8), bare_type(&bid, "x", 8)]),
             );
             assert_eq!(
                 (r[0]["error"].as_str(), r[1]["error"].as_str()),
@@ -5502,7 +5657,7 @@ mod tests {
             );
         }
         let calls = s.borrow().bind_calls.len();
-        for variant in [
+        for (v_idx, variant) in [
             "click 640 400 left",
             "click 640 400 x1",
             "click 640  400",
@@ -5514,7 +5669,10 @@ mod tests {
             "click 0640 400",
             "click 640 400 right",
             "double 640 400",
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let posted = h.posted.borrow().len();
             s.borrow_mut()
                 .bind_results
@@ -5522,7 +5680,7 @@ mod tests {
             let res = send_cmd(
                 &mut c,
                 &mut peer,
-                json!([{"cmd_id":"nc","line":variant,"seq":8,"frame_seq":8,"mode":"background"}]),
+                json!([{"cmd_id":format!("nc_{v_idx}"),"line":variant,"seq":8,"frame_seq":8,"mode":"background"}]),
             );
             assert_eq!(res[0]["observed"]["via"], json!("pid-events"), "{variant}");
             assert!(res[0]["observed"]["screen_x"].is_string(), "{variant}");
@@ -5714,10 +5872,11 @@ mod tests {
             (pclick("pc_early", 1, 99), Some("stale_target")),
         ] {
             let click_seq = c.seq;
+            let click_id = format!("c1_{click_seq}");
             let handle = FakeBoundHandle::new([100, 100, 2, 20]);
             s.borrow_mut().bind_results.push_back(Ok(Some(handle.clone())));
             assert_eq!(
-                send_cmd(&mut c, &mut peer, json!([plain_click("c1", click_seq)]))[0]["observed"]["text_target"],
+                send_cmd(&mut c, &mut peer, json!([plain_click(&click_id, click_seq)]))[0]["observed"]["text_target"],
                 "bound"
             );
             assert!(c.capture_once().unwrap());
@@ -5729,10 +5888,12 @@ mod tests {
             if cmd.get("frame_seq").is_some() && cmd.get("private_click_seq").is_none() {
                 cmd["frame_seq"] = json!(seq);
             }
+            let tid = format!("t1_{seq}");
+            let bid = format!("b1_{seq}");
             let r = send_cmd(
                 &mut c,
                 &mut peer,
-                json!([cmd.clone(), btype("t1", "x", seq, "c1"), bare_type("b1", "x", seq)]),
+                json!([cmd.clone(), btype(&tid, "x", seq, &click_id), bare_type(&bid, "x", seq)]),
             );
             assert_eq!(
                 (

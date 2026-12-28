@@ -180,7 +180,16 @@ unsafe extern "system" fn keyboard(code: i32, wparam: WPARAM, lparam: LPARAM) ->
 static ISLAND_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static CONFIRM_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static ANSWER_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
-static PINNED_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static PINNED_HWNDS: [std::sync::atomic::AtomicIsize; 8] = [
+    std::sync::atomic::AtomicIsize::new(0),
+    std::sync::atomic::AtomicIsize::new(0),
+    std::sync::atomic::AtomicIsize::new(0),
+    std::sync::atomic::AtomicIsize::new(0),
+    std::sync::atomic::AtomicIsize::new(0),
+    std::sync::atomic::AtomicIsize::new(0),
+    std::sync::atomic::AtomicIsize::new(0),
+    std::sync::atomic::AtomicIsize::new(0),
+];
 pub fn set_island_window(hwnd: isize) {
     ISLAND_HWND.store(hwnd, Ordering::Release);
 }
@@ -191,21 +200,51 @@ pub fn set_answer_window(hwnd: isize) {
     ANSWER_HWND.store(hwnd, Ordering::Release);
 }
 pub fn set_pinned_window(hwnd: isize) {
-    PINNED_HWND.store(hwnd, Ordering::Release);
+    PINNED_HWNDS[0].store(hwnd, Ordering::Release);
+}
+pub fn add_pinned_window(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    for slot in &PINNED_HWNDS {
+        if slot.load(Ordering::Acquire) == hwnd {
+            return;
+        }
+    }
+    for slot in &PINNED_HWNDS {
+        if slot
+            .compare_exchange(0, hwnd, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return;
+        }
+    }
+}
+pub fn remove_pinned_window(hwnd: isize) {
+    if hwnd == 0 {
+        return;
+    }
+    for slot in &PINNED_HWNDS {
+        let _ = slot.compare_exchange(hwnd, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
 }
 
 fn is_own_overlay_point(pt: windows::Win32::Foundation::POINT) -> bool {
     let island = ISLAND_HWND.load(Ordering::Acquire);
     let confirm = CONFIRM_HWND.load(Ordering::Acquire);
     let answer = ANSWER_HWND.load(Ordering::Acquire);
-    let pinned = PINNED_HWND.load(Ordering::Acquire);
-    if island == 0 && confirm == 0 && answer == 0 && pinned == 0 {
+    let any_pinned = PINNED_HWNDS.iter().any(|s| s.load(Ordering::Acquire) != 0);
+    if island == 0 && confirm == 0 && answer == 0 && !any_pinned {
         return false;
     }
     use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, WindowFromPoint};
     // SAFETY: read-only Win32 hit-test on the cursor coordinate from MSLLHOOKSTRUCT.
     let root = unsafe { GetAncestor(WindowFromPoint(pt), GA_ROOT) }.0 as isize;
-    root != 0 && (root == island || root == confirm || root == answer || root == pinned)
+    root != 0
+        && (root == island
+            || root == confirm
+            || root == answer
+            || PINNED_HWNDS.iter().any(|s| s.load(Ordering::Acquire) == root))
 }
 
 unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -220,6 +259,8 @@ unsafe extern "system" fn mouse(code: i32, wparam: WPARAM, lparam: LPARAM) -> LR
                 | hooks::WM_LBUTTONUP
                 | hooks::WM_RBUTTONDOWN
                 | hooks::WM_RBUTTONUP
+                | hooks::WM_MOUSEWHEEL
+                | hooks::WM_MOUSEHWHEEL
         );
         if is_own_ui_msg && m.dwExtraInfo != crate::keys::EXTRA_INFO && is_own_overlay_point(m.pt) {
             return unsafe { CallNextHookEx(None, code, wparam, lparam) };

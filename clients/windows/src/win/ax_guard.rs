@@ -16,9 +16,10 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement, TreeScope_Element,
-    UIA_ButtonControlTypeId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId,
-    UIA_EditControlTypeId, UIA_HelpTextPropertyId, UIA_IsDialogPropertyId, UIA_IsPasswordPropertyId,
-    UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId, UIA_ProcessIdPropertyId, UIA_WindowControlTypeId,
+    UIA_ButtonControlTypeId, UIA_ClassNamePropertyId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId,
+    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_HelpTextPropertyId, UIA_IsDialogPropertyId,
+    UIA_IsPasswordPropertyId, UIA_NamePropertyId, UIA_NativeWindowHandlePropertyId, UIA_ProcessIdPropertyId,
+    UIA_TextControlTypeId, UIA_WindowControlTypeId, UIA_WindowIsModalPropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetDlgItem, GetWindowTextW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_USER,
@@ -155,10 +156,17 @@ fn open() -> windows::core::Result<(IUIAutomation, IUIAutomationCacheRequest)> {
             UIA_IsPasswordPropertyId,
             UIA_NamePropertyId,
             UIA_HelpTextPropertyId,
-            UIA_IsDialogPropertyId,
             UIA_NativeWindowHandlePropertyId,
         ] {
             cache.AddProperty(prop)?;
+        }
+        // Optional properties may fail on older Windows builds; keep the worker alive.
+        for prop in [
+            UIA_IsDialogPropertyId,
+            UIA_WindowIsModalPropertyId,
+            UIA_ClassNamePropertyId,
+        ] {
+            let _ = cache.AddProperty(prop);
         }
         Ok((uia, cache))
     }
@@ -224,6 +232,11 @@ fn read_focused(
 /// `AXDefaultButton` on MessageBox / TaskDialog / DialogBox windows.
 fn query_dialog_default_button(dialog_hwnd: HWND) -> String {
     if dialog_hwnd.0.is_null() {
+        return String::new();
+    }
+    // DM_GETDEFID == WM_USER (0x0400): strictly restrict to standard Win32 #32770
+    // dialog boxes so arbitrary top-level windows never receive an app-defined WM_USER.
+    if super::probe::class_name(dialog_hwnd) != crate::uia::DIALOG_CLASS {
         return String::new();
     }
     const DM_GETDEFID: u32 = WM_USER;
@@ -314,19 +327,61 @@ fn extract_snapshot(
                 break;
             };
             let p_ct = unsafe { parent.CachedControlType() }.unwrap_or_default();
-            let is_dialog = unsafe { parent.GetCachedPropertyValue(UIA_IsDialogPropertyId) }
+            let is_dialog_prop = unsafe { parent.GetCachedPropertyValue(UIA_IsDialogPropertyId) }
                 .ok()
                 .and_then(|v| bool::try_from(&v).ok())
                 .unwrap_or(false);
+            let is_modal = unsafe { parent.GetCachedPropertyValue(UIA_WindowIsModalPropertyId) }
+                .ok()
+                .and_then(|v| bool::try_from(&v).ok())
+                .unwrap_or(false);
+            let p_class = unsafe { parent.CachedClassName() }
+                .ok()
+                .map(|s| s.to_string())
+                .unwrap_or_default();
+            let is_dialog =
+                is_dialog_prop || is_modal || (p_ct == UIA_WindowControlTypeId && p_class == crate::uia::DIALOG_CLASS);
             if is_dialog || p_ct == UIA_WindowControlTypeId {
                 let p_name = unsafe { parent.CachedName() }
                     .ok()
                     .map(|s| s.to_string().trim().to_string())
                     .unwrap_or_default();
-                if is_dialog && !p_name.is_empty() {
-                    dialog = p_name.chars().take(120).collect();
+                if is_dialog {
+                    let mut parts: Vec<String> = Vec::new();
+                    if !p_name.is_empty() {
+                        parts.push(p_name);
+                    }
+                    // Collect up to 3 non-password static text body lines (scanning at most 8 children).
+                    if Instant::now() < deadline
+                        && let Ok(mut child) = (unsafe { walker.GetFirstChildElementBuildCache(&parent, cache) })
+                    {
+                        for _ in 0..8 {
+                            if Instant::now() >= deadline || parts.len() >= 4 {
+                                break;
+                            }
+                            let c_ct = unsafe { child.CachedControlType() }.unwrap_or_default();
+                            let c_pw = unsafe { child.CachedIsPassword() }.is_ok_and(|b| b.as_bool());
+                            if c_ct == UIA_TextControlTypeId && !c_pw {
+                                let text = unsafe { child.CachedName() }
+                                    .ok()
+                                    .map(|s| s.to_string().trim().to_string())
+                                    .unwrap_or_default();
+                                if !text.is_empty() && !parts.iter().any(|p| p == &text) {
+                                    parts.push(text);
+                                }
+                            }
+                            match unsafe { walker.GetNextSiblingElementBuildCache(&child, cache) } {
+                                Ok(next) => child = next,
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    if !parts.is_empty() {
+                        dialog = parts.join(" ").chars().take(120).collect();
+                    }
                 }
                 if include_default_button
+                    && is_dialog
                     && Instant::now() < deadline
                     && let Ok(hwnd) = (unsafe { parent.CachedNativeWindowHandle() })
                 {
@@ -338,12 +393,20 @@ fn extract_snapshot(
         }
     }
 
-    AxReadOutcome::Resolved(AxTargetSnapshot {
+    let snap = AxTargetSnapshot {
         role,
         title,
         label,
         value: String::new(), // Never read user-entered field values.
         dialog,
         default_button,
-    })
+    };
+    if Instant::now() >= deadline
+        && snap.dialog.is_empty()
+        && snap.default_button.is_empty()
+        && freefall_client_core::ax_guard::is_generic_or_empty(Some(&snap), include_default_button)
+    {
+        return AxReadOutcome::TimedOut;
+    }
+    AxReadOutcome::Resolved(snap)
 }

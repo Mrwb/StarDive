@@ -149,7 +149,7 @@ fn commands_inherit_the_batch_frame_unless_they_name_their_own() {
     assert_eq!(results[1]["error"], "no_frame_mapping");
 
     let results = send(json!({"cmds": [
-        {"cmd_id": "legacy", "line": "click 10 20", "seq": 1},
+        {"cmd_id": "legacy_2", "line": "click 10 20", "seq": 1},
         {"cmd_id": "missing", "line": "click 10 20"}
     ]}));
     assert_eq!(results[0]["ok"], true);
@@ -229,10 +229,13 @@ fn unsupported_single_window_commands_never_become_plain_keystrokes() {
     brain.expect(ev::AX_ELEMENTS);
 
     let plain = json!({"cmd_id": "plain", "line": "press left", "frame_seq": 1, "mode": "background"});
-    for value in [json!(true), json!(false), Value::Null, json!("true"), json!(1)] {
+    for (idx, value) in [json!(true), json!(false), Value::Null, json!("true"), json!(1)]
+        .into_iter()
+        .enumerate()
+    {
         let mut guarded = plain.clone();
         guarded["single_window"] = value;
-        guarded["cmd_id"] = json!("guarded");
+        guarded["cmd_id"] = json!(format!("guarded_{idx}"));
         let r = command(&mut brain, &mut c, json!([guarded]));
         assert_eq!(r[0]["ok"], false);
         assert_eq!(r[0]["error"], "stale_target");
@@ -1068,9 +1071,12 @@ fn bare_mouse_release_without_a_report_needs_a_successful_hold_in_this_session()
     for generic in [false, true] {
         let (mut c, mut brain, h) = drive_session_with(|input| Box::new(NoNamedButtons(input, generic)));
         for button in ["left", "middle", "right"] {
-            let down = cmd("down", &format!("hold mouse {button}"));
+            let down = cmd(&format!("down_{button}"), &format!("hold mouse {button}"));
             command(&mut brain, &mut c, json!([down]));
-            let up = json!([cmd("up", "release mouse"), cmd("again", "release mouse")]);
+            let up = json!([
+                cmd(&format!("up_{button}"), "release mouse"),
+                cmd(&format!("again_{button}"), "release mouse")
+            ]);
             let r = command(&mut brain, &mut c, up);
             assert_eq!(r[0]["observed"]["via"], "hid-events");
             assert_eq!(r[1]["observed"]["via"], "noop");
@@ -1333,11 +1339,11 @@ fn windows_open_only_reaches_backend_for_owner_drive_on_full_display() {
 
 #[test]
 fn open_never_leaves_the_private_target() {
-    let open = |name: &str, mode: &str| json!([{"cmd_id": "c1", "line": format!("open \"{name}\""), "frame_seq": 1, "mode": mode}]);
+    let open = |id: &str, name: &str, mode: &str| json!([{"cmd_id": id, "line": format!("open \"{name}\""), "frame_seq": 1, "mode": mode}]);
     let (mut c, mut brain, h) = session(Mode::Background, true);
-    let r = command(&mut brain, &mut c, open("Notepad", "background"));
+    let r = command(&mut brain, &mut c, open("c1", "Notepad", "background"));
     assert_eq!(r[0]["error"], json!("off_target_app"));
-    let r = command(&mut brain, &mut c, open("fixtureapp.exe", "background"));
+    let r = command(&mut brain, &mut c, open("c2", "fixtureapp.exe", "background"));
     assert_eq!(
         r[0]["error"],
         json!("bad_command: this client cannot open apps or folders yet")
@@ -1491,7 +1497,8 @@ fn stop_cuts_a_wait_short_and_drops_what_follows() {
     assert_eq!(refused[1]["error"], json!("bad_command: interrupted by the user"));
 
     // The brain ends the task: nothing is sent back, and Shift comes up.
-    brain.say("computer.commands", batch);
+    let batch2 = json!({"cmds": [cmd("c4", "hold shift"), cmd("c5", "wait 60"), cmd("c6", "press a")]});
+    brain.say("computer.commands", batch2);
     c.pump(T).unwrap();
     brain.expect("computer.command.results");
     brain.say("computer.label.updated", json!({"label": "Paused"}));
@@ -1831,7 +1838,7 @@ fn unsupported_private_click_commands_never_downgrade_or_wait() {
     }
 
     let plain = json!({"cmd_id": "plain", "line": "click 640 400", "seq": 1, "frame_seq": 1, "mode": "background"});
-    for value in [
+    for (idx, value) in [
         json!(2),
         json!(1),
         json!(0),
@@ -1842,9 +1849,12 @@ fn unsupported_private_click_commands_never_downgrade_or_wait() {
         json!("2"),
         json!(2.0),
         json!(4_294_967_296_u64),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let mut guarded = plain.clone();
-        guarded["cmd_id"] = json!("guarded");
+        guarded["cmd_id"] = json!(format!("guarded_{idx}"));
         guarded["private_click_seq"] = value;
         let r = command(&mut brain, &mut c, json!([guarded]));
         assert_eq!(r[0]["ok"], false);
@@ -1853,19 +1863,22 @@ fn unsupported_private_click_commands_never_downgrade_or_wait() {
     }
 
     // Even an invalid guarded wait is rejected immediately without delaying the queue.
-    for value in [json!(2), Value::Null, json!(false)] {
+    for (idx, value) in [json!(2), Value::Null, json!(false)].into_iter().enumerate() {
         let wait = json!({
-            "cmd_id": "wait",
+            "cmd_id": format!("wait_{idx}"),
             "line": "wait 10000",
             "seq": 1,
             "frame_seq": 1,
             "private_click_seq": value,
             "mode": "background"
         });
-        let r = command(&mut brain, &mut c, json!([wait, plain]));
+        let mut p = plain.clone();
+        let pid = format!("plain_{idx}");
+        p["cmd_id"] = json!(pid);
+        let r = command(&mut brain, &mut c, json!([wait, p]));
         assert_eq!(r[0]["ok"], false);
         assert_eq!(r[0]["error"], "stale_target");
-        assert_eq!(r[1]["cmd_id"], "plain");
+        assert_eq!(r[1]["cmd_id"], pid);
         assert_eq!(r[1]["ok"], true);
     }
     assert_eq!(h.posted.borrow().len(), 9);
@@ -2444,13 +2457,20 @@ fn element_table_propagates_help_ancestor_and_layer() {
         children: vec![menu_item],
         ..Default::default()
     };
+    let unnamed_btn = AxNode {
+        role: "button".into(),
+        enabled: true,
+        owner: Some(APP),
+        rect: [120, 20, 32, 32],
+        ..Default::default()
+    };
     let toolbar = AxNode {
         role: "group".into(),
         title: Some("Main Toolbar".into()),
         enabled: true,
         owner: Some(APP),
         rect: [0, 0, 400, 80],
-        children: vec![btn],
+        children: vec![btn, unnamed_btn],
         ..Default::default()
     };
     let root = AxNode {
@@ -2464,12 +2484,17 @@ fn element_table_propagates_help_ancestor_and_layer() {
     };
 
     let (table, _) = element_table(&[root], APP, [400, 300]);
+    // Layer controls ("menu") sort before background controls so >150 truncation never drops them.
+    assert_eq!(table[0].title.as_deref(), Some("Export PDF"));
+    assert_eq!(table[0].layer.as_deref(), Some("menu"));
+    // Named controls omit redundant ancestor; unnamed controls inherit nearest named ancestor.
+    assert_eq!(table[0].ancestor, None);
+
     let save = table.iter().find(|e| e.title.as_deref() == Some("Save")).unwrap();
     assert_eq!(save.help.as_deref(), Some("Save current file"));
-    assert_eq!(save.ancestor.as_deref(), Some("Main Toolbar"));
+    assert_eq!(save.ancestor, None);
     assert_eq!(save.layer, None);
 
-    let export = table.iter().find(|e| e.title.as_deref() == Some("Export PDF")).unwrap();
-    assert_eq!(export.layer.as_deref(), Some("menu"));
-    assert_eq!(export.ancestor.as_deref(), Some("File Menu"));
+    let unnamed = table.iter().find(|e| e.title.is_none() && e.role == "button").unwrap();
+    assert_eq!(unnamed.ancestor.as_deref(), Some("Main Toolbar"));
 }

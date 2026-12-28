@@ -1047,10 +1047,22 @@ pub fn match_send_key_chord(keys: &[String], held: &[String]) -> Option<&'static
     None
 }
 
+/// True when a dialog description contains high-risk keywords (used to keep
+/// Gate 4 fail-closed on AX timeouts when a dangerous dialog was recently seen,
+/// matching macOS `LocalAXGuard.shouldFailClosedOnAXFailure`).
+pub fn is_high_risk_dialog_text(dialog: &str) -> bool {
+    let trimmed = dialog.trim();
+    !trimmed.is_empty() && match_keyword_in_text(trimmed, trimmed, "", true).is_some()
+}
+
 /// True when a pointer command presses down or drags on a target control
-/// (`click`, `double`, `drag`) and must undergo Gate 4 high-risk review.
+/// (`click`, `double`, `drag`, `hold mouse_*`) and must undergo Gate 4 review.
 pub fn needs_pointer_review(line: &Line) -> bool {
-    matches!(line, Line::Click { .. } | Line::Double { .. } | Line::Drag { .. })
+    match line {
+        Line::Click { .. } | Line::Double { .. } | Line::Drag { .. } => true,
+        Line::Hold { key } => normalize_key_name(key).starts_with("mouse_"),
+        _ => false,
+    }
 }
 
 /// True when a keyboard command triggers Return/Enter submission.
@@ -1085,6 +1097,14 @@ pub fn needs_focus_review(line: &Line, held: &[String]) -> bool {
     match line {
         Line::Press { keys } => {
             let all: Vec<String> = keys.iter().chain(held.iter()).map(|s| normalize_key_name(s)).collect();
+            let has_mod = all.iter().any(|k| matches!(k.as_str(), "cmd" | "control" | "option"));
+            all.iter().any(|k| k == "space") && !has_mod
+        }
+        Line::Hold { key } => {
+            let all: Vec<String> = std::iter::once(key)
+                .chain(held.iter())
+                .map(|s| normalize_key_name(s))
+                .collect();
             let has_mod = all.iter().any(|k| matches!(k.as_str(), "cmd" | "control" | "option"));
             all.iter().any(|k| k == "space") && !has_mod
         }
@@ -1349,5 +1369,21 @@ mod tests {
             match_sensitive_delete_key(&Line::Type { text: "delete".into() }, &[]),
             None
         );
+    }
+
+    #[test]
+    fn hold_mouse_and_hold_space_require_gate4_review() {
+        assert!(needs_pointer_review(&Line::Hold {
+            key: "mouse_left".into()
+        }));
+        assert!(needs_pointer_review(&Line::Hold {
+            key: "mouse_right".into()
+        }));
+        assert!(!needs_pointer_review(&Line::Hold { key: "shift".into() }));
+        assert!(needs_focus_review(&Line::Hold { key: "space".into() }, &[]));
+        assert!(!needs_focus_review(
+            &Line::Hold { key: "space".into() },
+            &["control".into()]
+        ));
     }
 }

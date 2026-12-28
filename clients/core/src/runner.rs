@@ -704,12 +704,17 @@ fn is_user_turn_boundary(event: Option<&BrainEvent>) -> bool {
 fn is_verification_end_event(event: Option<&BrainEvent>) -> bool {
     matches!(
         event,
-        Some(BrainEvent::Label(l)) if matches!(l.label.as_str(), "Idle" | "Standby" | "Stopped")
+        Some(BrainEvent::Label(l)) if matches!(l.label.as_str(), "Idle" | "Paused")
     ) || matches!(
         event,
         Some(BrainEvent::TaskUpdated(t))
             if matches!(t.state.as_str(), "done" | "stopped" | "failed" | "cancelled")
-    )
+    ) || matches!(event, Some(BrainEvent::Error(_)))
+        || matches!(
+            event,
+            Some(BrainEvent::LiveTranscript(t))
+                if t.role == crate::protocol::brain::Speaker::Agent && t.is_final == Some(true)
+        )
 }
 
 // Let the window paint after posted input, then check again for delayed UI.

@@ -801,6 +801,15 @@ mod tests {
             rect: [170, 80, 60, 24],
             ..Default::default()
         });
+        dlg.children.push(UiaElement {
+            handle: 5,
+            control_type: control::BUTTON,
+            name: String::new(),
+            is_enabled: true,
+            process_id: 10,
+            rect: [240, 80, 32, 24],
+            ..Default::default()
+        });
         let root = UiaElement {
             handle: 0,
             control_type: control::WINDOW,
@@ -816,9 +825,12 @@ mod tests {
         let copy = table.iter().find(|e| e.title.as_deref() == Some("Copy")).unwrap();
         assert_eq!(copy.help.as_deref(), Some("Copy selection"));
         assert_eq!(copy.layer.as_deref(), Some("menu"));
-        assert_eq!(copy.ancestor.as_deref(), Some("Context Menu"));
+        assert_eq!(copy.ancestor, None);
 
         let ok = table.iter().find(|e| e.title.as_deref() == Some("OK")).unwrap();
         assert_eq!(ok.layer.as_deref(), Some("dialog"));
+        let unnamed = table.iter().find(|e| e.title.is_none() && e.role == "button").unwrap();
+        assert_eq!(unnamed.layer.as_deref(), Some("dialog"));
+        assert!(unnamed.ancestor.is_some());
     }
 }

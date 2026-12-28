@@ -73,17 +73,32 @@ impl CachedFrame {
 #[derive(Default)]
 pub(crate) struct SentTiles {
     previous: Option<Arc<TileDiffSummary>>,
+    previous_source: Option<Arc<TileDiffSummary>>,
     pending: Option<Arc<TileDiffSummary>>,
+    pending_source: Option<Arc<TileDiffSummary>>,
 }
 
 impl SentTiles {
+    #[cfg(test)]
     pub(crate) fn stage(&mut self, grid: Arc<TileDiffSummary>) {
+        let source = Arc::clone(&grid);
+        self.stage_with_source(grid, source);
+    }
+
+    pub(crate) fn stage_with_source(&mut self, grid: Arc<TileDiffSummary>, source: Arc<TileDiffSummary>) {
         self.pending = Some(grid);
+        self.pending_source = Some(source);
     }
 
     pub(crate) fn summary(&self) -> Option<TileDiffSummary> {
         let grid = self.pending.as_ref()?;
-        if self.previous.as_ref().is_some_and(|prev| Arc::ptr_eq(prev, grid)) {
+        let same_frame = self.previous.as_ref().is_some_and(|prev| Arc::ptr_eq(prev, grid))
+            || self
+                .previous_source
+                .as_ref()
+                .zip(self.pending_source.as_ref())
+                .is_some_and(|(prev, cur)| Arc::ptr_eq(prev, cur));
+        if same_frame {
             return Some(grid.as_unchanged());
         }
         let mut out = (**grid).clone();
@@ -122,6 +137,7 @@ impl SentTiles {
     pub(crate) fn commit(&mut self) {
         if let Some(grid) = self.pending.take() {
             self.previous = Some(grid);
+            self.previous_source = self.pending_source.take();
         }
     }
 }
@@ -247,5 +263,37 @@ mod tests {
         sent = SentTiles::default();
         assert!(sent.summary().is_none());
         assert_eq!(stage(&mut sent, grid(71)).rgb_change_ratio, 1.0);
+    }
+
+    #[test]
+    fn downscaled_heartbeat_keeps_unchanged_semantics_via_source_arc_identity() {
+        let mut cpu = CpuTileDiffer::new();
+        let mut sent = SentTiles::default();
+        let first = Arc::new(sample(&mut cpu, &flat(40)));
+        cpu.commit();
+        sent.stage_with_source(Arc::clone(&first), Arc::clone(&first));
+        sent.commit();
+
+        let mut changed = sample(&mut cpu, &flat(200));
+        changed.changed = true;
+        changed.diff_tile_overflow = true;
+        let source_arc = Arc::new(changed);
+
+        // First emission of changed frame (downscaled clone with fresh Arc).
+        let scaled_1 = Arc::new((*source_arc).clone());
+        sent.stage_with_source(scaled_1, Arc::clone(&source_arc));
+        let wire_1 = sent.summary().unwrap();
+        assert!(wire_1.changed);
+        sent.commit();
+
+        // Static heartbeat re-encodes the exact same CachedFrame source_arc into a new scaled Arc:
+        // must report unchanged with cleared diff_tiles/overflow.
+        let scaled_2 = Arc::new((*source_arc).clone());
+        sent.stage_with_source(scaled_2, Arc::clone(&source_arc));
+        let wire_2 = sent.summary().unwrap();
+        assert!(!wire_2.changed);
+        assert_eq!((wire_2.rgb_change_ratio, wire_2.luma_change_ratio), (0.0, 0.0));
+        assert!(wire_2.diff_tiles.is_empty());
+        assert!(!wire_2.diff_tile_overflow);
     }
 }

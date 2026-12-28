@@ -931,12 +931,18 @@ impl WinInput {
                 target.map_or_else(|| in_scope_for(front, spec), |t| owned_by(front, t)),
             )?;
         }
-        // #632: snapshot foreground HWND/PID/start_time before Alt+F4 so we can
+        // #632: refuse split close chords (e.g. `hold alt` then `press f4`) and
+        // snapshot foreground HWND/owner PID/start_time before Alt+F4 so we can
         // verify whether the window/app actually closed or stayed open (e.g. Save dialog).
-        let quit_target = if drive_readback::windows_close_chord(events, &self.held.names()) == Some(CloseChord::Quit) {
+        let detected_close = drive_readback::windows_close_chord(events, &self.held.names());
+        if detected_close.is_some() && !self.held.is_empty() {
+            let _ = self.release_all();
+            return Err("bad_command: use a single close chord".into());
+        }
+        let quit_target = if detected_close == Some(CloseChord::Quit) {
             // SAFETY: plain read-only foreground query.
             let front_hwnd = unsafe { GetForegroundWindow() };
-            let pid = probe::pid_of(front_hwnd);
+            let (pid, _) = probe::owner_of(front_hwnd);
             if front_hwnd.is_invalid() || pid == 0 || pid == std::process::id() {
                 return Err("stale_target".into());
             }
@@ -953,7 +959,7 @@ impl WinInput {
         {
             // SAFETY: plain foreground query.
             let front_hwnd = unsafe { GetForegroundWindow() };
-            let pid = probe::pid_of(front_hwnd);
+            let (pid, _) = probe::owner_of(front_hwnd);
             super::review::drive_focused_text_snapshot(pid).map(|snap| (typed, snap))
         } else {
             None
@@ -1092,7 +1098,11 @@ impl WinInput {
         if let Some((front_hwnd, pid, start_time)) = quit_target {
             let started = Instant::now();
             let deadline = started + drive_readback::QUIT_SETTLE_TIMEOUT;
+            let quit_user_input = monitor::user_input_count();
             loop {
+                if monitor::user_input_count() != quit_user_input {
+                    return Err("input: interrupted".into());
+                }
                 // SAFETY: plain read-only HWND/process liveness checks.
                 let closed = probe::start_time(pid) != Some(start_time)
                     || unsafe { !IsWindow(Some(front_hwnd)).as_bool() || !IsWindowVisible(front_hwnd).as_bool() };
@@ -1103,7 +1113,7 @@ impl WinInput {
                     // SAFETY: plain foreground check for a same-PID confirmation modal
                     // (e.g. "Save changes?") while the original window stays visible.
                     let now_front = unsafe { GetForegroundWindow() };
-                    if !now_front.is_invalid() && now_front != front_hwnd && probe::pid_of(now_front) == pid {
+                    if !now_front.is_invalid() && now_front != front_hwnd && probe::owner_of(now_front).0 == pid {
                         return Err("effect_unknown".into());
                     }
                 }
