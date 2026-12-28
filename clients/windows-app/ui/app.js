@@ -3867,7 +3867,10 @@ function island(){
         }else if(end?.muted){
           listeningPaused=true;
           const finalReply=live?.lastAnswer||end?.text||"";
-          if(finalReply){
+          // A muted session can finish after the current question was already shown.
+          const currentQuestion=corner?.kind==="reply"&&corner.question&&corner.text===finalReply&&
+            live?.replyRevision&&live.replyRevision===lastOutput?.revision&&live.replyRevision===answerRevision;
+          if(finalReply&&!currentQuestion){
             if(!live?.replyRevision)live&&(live.replyRevision=bumpAnswerRevision());
             showOutput("reply",finalReply,false,"",live?.replyRevision||answerRevision);
           }
@@ -3959,7 +3962,7 @@ function island(){
     stopSpeech();input.blur?.();
     state(true);edit(false);say("正在理解","","thinking");panel("clear");
     let submitted=false;
-    taskProgressAnswer="";
+    taskProgressAnswer="";taskProgressRevision=0;
     try{
       startLog("submitted",originDraftId||draftId);draftId="";
       const model=effectiveModel(p), baseUrl=effectiveBaseUrl(p);
@@ -3977,21 +3980,24 @@ function island(){
       if(!answer?.needs_input&&p.provider==="raixis"){view?.markDone?.();view?.completed?.();}
       const stripped=stripLegacyConfirmation(answer?.text||"",Boolean(answer?.needs_input),answer?.options);
       const hasOptions=answer?.needs_input&&stripped.options.length>0;
-      if(hasOptions)showChoices(stripped.options);
-      // Only publish CornerAnswer when there is actual reply text AND it wasn't already
-      // delivered verbatim via progress(event="answer").
-      if(stripped.text&&stripped.text!==taskProgressAnswer){
-        bumpAnswerRevision();
-        say("回复",stripped.text,"answer_visible",Boolean(answer?.needs_input));
+      // A late task hint can only update a card posted for this request.
+      const alreadySent=stripped.text===taskProgressAnswer;
+      const currentReply=taskProgressRevision&&taskProgressRevision===answerRevision&&
+        lastOutput?.revision===taskProgressRevision&&corner?.kind==="reply"&&
+        corner.text===stripped.text&&!activeConfirmId;
+      if(hasOptions&&(!alreadySent||currentReply))showChoices(stripped.options);
+      if(stripped.text){
+        if(!alreadySent){
+          bumpAnswerRevision();
+          say("回复",stripped.text,"answer_visible",Boolean(answer?.needs_input));
+        }else if(answer?.needs_input===true&&currentReply){
+          showOutput("reply",stripped.text,true,corner.note);
+        }
+        const cardId=!alreadySent||currentReply?corner?.id:null;
         readReply(stripped.text,prefs(),error=>{
-          if(error&&gen===generation&&cornerEnabled){
-            if(corner?.kind==="reply"&&corner.text===stripped.text)showOutput("reply",stripped.text,Boolean(answer?.needs_input),error);
-          }
-        });
-      }else if(stripped.text){
-        readReply(stripped.text,prefs(),error=>{
-          if(error&&gen===generation&&cornerEnabled){
-            if(corner?.kind==="reply"&&corner.text===stripped.text)showOutput("reply",stripped.text,Boolean(answer?.needs_input),error);
+          if(error&&gen===generation&&cornerEnabled&&cardId&&corner?.id===cardId&&
+             corner.kind==="reply"&&corner.text===stripped.text){
+            showOutput("reply",stripped.text,corner.question,error);
           }
         });
       }
@@ -4044,7 +4050,7 @@ function island(){
     }
     await submitTask(text,p,{clearInput:true});
   }
-  let taskProgressAnswer="", taskReplyStreaming=false;
+  let taskProgressAnswer="", taskReplyStreaming=false,taskProgressRevision=0;
   const currentEvent=m=>generation!==cancelledGeneration&&(!m?.journalId||m.journalId===journalId);
   listen("progress",({payload:m})=>{
     if((!busy&&!m?.idleUi)||!currentEvent(m))return;
@@ -4083,6 +4089,7 @@ function island(){
       if(!taskReplyStreaming)bumpAnswerRevision();
       if(m.final!==false){
         taskProgressAnswer=stripped.text;
+        taskProgressRevision=!m.idleUi&&m.journalId&&m.journalId===journalId?answerRevision:0;
         taskReplyStreaming=false;
       }else{
         taskReplyStreaming=true;
