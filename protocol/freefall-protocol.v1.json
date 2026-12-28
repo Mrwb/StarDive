@@ -24,7 +24,7 @@
   },
   "x-modes": ["drive", "background"],
   "x-default-mode": "drive",
-  "x-capabilities": ["ax.query", "ax.directory", "ax.directory.local", "ax.directory.window", "ax.elements", "frame.inspect", "frame.inspect.region", "vision.tile_grid", "live", "live.shared-displays", "screen.segments.v1", "voice.out", "draw", "draw.visible", "ink.norm1000", "routines", "seed.direct", "seed.jev", "input.single_window", "input.private_click", "input.bound_type", "input.open_app", "audio.fallback_id", "ui.surface.v1", "ui.pinned.v1"],
+  "x-capabilities": ["ax.query", "ax.directory", "ax.directory.local", "ax.directory.window", "ax.elements", "frame.inspect", "frame.inspect.region", "frame.inspect.region.focus", "vision.tile_grid", "live", "live.shared-displays", "screen.segments.v1", "voice.out", "draw", "draw.visible", "ink.norm1000", "routines", "seed.direct", "seed.jev", "input.single_window", "input.private_click", "input.bound_type", "input.open_app", "audio.fallback_id", "ui.surface.v1", "ui.pinned.v1"],
   "x-display-segments": "Owner-only extension of live.shared-displays in screen mode. Requires both capabilities and session.created.display_segments=true. session.create lists ONLY explicitly selected logical sources (2..64), foreground first. That selection is immutable for the connection. Use kind 4 instead of kind 1 and separate media.frame.meta. Audio remains one ordinary kind 2 stream and can interrupt at every segment. Globally unique increasing sequence numbers on enqueue, delivery ordered within each display only. source_seq starts at one per display and advances before coalescing. Never skip a discontinuity in the foreground evidence. Max body 4 MiB, incomplete messages expire at 1.5 s. Only complete, validated foreground images enter the command history. Reference images are read-only and separately scheduled, never targets. Clear on hold/stop. Close and renegotiate when the sharing scope or layout changes.",
   "x-shared-displays": "Without screen.segments.v1, the legacy grouping below is optional for Seed-Realtime. Only an owner client in screen mode whose user has selected multiple displays for sharing may advertise live.shared-displays. Send one privacy-filtered JPEG with media.frame.meta per shared display, distinct increasing seq and the same client ts for the group. The first session display is the active one. Always send it last in a group. Previous group members are read-only context, never input targets. Send changed displays and the active one for later groups. A list of display geometries alone does not enable this behavior.",
   "x-client-errors": ["stale_target", "stale_context", "readonly_mode", "local_ax_guard_cancelled", "local_ax_guard_timeout", "local_ax_guard_confirm", "strategy_frame_advanced", "read_only_display", "no_frame_mapping", "no_target_app", "off_target_window", "off_target_element", "element_disabled", "background_focus", "bad_command", "draw_limit", "draw_secure_field", "draw_paused"],
@@ -762,7 +762,7 @@
     },
     "FrameRequest": {
       "x-events": ["frame.request"], "x-direction": "brain-to-client", "x-swift": "FrameRequest",
-      "description": "Only sent to clients whose session.create capabilities include frame.inspect (with optional region only when frame.inspect.region is also advertised). Requests one fresh frame of the current shared display or target app capped at up to max_edge pixels on its long edge, or native physical pixels of the requested [x, y, w, h] 0..1000 sub-region. Never posts input and never widens the sharing scope.",
+      "description": "Only sent to clients whose session.create capabilities include frame.inspect (region also requires frame.inspect.region and focus additionally requires frame.inspect.region.focus). Requests one fresh frame of the current shared display or target app capped at up to max_edge pixels on its long edge, or native physical pixels of the requested [x, y, w, h] 0..1000 sub-region. Never posts input and never widens the sharing scope.",
       "type": "object", "required": ["max_edge"], "additionalProperties": false,
       "properties": {
         "max_edge": {"type": "integer", "minimum": 1280, "maximum": 4096},
@@ -778,9 +778,15 @@
           ],
           "items": {"type": "integer", "minimum": 0, "maximum": 1000},
           "description": "Optional [x, y, w, h] sub-region on the 0..1000 normalized grid of the shared display or target app for native physical-pixel ROI capture (clients clamp x+w and y+h to 1000 and never widen beyond the shared surface)."
+        },
+        "focus": {
+          "description": "Original point [x, y] in the same normalized coordinates as region, before clamping moved its center. Must lie within the clipped region, including its edges. Use this point for window selection. Never a pointer or input request.",
+          "type": "array", "minItems": 2, "maxItems": 2,
+          "items": {"type": "integer", "minimum": 0, "maximum": 1000}
         }
       },
-      "examples": [{"max_edge": 2048}, {"max_edge": 1280, "region": [120, 380, 560, 340]}]
+      "dependentRequired": {"focus": ["region"]},
+      "examples": [{"max_edge": 2048}, {"max_edge": 1280, "region": [120, 380, 560, 340]}, {"max_edge": 2048, "region": [0, 0, 500, 500], "focus": [20, 30]}]
     },
     "UIAction": {
       "x-events": ["ui.action"], "x-direction": "client-to-brain", "x-swift": "UIAction",

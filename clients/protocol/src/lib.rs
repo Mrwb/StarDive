@@ -601,6 +601,8 @@ pub struct FrameRequest {
     pub max_edge: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region: Option<[u32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<[u32; 2]>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -735,6 +737,13 @@ impl BrainEvent {
             ev::SAY => BrainEvent::Say(data(&env)?),
             ev::ERROR => BrainEvent::Error(data(&env)?),
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
+            ev::FRAME_REQUEST if env.data.get("focus").is_some() => {
+                // An explicit null or malformed pair must not turn into a full-surface request.
+                match data::<FrameRequest>(&env) {
+                    Ok(req) if req.focus.is_some() && req.region.is_some() => BrainEvent::FrameRequest(req),
+                    _ => BrainEvent::Other(env.kind.clone()),
+                }
+            }
             ev::FRAME_REQUEST => BrainEvent::FrameRequest(data(&env)?),
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
             ev::LIVE_STATE => BrainEvent::LiveState(data(&env)?),
