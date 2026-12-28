@@ -272,11 +272,14 @@ impl Run {
     }
 
     fn check(&self) -> Result<(), String> {
-        if let Some(guard) = self.desktop.get()
-            && let Err(reason) = guard.check()
-        {
+        if let Some(guard) = self.desktop.get() {
+            if let Err(reason) = guard.session_ok() {
+                self.interrupt();
+                return Err(reason.message().into());
+            }
+        } else if let Err(msg) = freefall_windows::win::desktop_guard::require_session() {
             self.interrupt();
-            return Err(reason.message().into());
+            return Err(msg);
         }
         self.input
             .token
@@ -1491,7 +1494,7 @@ fn run_session_worker(
                 if session.as_mut().is_some_and(|s| {
                     // There is no active generation. Never execute a late
                     // command or replay voice while keeping the socket warm.
-                    freefall_windows::win::desktop_guard::require().is_err()
+                    freefall_windows::win::desktop_guard::require_session().is_err()
                         || s.sender.is_closed()
                         || s.sender.fatal_error().is_some()
                         || s.client.discard_idle().is_err()
@@ -1643,7 +1646,7 @@ fn ensure_connected_session<'a>(
         let mut transport =
             PrioritizedWsTransport::connect(&endpoint.ws_url, CONNECT_TIMEOUT, BackpressureConfig::default())?;
         run.check()?;
-        transport.set_media_guard(|| freefall_windows::win::desktop_guard::require().is_ok());
+        transport.set_media_guard_verdict(freefall_windows::win::desktop_guard::media_verdict);
         let sender = transport.sender();
 
         let mut cfg = ClientConfig::new(freefall_windows::CLIENT_NAME);
@@ -1654,6 +1657,7 @@ fn ensure_connected_session<'a>(
         cfg.advertise_ui_surface = true;
         cfg.advertise_ui_pinned = true;
         cfg.pointer_visual = pointer_visual;
+        cfg.takeover_cooldown_secs = 0.45;
         cfg.owner_token = Some(endpoint.owner_token.clone());
 
         let mut client = Client::new(cfg, transport, backends);
@@ -2785,7 +2789,9 @@ fn step_frame_pacer(
         let _ = client.capture_once()?;
         let done = Instant::now();
         pacer.note_sent(done, client.last_frame_captured_at());
-        *action_armed_at = None;
+        if !pacer.has_action_boundary() {
+            *action_armed_at = None;
+        }
         *last_sample = done;
         return Ok(());
     }
@@ -2807,12 +2813,11 @@ fn step_frame_pacer(
             SampleResult::Sampled {
                 changed, captured_at, ..
             } => {
-                let effective = captured_at.or(Some(now));
-                if pacer.on_sample(changed, now, effective, false) == PaceDecision::SendNow {
+                if pacer.on_sample(changed, now, captured_at, false) == PaceDecision::SendNow {
                     pacer.note_attempt(now);
                     let _ = client.capture_once()?;
                     let done = Instant::now();
-                    pacer.note_sent(done, client.last_frame_captured_at().or(effective));
+                    pacer.note_sent(done, client.last_frame_captured_at());
                     if !pacer.has_action_boundary() {
                         *action_armed_at = None;
                     }
@@ -2824,10 +2829,16 @@ fn step_frame_pacer(
                     .map(|_| now);
                 if pacer.on_idle(now, confirmed_idle.or(captured_at)) == PaceDecision::SendNow {
                     pacer.note_attempt(now);
-                    let _ = client.capture_once()?;
+                    let prev_cap = client.last_frame_captured_at();
+                    let _ = if confirmed_idle.is_some() {
+                        client.capture_idle_confirm()?
+                    } else {
+                        client.capture_once()?
+                    };
                     let done = Instant::now();
-                    pacer.note_sent(done, client.last_frame_captured_at().or(confirmed_idle));
-                    if !pacer.has_action_boundary() {
+                    let sent_cap = client.last_frame_captured_at();
+                    pacer.note_sent(done, sent_cap);
+                    if !pacer.has_action_boundary() || (confirmed_idle.is_some() && sent_cap == prev_cap) {
                         *action_armed_at = None;
                     }
                 }

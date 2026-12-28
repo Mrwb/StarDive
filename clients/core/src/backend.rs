@@ -9,6 +9,11 @@ use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInf
 use crate::protocol::{AxElement, DisplayInfo, InkDraw, Mode};
 use crate::tile_diff::TileDiffSummary;
 
+/// Sentinel returned by [`Capture::grab_with_options`] when the OS desktop
+/// guard temporarily withholds a frame during an unverified foreground state
+/// (1:1 with macOS `SecureFieldMask` hold-frame) without ending the session.
+pub const CAPTURE_FRAME_HELD: &str = "capture: frame_held";
+
 /// Conservative capture timestamp reported by a backend for its last
 /// single-window frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +49,9 @@ pub struct GrabOptions {
     pub timed: bool,
     /// Optional on-demand high-resolution long-edge cap (`frame.request.max_edge`).
     pub inspect_max_edge: Option<u32>,
+    /// True when capturing a confirmed-unchanged post-action fallback frame
+    /// after the idle confirmation window elapsed with zero new OS frames.
+    pub idle_confirm: bool,
 }
 
 /// One encoded frame.
