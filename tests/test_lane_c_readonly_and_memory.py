@@ -411,12 +411,23 @@ def test_locked_managed_store_is_not_deleted_on_clear_or_reopen(tmp_path, monkey
     asyncio.run(run())
 
 
+def _assert_restored_store(agent: QwenDirectLiveAgent, tmp_path: Path) -> None:
+    from freefall.stardive.memory_policy import MANAGED_DB_FILENAME
+
+    store = agent.context.store
+    assert Path(store.path) == tmp_path / MANAGED_DB_FILENAME
+    assert store._enc_key is not None
+    assert store._frame_refs is not None
+
+
 @pytest.mark.parametrize("queued", [False, True], ids=["during-open", "ready-at-handoff"])
 def test_clear_while_enabled_keeps_loop_responsive_when_reattaching_ram_agent(tmp_path, monkeypatch, queued):
     import threading
 
     from freefall.stardive import memory_policy
     from freefall.stardive.context import ColdMemoryStore, KeychainUnavailableError
+
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-restore-fixture")
 
     async def run():
         ws = _RecordingWS()
@@ -443,7 +454,7 @@ def test_clear_while_enabled_keeps_loop_responsive_when_reattaching_ram_agent(tm
             if not queued and not serviced.is_set():
                 loop.call_soon_threadsafe(edit_preferences)
             responsive.append(threading.get_ident() != loop_thread and serviced.wait(timeout=3))
-            return ColdMemoryStore(path, encrypt=False)
+            return ColdMemoryStore(path, **kwargs)
 
         monkeypatch.setattr(memory_policy, "ColdMemoryStore", unavailable)
         agent = s.live = _new_hosted_agent(s)
@@ -466,6 +477,7 @@ def test_clear_while_enabled_keeps_loop_responsive_when_reattaching_ram_agent(tm
             await agent.context.writes.join()
             assert not s._pending_fastbrain_purge
             assert agent._managed_disk_db
+            _assert_restored_store(agent, tmp_path)
             assert agent.context.active_primary_goal_text == "after clear"
             assert [row["title"] for row in agent.context.store.list_tasks()] == ["after clear"]
             assert responsive == [True]
@@ -482,6 +494,8 @@ def test_restore_while_waiting_for_a_reply_archives_only_completed_turns(tmp_pat
     from freefall.stardive import memory_policy
     from freefall.stardive.context import ColdMemoryStore
 
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-restore-fixture")
+
     async def run():
         s = Session(Config(data_dir=str(tmp_path), stt="none"), _RecordingWS())
         s.owner = True
@@ -493,7 +507,7 @@ def test_restore_while_waiting_for_a_reply_archives_only_completed_turns(tmp_pat
         def reopen(path, **kwargs):
             loop.call_soon_threadsafe(opening.set)
             assert started.wait(timeout=3)
-            return ColdMemoryStore(path, encrypt=False)
+            return ColdMemoryStore(path, **kwargs)
 
         class DelayedReply(_StubAdapter):
             async def stream_turn(self, **kwargs):
@@ -532,6 +546,7 @@ def test_restore_while_waiting_for_a_reply_archives_only_completed_turns(tmp_pat
                 await asyncio.gather(*list(s._live_writes))
                 await agent.context.writes.join()
             assert agent._managed_disk_db
+            _assert_restored_store(agent, tmp_path)
             history = agent.context.store.list_history()
             if outcome == "cancel":
                 assert not history
@@ -550,11 +565,12 @@ def test_after_clear_migrates_finished_steps_even_with_no_reply_or_receipt(tmp_p
     from freefall.stardive import memory_policy
     from freefall.stardive.context import ColdMemoryStore
 
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-restore-fixture")
+
     async def run():
         s = Session(Config(data_dir=str(tmp_path), stt="none"), _RecordingWS())
         s.owner = True
         ColdMemoryStore(tmp_path / memory_policy.MANAGED_DB_FILENAME).close()
-        monkeypatch.setattr(memory_policy, "ColdMemoryStore", lambda path, **kw: ColdMemoryStore(path))
         agent = s.live = QwenDirectLiveAgent(s, adapter=_StubAdapter())
         await agent.start()
         try:
@@ -568,6 +584,7 @@ def test_after_clear_migrates_finished_steps_even_with_no_reply_or_receipt(tmp_p
             await asyncio.gather(*list(s._live_writes))
             await ctx.writes.join()
             assert agent._managed_disk_db
+            _assert_restored_store(agent, tmp_path)
             assert [row["logical_step"] for row in ctx.store.list_history()] == [finished.step_id]
         finally:
             await agent.close()
@@ -577,8 +594,7 @@ def test_after_clear_migrates_finished_steps_even_with_no_reply_or_receipt(tmp_p
 
 @pytest.mark.parametrize("late", [False, True], ids=["before-open", "during-open"])
 def test_after_clear_migrates_custom_vfs_without_a_goal(tmp_path, monkeypatch, late):
-    from freefall.stardive import memory_policy
-    from freefall.stardive.context import ColdMemoryStore
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-restore-fixture")
 
     async def run():
         s = Session(Config(data_dir=str(tmp_path), stt="none"), _RecordingWS())
@@ -586,7 +602,6 @@ def test_after_clear_migrates_custom_vfs_without_a_goal(tmp_path, monkeypatch, l
         s.memory = "enabled"
         s._fastbrain_purge_active = True
         s._pending_fastbrain_purge = True
-        monkeypatch.setattr(memory_policy, "ColdMemoryStore", lambda path, **kw: ColdMemoryStore(path))
         agent = s.live = QwenDirectLiveAgent(s, adapter=_StubAdapter())
         await agent.start()
         try:
@@ -614,6 +629,7 @@ def test_after_clear_migrates_custom_vfs_without_a_goal(tmp_path, monkeypatch, l
                 await agent.resume_after_clear(s._fastbrain_purge_gen)
                 await ctx.writes.join()
             assert agent._managed_disk_db and ctx._primary_goal is None
+            _assert_restored_store(agent, tmp_path)
             assert reads == ([False, True] if late else [True])
             assert ctx.store.read_file(ctx._prefix + "vfs/plan.md") == "latest"
             revision = ctx.state_revision()
