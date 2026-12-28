@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 from typing import AsyncIterator
 
+import pytest
 from PIL import Image
 
 from freefall.config import Config
@@ -245,6 +246,82 @@ class _AXFakeWS:
                 )
 
             asyncio.get_running_loop().create_task(_push_next())
+
+
+async def _app_session_with_button():
+    s = Session(Config(stt="none"), _AXFakeWS([None]))
+    s.owner, s.mode, s.capture_mode, s.target_app = True, "background", "app", "FixtureApp"
+    s.modes.add("background")
+    await _push_frame_and_table(
+        s, 1, [{"n": 1, "role": "AXButton", "title": "Save", "x": 200, "y": 100, "w": 100, "h": 40}]
+    )
+    return s
+
+
+def test_native_reply_keeps_ax_snapshot_for_first_outgoing_step():
+    async def run():
+        from freefall.live.qwen_native_vad import NativeVoiceTurn
+
+        s = await _app_session_with_button()
+        adapter = _AXStubAdapter([("done ok\n", "")])
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, max_steps=3, db_path=":memory:")
+        try:
+            turn = NativeVoiceTurn(
+                authority=agent._capture_authority(),
+                key=(1, "1"),
+                onset_ts=s.clock.now(),
+                barge_in=False,
+                raw_frame=s.ring.newest(),
+                permit=agent.speaker_lock,
+            )
+            adapter.last_telemetry = TurnTelemetry(model=adapter.model, arch=adapter.arch, audio_mode="native")
+            turn.delta_queue.put_nowait("note read the current view\n")
+            turn.delta_queue.put_nowait(None)
+            await agent._run_utterance(bytes(3200), prestreamed_audio=True, native_vad_turn=turn)
+            assert len(adapter.seen_texts) == 1
+            assert '[AX snapshot (0..1000)]\n+c1 button "Save" @250,240' in adapter.seen_texts[0]
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("pending_cleanup", [False, True])
+def test_consumed_duplex_preview_keeps_ax_snapshot_for_next_request(pending_cleanup):
+    async def run():
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from freefall.live.qwen_duplex import Speech
+        from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter
+
+        s = await _app_session_with_button()
+        adapter = QwenRealtimeAdapter("", model="fixture")
+        adapter._ws = SimpleNamespace(close=AsyncMock())
+        agent = s.live = QwenDirectLiveAgent(
+            s, adapter=adapter, db_path=":memory:", audio_gate=SimpleNamespace(reset=lambda: None)
+        )
+        duplex = agent.duplex
+        assert duplex is not None
+        duplex.transport = SimpleNamespace(mark_cancelled=lambda *_: None, cancel=AsyncMock(), close=AsyncMock())
+        try:
+            speech = Speech(agent._capture_authority(), (1, "1"), 0.0, False, permit=agent.speaker_lock)
+            speech.frame = s.ring.newest()
+            speech.preview = asyncio.create_task(asyncio.sleep(0, result=("done ok\n",)))
+            adapter.last_telemetry = TurnTelemetry(model=adapter.model, arch=adapter.arch, audio_mode="audio")
+            duplex.active = speech
+            if pending_cleanup:
+                # The decision to consume the preview comes after pending cleanup.
+                duplex.cleanup.add(asyncio.create_task(asyncio.sleep(0)))
+            await agent._run_utterance(bytes(3200), prestreamed_audio=True)
+            assert speech.preview_consumed
+            block, _ = agent._plan_ax_diff_note(speech.frame, audio_only=False, crop_active=False)
+            assert '[AX snapshot (0..1000)]\n+c1 button "Save" @250,240' in block
+        finally:
+            duplex.active = None
+            await agent.close()
+
+    asyncio.run(run())
 
 
 def test_qwen_direct_attaches_incremental_ax_diff_and_respects_all_boundaries():

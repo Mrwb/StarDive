@@ -4437,9 +4437,23 @@ class QwenDirectLiveAgent:
                         self.stats["ws_rollovers"] += 1
                         rollover_snapshot = self.context._window_header
 
-                ax_note, ax_plan = self._plan_ax_diff_note(
-                    raw_frame, audio_only=audio_only_confirm_step, crop_active=step_crop_box is not None
-                )
+                # A native response or a ready preview only replays deltas. If
+                # stream() still has cleanup to await, allow for a normal send
+                # and check below whether the preview was actually consumed.
+                if step_native_turn is not None or (
+                    preview_speech is not None
+                    and self.duplex is not None
+                    and self.duplex.native_stream
+                    and self.duplex.active is preview_speech
+                    and preview_speech.preview is not None
+                    and not self.duplex.cleanup
+                    and self.duplex.draining is None
+                ):
+                    ax_note, ax_plan = "", None
+                else:
+                    ax_note, ax_plan = self._plan_ax_diff_note(
+                        raw_frame, audio_only=audio_only_confirm_step, crop_active=step_crop_box is not None
+                    )
                 if ax_note:
                     turn_rec.user_text = f"{turn_rec.user_text}\n{ax_note}" if turn_rec.user_text else ax_note
 
@@ -5262,6 +5276,7 @@ class QwenDirectLiveAgent:
                     )
                 if (
                     ax_plan is not None
+                    and not (preview_speech is not None and preview_speech.preview_consumed)
                     and not tel.error
                     and not tel.cancelled
                     and blocked_reason is None
