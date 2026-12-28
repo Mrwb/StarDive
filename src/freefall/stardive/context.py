@@ -2489,11 +2489,15 @@ class ContextManager:
     def hydrated(self) -> bool:
         return self._hydrated
 
-    def _current_turn_sensitive(self) -> bool:
+    def _current_turn_sensitive(self, turn: TurnRecord | None = None) -> bool:
+        # A late completion can be for an older turn. Inspect both records
+        # in that case, and never cache a decision across transcript updates.
+        if turn is not None and _contains_sensitive_intent(turn.user_text):
+            return True
         if self._goal is not None and _contains_sensitive_intent(self._goal[1]):
             return True
-        if self._window_turns and _contains_sensitive_intent(self._window_turns[-1].user_text):
-            return True
+        if self._window_turns and self._window_turns[-1] is not turn:
+            return _contains_sensitive_intent(self._window_turns[-1].user_text)
         return False
 
     def _checkpoint_snapshot(self) -> CheckpointSnapshot:
@@ -3062,7 +3066,7 @@ class ContextManager:
         )
 
     def finish_turn(self, turn: TurnRecord, assistant_text: str, receipt: str = "") -> None:
-        sensitive = _contains_sensitive_intent(turn.user_text) or self._current_turn_sensitive()
+        sensitive = self._current_turn_sensitive(turn)
         turn.user_text = sanitize_memory_text(turn.user_text)
         turn.assistant_text = sanitize_memory_text(assistant_text, redact_type_lines=sensitive)
         if receipt:
