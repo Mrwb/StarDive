@@ -123,6 +123,8 @@ pub struct FakeInput {
     /// Every release, with what it let go of.
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
     pub fail_after: Rc<RefCell<Option<usize>>>,
+    pub drive_evidence: Rc<RefCell<Option<(&'static str, &'static str)>>>,
+    last_drive_evidence: Option<(&'static str, &'static str)>,
 }
 
 impl Input for FakeInput {
@@ -144,6 +146,7 @@ impl Input for FakeInput {
             self.release_all()?;
             return Err("input: blocked part way (fake)".into());
         }
+        self.last_drive_evidence = self.drive_evidence.borrow_mut().take();
         Ok(if mode == Mode::Background && target.is_some() {
             "pid-events"
         } else {
@@ -160,6 +163,9 @@ impl Input for FakeInput {
     fn let_go(&mut self) -> Result<Vec<String>, String> {
         let ups = self.held.borrow().let_go_events();
         self.release_with(ups)
+    }
+    fn take_drive_evidence(&mut self) -> Option<(&'static str, &'static str)> {
+        self.last_drive_evidence.take()
     }
 }
 
@@ -201,6 +207,7 @@ pub struct FakeHandles {
     pub held: Rc<RefCell<Held>>,
     pub released: Rc<RefCell<Vec<Vec<String>>>>,
     pub fail_after: Rc<RefCell<Option<usize>>>,
+    pub drive_evidence: Rc<RefCell<Option<(&'static str, &'static str)>>>,
     pub alive: Rc<RefCell<HashMap<u32, u64>>>,
     pub frontmost: Rc<RefCell<Option<Option<TargetBinding>>>>,
 }
@@ -232,6 +239,7 @@ pub fn backends(target: Option<TargetBinding>) -> (Backends, FakeHandles) {
         held: input.held.clone(),
         released: input.released.clone(),
         fail_after: input.fail_after.clone(),
+        drive_evidence: input.drive_evidence.clone(),
         alive: probe.alive.clone(),
         frontmost: probe.frontmost.clone(),
     };

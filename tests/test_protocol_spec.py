@@ -75,6 +75,25 @@ def test_verified_insertion_receipt_is_ax_only_and_contains_no_field_data():
         assert errors(msg)
 
 
+def test_windows_drive_uia_verification_receipts_carry_no_plaintext():
+    for status in ("window_changed", "state_changed", "uia_focus", "uia_hit", "visual_hit"):
+        result = {"cmd_id": "c_6", "ok": True, "at": 1.6, "observed": {"via": "hid-events", "drive_click": status}}
+        assert not errors(envelope("computer.command.results", {"results": [result]}))
+    for status in ("verified", "mixed_old", "unchanged", "partial", "unreadable"):
+        result = {"cmd_id": "c_7", "ok": True, "at": 1.7, "observed": {"via": "hid-events", "drive_text": status}}
+        assert not errors(envelope("computer.command.results", {"results": [result]}))
+    for invalid_obs in (
+        {"via": "pid-events", "drive_click": "uia_focus"},
+        {"via": "hid-events", "drive_click": "invalid_state"},
+        {"via": "hid-events", "drive_click": "uia_focus", "title": "secret"},
+        {"via": "ax-value", "drive_text": "verified"},
+        {"via": "hid-events", "drive_text": "verified", "value": "secret"},
+        {"via": "hid-events", "drive_text": "bogus"},
+    ):
+        result = {"cmd_id": "c_8", "ok": True, "at": 1.8, "observed": invalid_obs}
+        assert errors(envelope("computer.command.results", {"results": [result]})), invalid_obs
+
+
 def test_windows_caret_receipt_is_bounded_and_cannot_carry_a_value():
     observed = {"via": "pid-events", "text_target": "bound", "text_caret": [0, 0, 1, 29]}
     result = {"cmd_id": "c_4", "ok": True, "at": 1.0, "observed": observed}

@@ -263,6 +263,22 @@ _CHECK_TYPING = (
     "输入事件已派发。核对目标输入框里新增的文字，原有标题或图标变化不能证明写入。"
     "无法确认时不要重复输入、按回车或提交，请说明卡点。"
 )
+_DRIVE_TEXT_VERIFIED_HINT = (
+    "本机已核实目标输入框完成写入。请核对新画面后继续下一步（如按回车或点击确认），不要重复输入。"
+)
+_DRIVE_TEXT_UNCHANGED_HINT = (
+    "按键已发送，但本机核验显示输入框内容没有任何变化（可能未获焦、只读或卡在输入法候选框）。"
+    "禁止按回车或提交，请先核对新画面并重新点击目标输入框获得焦点后再输入。"
+)
+_DRIVE_TEXT_PARTIAL_HINT = (
+    "本机核验显示输入框仅部分变化，可能存在漏字或截断。禁止直接按回车或盲目重输，请先核对新画面再决定是否全选清空重写。"
+)
+_DRIVE_FOCUS_NOT_EDITABLE_HINT = (
+    "本机核验当前焦点不在可编辑输入框，未发送按键。请先点击目标输入框获得焦点，再重新输入。"
+)
+_DRIVE_UIA_CLICK_VERIFIED_HINT = (
+    "本机已确认点击使目标控件获焦或状态切换。请结合新画面继续下一步，不要重复点击（尤其是浏览器地址栏或已全选输入框）。"
+)
 _ROI_CROP_HINT = (
     "[局部高清放大视图：上一轮整屏画面仍在会话上下文中。"
     "本步请按当前放大图本身的 0-1000 坐标输出动作（左上 0,0，右下 1000,1000），系统会自动换算回整屏坐标；"
@@ -1236,6 +1252,8 @@ class QwenDirectLiveAgent:
             )
             find_shortcut = "key cmd+f"
             bottom_shortcut = "key cmd+down / key end"
+            address_shortcut = "key cmd+l"
+            select_all_shortcut = "key cmd+a"
         else:
             key_hint = (
                 "- key COMBO (快捷键用 ctrl+c/ctrl+v/ctrl+a/ctrl+f/ctrl+l/ctrl+end 等 ctrl 组合；"
@@ -1243,6 +1261,8 @@ class QwenDirectLiveAgent:
             )
             find_shortcut = "key ctrl+f"
             bottom_shortcut = "key ctrl+end / key end"
+            address_shortcut = "key ctrl+l"
+            select_all_shortcut = "key ctrl+a"
         prompt = (
             DEFAULT_SYSTEM_PROMPT.replace(
                 "- draw_label X Y TEXT",
@@ -1280,10 +1300,14 @@ class QwenDirectLiveAgent:
             "边看边用 note 记录本屏要点，密集细节先 inspect。\n"
             f"{next_rule + 2}. 用户要求截取屏幕某个区域/卡片放到剪贴板时，直接输出 copy X Y W H"
             "（0-1000 归一化左上角与宽高），不要用系统截图快捷键（如 cmd+shift+4）。\n"
+            f"{next_rule + 3}. 浏览器地址栏或已有内容的输入框操作规则：用 {address_shortcut} 锁定地址栏后，"
+            "旧网址已处于全选状态，不要再去点击地址栏（点击会取消全选导致新旧网址拼在一起）；"
+            f"直接 type 覆盖，或先按 key backspace（不确定是否全选时先 {select_all_shortcut} 再 key backspace）清空后再 type，"
+            "确认框内旧网址已替换干净再按 key enter。\n"
         )
         if CAP_UI_SURFACE in getattr(self.s, "capabilities", ()):
             prompt += (
-                f"{next_rule + 3}. 当用户要求本地倒计时/秒表、可勾选待办便签、结构化信息复制/填入卡或富多候选列表时，"
+                f"{next_rule + 4}. 当用户要求本地倒计时/秒表、可勾选待办便签、结构化信息复制/填入卡或富多候选列表时，"
                 '可输出一行 ui JSON（例如 ui {"preset":"countdown","duration_s":10,"label":"倒计时"}、'
                 'ui {"preset":"checklist","title":"待办","items":["发周报","回邮件"]}、'
                 'ui {"preset":"keyvalue","title":"提取","items":[{"label":"订单号","value":"ORD-2026-0042","copyable":true,"insertable":true}]}、'
@@ -4735,6 +4759,30 @@ class QwenDirectLiveAgent:
                                 self._last_vfs_hint = ""
                         elif control == "observe" and rcpt == "clipboard_copied":
                             input_hint = _CLIPBOARD_COPIED_HINT
+                        elif control == "observe" and rcpt == "focus_unverified_not_editable":
+                            input_hint = _DRIVE_FOCUS_NOT_EDITABLE_HINT
+                        elif control == "observe" and rcpt == "drive_text_mixed_old":
+                            select_all = (
+                                "key cmd+a"
+                                if resolve_platform(getattr(self.s, "platform", None)) == "macos"
+                                else "key ctrl+a"
+                            )
+                            input_hint = (
+                                "本机核验发现输入框内混入了旧内容（例如旧网址与新输入拼在一起）。"
+                                f"禁止直接按回车或提交！请先发 {select_all} 再按 key backspace 清空输入框，然后重新 type。"
+                            )
+                            unverified_typing = True
+                        elif control == "observe" and rcpt == "drive_text_unchanged":
+                            input_hint = _DRIVE_TEXT_UNCHANGED_HINT
+                            unverified_typing = True
+                        elif control == "observe" and rcpt == "drive_text_partial":
+                            input_hint = _DRIVE_TEXT_PARTIAL_HINT
+                            unverified_typing = True
+                        elif control == "observe" and rcpt == "field_value_verified":
+                            input_hint = _DRIVE_TEXT_VERIFIED_HINT
+                            unverified_typing = False
+                        elif control == "observe" and rcpt == "uia_click_verified":
+                            input_hint = _DRIVE_UIA_CLICK_VERIFIED_HINT
                         elif control == "observe" and rcpt == "dispatched_no_visual_change":
                             input_hint = _CHECK_TYPING if cmd.verb == "type" else _no_visual_change_hint(cmd)
                             if cmd.verb == "type":
@@ -4780,11 +4828,18 @@ class QwenDirectLiveAgent:
                             "dispatched_check_new_frame",
                             "dispatched_no_visual_change",
                             "field_value_verified",
+                            "uia_click_verified",
+                            "drive_text_mixed_old",
+                            "drive_text_unchanged",
+                            "drive_text_partial",
                             "clipboard_copied",
                         ):
                             action_pixel_changed = bool(
-                                self._last_action_pixel_changed
-                                and rcpt in ("dispatched_check_new_frame", "field_value_verified")
+                                (
+                                    self._last_action_pixel_changed
+                                    and rcpt in ("dispatched_check_new_frame", "field_value_verified")
+                                )
+                                or rcpt == "uia_click_verified"
                             )
                             if action_pixel_changed:
                                 step_pixel_changed = True
@@ -6095,6 +6150,13 @@ class QwenDirectLiveAgent:
                             return step.error, "failed"
                         self._replay_lock.clear_unconfirmed()
                         return step.error, "observe"
+                    if (
+                        parsed.verb == "type"
+                        and (not step.sent or step.not_executed)
+                        and step.error == "focus_unverified"
+                    ):
+                        self._unconfirmed = ""
+                        return "focus_unverified_not_editable", "observe"
                     return step.error, "failed"
                 if parsed.verb not in MUTATING:
                     return "dispatched", "continue"
@@ -6124,7 +6186,8 @@ class QwenDirectLiveAgent:
                     )
 
                 saw_reverted_flash = False
-                if step.text_target or step.text_verified:
+                has_local_drive_text_issue = step.drive_text_evidence in ("mixed_old", "unchanged", "partial")
+                if step.text_target or step.text_verified or has_local_drive_text_issue:
                     # A bound field may look identical even after AX readback. Still
                     # require a fresh frame before the model can issue another action.
                     loop = asyncio.get_running_loop()
@@ -6429,6 +6492,16 @@ class QwenDirectLiveAgent:
                         self._trace(
                             "receipt", step=self.context.step_count, status="dispatched", evidence_seq=post_frame.seq
                         )
+                    if step.drive_text_evidence in ("mixed_old", "unchanged", "partial"):
+                        return f"drive_text_{step.drive_text_evidence}", "observe"
+                    if step.drive_text_evidence == "verified":
+                        return "field_value_verified", "observe"
+                    if parsed.verb == "click" and step.drive_click_evidence in (
+                        "window_changed",
+                        "state_changed",
+                        "uia_focus",
+                    ):
+                        return "uia_click_verified", "observe"
                     return "dispatched_no_visual_change", "observe"
                 if parsed.verb == "open" and confirm_token is None:
                     self._replay_lock.unlock(key, norm_key, clear_unconfirmed=True)
@@ -6439,9 +6512,19 @@ class QwenDirectLiveAgent:
                 if self.flywheel is not None:
                     self.flywheel.record_image("evidence", self.context.step_count, changed.seq, changed.jpeg)
                 self._last_action_pixel_changed = verified_local_pixel_diff
+                if step.drive_text_evidence in ("mixed_old", "unchanged", "partial"):
+                    self._trace("receipt", step=self.context.step_count, status="dispatched", evidence_seq=changed.seq)
+                    return f"drive_text_{step.drive_text_evidence}", "observe"
                 if step.text_verified:
                     self._trace("receipt", step=self.context.step_count, status="verified", evidence_seq=changed.seq)
                     return "field_value_verified", "observe"
+                if parsed.verb == "click" and step.drive_click_evidence in (
+                    "window_changed",
+                    "state_changed",
+                    "uia_focus",
+                ):
+                    self._trace("receipt", step=self.context.step_count, status="verified", evidence_seq=changed.seq)
+                    return "uia_click_verified", "observe"
                 self._trace("receipt", step=self.context.step_count, status="dispatched", evidence_seq=changed.seq)
                 return "dispatched_check_new_frame", "observe"
             finally:

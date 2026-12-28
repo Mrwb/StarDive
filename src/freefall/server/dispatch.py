@@ -1067,6 +1067,10 @@ def _bound_text_verified(observed: object, text: str) -> bool:
     return len(text) < 200 and not observed.get("truncated") and observed.get("value") == text
 
 
+_DRIVE_CLICK_EVIDENCE = frozenset({"window_changed", "state_changed", "uia_focus", "uia_hit", "visual_hit"})
+_DRIVE_TEXT_EVIDENCE = frozenset({"verified", "mixed_old", "unchanged", "partial", "unreadable"})
+
+
 @dataclass
 class LiveStep:
     """One model frame, one client dispatch. An ACK alone cannot verify the effect."""
@@ -1084,6 +1088,8 @@ class LiveStep:
     confirm_pending: tuple[str, str] | None = None
     text_target: str | WindowsField | None = None
     text_verified: bool = False
+    drive_click_evidence: str = ""
+    drive_text_evidence: str = ""
     clipboard_verified: bool = False
     sent: bool = False
     not_executed: bool = False
@@ -1992,6 +1998,15 @@ class WireSink(Executor):
                 and observed.get("copied") == "picture"
             ):
                 step.clipboard_verified = True
+            elif isinstance(observed, dict) and observed.get("via") == "hid-events":
+                drive_click = observed.get("drive_click")
+                drive_text = observed.get("drive_text")
+                if cmd.verb == "click" and isinstance(drive_click, str) and drive_click in _DRIVE_CLICK_EVIDENCE:
+                    step.drive_click_evidence = drive_click
+                elif cmd.verb == "type" and isinstance(drive_text, str) and drive_text in _DRIVE_TEXT_EVIDENCE:
+                    step.drive_text_evidence = drive_text
+                    if drive_text == "verified":
+                        step.text_verified = True
             step.acknowledged_at = s.clock.now()
             step.posted_client_at = client_t
             step.client_at = step.text_target.ready_at if isinstance(step.text_target, WindowsField) else client_t

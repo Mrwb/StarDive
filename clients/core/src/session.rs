@@ -1882,6 +1882,7 @@ impl<T: Transport> Client<T> {
         let trace = crate::timing::begin(&c.cmd_id);
         self.sync_agent_busy(true);
         let _ = self.b.input.take_posted_at();
+        let _ = self.b.input.take_drive_evidence();
         let _ = self.b.ax.take_posted_at();
         let track_posted = self.private_click_active();
         let pointer_anim = if c.readonly_mode == Some(true) {
@@ -1962,19 +1963,24 @@ impl<T: Transport> Client<T> {
             }
             Err(error) => {
                 // Report explicit zero-delivery receipt on pre-dispatch FinalReviewGate vetoes
-                // (including Gate 3 `stale_target`) so the brain distinguishes guaranteed
-                // non-delivery from unknown outcomes and can replan on a fresh frame.
+                // (including Gate 3 `stale_target`) and foreground Drive focus/disabled prechecks
+                // so the brain distinguishes guaranteed non-delivery from unknown outcomes.
+                let drive_precheck_refusal = self.cfg.mode == Mode::Drive
+                    && c.after_click.is_none()
+                    && c.element.is_none()
+                    && matches!(error.as_str(), "focus_unverified" | "element_disabled");
                 let zero_delivery = input_posted.is_none()
                     && ax_posted.is_none()
-                    && matches!(
-                        error.as_str(),
-                        "stale_target"
-                            | "readonly_mode"
-                            | "stale_context"
-                            | "local_ax_guard_confirm"
-                            | "local_ax_guard_cancelled"
-                            | "local_ax_guard_timeout"
-                    );
+                    && (drive_precheck_refusal
+                        || matches!(
+                            error.as_str(),
+                            "stale_target"
+                                | "readonly_mode"
+                                | "stale_context"
+                                | "local_ax_guard_confirm"
+                                | "local_ax_guard_cancelled"
+                                | "local_ax_guard_timeout"
+                        ));
                 CommandResult {
                     cmd_id: c.cmd_id.clone(),
                     ok: false,
@@ -2339,7 +2345,16 @@ impl<T: Transport> Client<T> {
         outcome: Result<&'static str, String>,
     ) -> Result<Value, String> {
         match outcome {
-            Ok(via) => Ok(json!({ "via": via })),
+            Ok(via) => {
+                let mut obs = json!({ "via": via });
+                if via == "hid-events"
+                    && let Some((key, status)) = self.b.input.take_drive_evidence()
+                    && let Some(map) = obs.as_object_mut()
+                {
+                    map.insert(key.into(), json!(status));
+                }
+                Ok(obs)
+            }
             Err(e) => {
                 // Part of the events may have gone out: let go of anything
                 // the agent still holds before reporting the failure.

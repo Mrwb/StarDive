@@ -2336,3 +2336,46 @@ fn final_review_gate_vetoes_stale_epoch_and_annotations_and_respects_confirm_ris
     c.pump(std::time::Duration::from_millis(50)).unwrap();
     assert_eq!(*drawn.borrow(), vec!["rect".to_string()]);
 }
+
+#[test]
+fn drive_evidence_attaches_to_hid_receipt_and_never_bleeds() {
+    let (mut c, mut brain, h) = session(Mode::Drive, false);
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+
+    // 1. Click with local single-point UIA focus evidence.
+    *h.drive_evidence.borrow_mut() = Some(("drive_click", "uia_focus"));
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "d1", "line": "click 100 100", "frame_seq": 1, "mode": "drive"}]),
+    );
+    assert_eq!(r[0]["ok"], true);
+    assert_eq!(
+        r[0]["observed"],
+        json!({"via": "hid-events", "drive_click": "uia_focus"})
+    );
+
+    // 2. Subsequent command with no drive_evidence must not inherit stale evidence.
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "d2", "line": "press enter", "frame_seq": 1, "mode": "drive"}]),
+    );
+    assert_eq!(r[0]["ok"], true);
+    assert_eq!(r[0]["observed"], json!({"via": "hid-events"}));
+
+    // 3. Drive type with local UIA mixed_old detection.
+    *h.drive_evidence.borrow_mut() = Some(("drive_text", "mixed_old"));
+    let r = command(
+        &mut brain,
+        &mut c,
+        json!([{"cmd_id": "d3", "line": "type \"抖音\"", "frame_seq": 1, "mode": "drive"}]),
+    );
+    assert_eq!(r[0]["ok"], true);
+    assert_eq!(
+        r[0]["observed"],
+        json!({"via": "hid-events", "drive_text": "mixed_old"})
+    );
+}

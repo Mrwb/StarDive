@@ -283,7 +283,9 @@
         {"results": [{"cmd_id": "0001", "ok": true, "at": 1.25, "observed": {"via": "hid-events", "planned": ["mouse_move 640 360"]}}]},
         {"results": [{"cmd_id": "0003", "ok": true, "at": 3.25, "observed": {"via": "hid-events", "screen_x": "-21.5", "screen_y": "82.0"}}]},
         {"results": [{"cmd_id": "c_4", "ok": true, "at": 3.4, "observed": {"via": "pid-events", "text_target": "bound", "text_caret": [130, 62, 2, 24]}}]},
-        {"results": [{"cmd_id": "c_5", "ok": true, "at": 4.25, "observed": {"via": "ax-insert", "ax_result": "insertion_verified"}}]}
+        {"results": [{"cmd_id": "c_5", "ok": true, "at": 4.25, "observed": {"via": "ax-insert", "ax_result": "insertion_verified"}}]},
+        {"results": [{"cmd_id": "c_6", "ok": true, "at": 4.5, "observed": {"via": "hid-events", "drive_click": "uia_focus"}}]},
+        {"results": [{"cmd_id": "c_7", "ok": true, "at": 4.75, "observed": {"via": "hid-events", "drive_text": "verified"}}]}
       ]
     },
     "CommandResult": {
@@ -296,7 +298,7 @@
         "error": {"type": "string"},
         "observed": {
           "type": "object",
-          "description": "Optional client evidence. For Seed live macOS drive clicks, screen_x and screen_y are signed decimal strings in global Quartz points of the posted mouseDown. A Windows client with input.bound_type can report a single-use focused field and its collapsed text_caret [x,y,width,height] in frame pixels. For a background type bound by after_click, insertion_verified means the client read back the expected edit from that field. The field contents stay local.",
+          "description": "Optional client evidence. For Seed live macOS drive clicks, screen_x and screen_y are signed decimal strings in global Quartz points of the posted mouseDown. A Windows client with input.bound_type can report a single-use focused field and its collapsed text_caret [x,y,width,height] in frame pixels. For a background type bound by after_click, insertion_verified means the client read back the expected edit from that field. For Windows foreground Drive commands (via=hid-events), drive_click and drive_text carry local single-point UIA verification status enums only; field contents and UIA trees stay local.",
           "dependentSchemas": {
             "text_caret": {
               "required": ["via", "text_target"], "additionalProperties": false,
@@ -305,6 +307,20 @@
                 "text_caret": {"type": "array", "minItems": 4, "maxItems": 4,
                   "prefixItems": [{"type": "integer", "minimum": 0}, {"type": "integer", "minimum": 0},
                                   {"type": "integer", "minimum": 1, "maximum": 4}, {"type": "integer", "minimum": 1, "maximum": 128}]}
+              }
+            },
+            "drive_click": {
+              "required": ["via"], "additionalProperties": false,
+              "properties": {
+                "via": {"const": "hid-events"},
+                "drive_click": {"enum": ["window_changed", "state_changed", "uia_focus", "uia_hit", "visual_hit"]}
+              }
+            },
+            "drive_text": {
+              "required": ["via"], "additionalProperties": false,
+              "properties": {
+                "via": {"const": "hid-events"},
+                "drive_text": {"enum": ["verified", "mixed_old", "unchanged", "partial", "unreadable"]}
               }
             }
           },

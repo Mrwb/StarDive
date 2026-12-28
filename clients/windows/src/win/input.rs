@@ -71,6 +71,9 @@ pub struct WinInput {
     /// The button mapping for any presses still held in drive mode.
     swapped: bool,
     posted_at: Option<Instant>,
+    /// Local-only static status enum from the last foreground Drive click/type
+    /// single-point UIA verification (`("drive_click", ...)` / `("drive_text", ...)`).
+    drive_evidence: Option<(&'static str, &'static str)>,
 }
 
 fn err(what: &'static str) -> impl Fn(windows::core::Error) -> String {
@@ -863,6 +866,8 @@ impl WinInput {
     }
 
     fn drive(&mut self, events: &[PlannedEvent], target: Option<TargetBinding>) -> Result<&'static str, String> {
+        self.posted_at = None;
+        self.drive_evidence = None;
         let display_spec = self.display_filter.resolve();
         let spec = display_spec.as_deref();
         // SAFETY: GetAsyncKeyState only reads key state.
@@ -914,22 +919,45 @@ impl WinInput {
         if let (Some((_, h)), Ok(pid)) = (down, std::env::var("STARDIVE_TEST_PID")) {
             assert_eq!(probe::pid_of(h).to_string(), pid);
         }
-        let inspect = down.filter(|_| {
-            target.is_none()
-                && spec.is_some()
-                && matches!(
-                    events,
-                    [
-                        PlannedEvent::MouseMove { .. },
-                        PlannedEvent::MouseDown { .. },
-                        PlannedEvent::MouseUp { .. }
-                    ]
-                )
-        });
-        let control = inspect.and_then(|(p, h)| self.landing.at(p, probe::pid_of(h)));
-        if control == Some(landing::State::Disabled) {
+        let is_single_click = down.is_some()
+            && matches!(
+                events,
+                [
+                    PlannedEvent::MouseMove { .. },
+                    PlannedEvent::MouseDown { .. },
+                    PlannedEvent::MouseUp { .. }
+                ]
+            );
+        let inspect = down.filter(|_| is_single_click);
+        let pre_fg_hwnd = unsafe { GetForegroundWindow() };
+        let before_click =
+            inspect.and_then(|(p, h)| self.landing.click_snapshot(p, probe::pid_of(h), pre_fg_hwnd.0 as isize));
+        if before_click.is_some_and(|s| s.disabled) {
             return Err("element_disabled".into());
         }
+
+        // Foreground Drive `type "..."`: precheck focus editability (refusing
+        // clearly non-editable/disabled controls with zero OS events posted)
+        // and capture a transient local pre-type snapshot. Never writes via
+        // UIA; browser address bars and existing selections always use real
+        // `SendInput` Unicode events.
+        let typed_text = match events {
+            [PlannedEvent::Unicode { text }] if !text.is_empty() => Some(text.as_str()),
+            _ => None,
+        };
+        let pre_type_pid = if typed_text.is_some() {
+            probe::pid_of(pre_fg_hwnd)
+        } else {
+            0
+        };
+        let before_type = if typed_text.is_some() {
+            let probe_res = self.landing.focused_text_snapshot(pre_type_pid);
+            crate::drive_verify::precheck_drive_type(&probe_res).map_err(str::to_string)?;
+            Some(probe_res)
+        } else {
+            None
+        };
+
         if self.held.is_empty() {
             glide(events, target, spec)?;
         }
@@ -974,12 +1002,27 @@ impl WinInput {
             // SAFETY: a plain system metric read.
             unsafe { GetSystemMetrics(SM_SWAPBUTTON) != 0 }
         });
+        let first_posted_at = std::cell::Cell::new(None::<Instant>);
         let driven = keys::drive_checked(
             events,
             screen,
             &layout_fn(layout),
             &mut self.held,
-            &mut |batch| guarded_send(batch, |records| send(records, self.swapped), check, &mut refused),
+            &mut |batch| {
+                guarded_send(
+                    batch,
+                    |records| {
+                        let before_send = Instant::now();
+                        let accepted = send(records, self.swapped);
+                        if accepted > 0 && first_posted_at.get().is_none() {
+                            first_posted_at.set(Some(before_send));
+                        }
+                        accepted
+                    },
+                    check,
+                    &mut refused,
+                )
+            },
             &mut |ms| super::interrupt::pause(Duration::from_millis(ms)),
             &mut |ms, held| {
                 super::interrupt::pause(Duration::from_millis(ms));
@@ -988,6 +1031,7 @@ impl WinInput {
             },
             &super::interrupt::check,
         );
+        self.posted_at = first_posted_at.get();
         self.held_layout.after_batch(&self.held, layout);
         if let Some(reason) = refused {
             return Err(reason);
@@ -997,19 +1041,48 @@ impl WinInput {
             println!("SD landing settled");
         }
         if let Some((point, h)) = inspect {
-            // A focus readback is evidence about focus only. The new frame is
-            // still required to verify any effect. Keep observed.via unchanged.
-            let signal = if control.is_some() && hit_at(point, target, spec) == Ok(h) {
-                if self.landing.at(point, probe::pid_of(h)) == Some(landing::State::Focused) {
-                    "uia_focus"
+            // Brief interruptible settle so the target app can process the
+            // click and update focus/toggle/window state before local UIA read.
+            super::interrupt::pause(Duration::from_millis(40));
+            if super::interrupt::check().is_ok() {
+                let post_fg_hwnd = unsafe { GetForegroundWindow() };
+                let after_click = if hit_at(point, target, spec) == Ok(h) {
+                    self.landing
+                        .click_snapshot(point, probe::pid_of(h), post_fg_hwnd.0 as isize)
                 } else {
-                    "uia_hit"
+                    Some(crate::drive_verify::ClickSnapshot {
+                        foreground_hwnd: post_fg_hwnd.0 as isize,
+                        hit_uia: false,
+                        disabled: false,
+                        focused: false,
+                        toggle_state: None,
+                        selected: None,
+                        expand_state: None,
+                    })
+                };
+                let status = crate::drive_verify::classify_click(before_click.as_ref(), after_click.as_ref());
+                self.drive_evidence = Some(("drive_click", status));
+                if target.is_none() && spec.is_some() && std::env::var("STARDIVE_RESULT").as_deref() == Ok("1") {
+                    let legacy_signal = match status {
+                        "uia_focus" => "uia_focus",
+                        "state_changed" | "uia_hit" => "uia_hit",
+                        _ => "visual_hit",
+                    };
+                    println!("SD landing {legacy_signal}");
                 }
-            } else {
-                "visual_hit"
-            };
-            if std::env::var("STARDIVE_RESULT").as_deref() == Ok("1") {
-                println!("SD landing {signal}");
+            }
+        } else if let (Some(text), Some(before_probe)) = (typed_text, before_type) {
+            super::interrupt::pause(Duration::from_millis(50));
+            if super::interrupt::check().is_ok() {
+                let post_fg_hwnd = unsafe { GetForegroundWindow() };
+                let post_pid = probe::pid_of(post_fg_hwnd);
+                let status = if pre_fg_hwnd == post_fg_hwnd && post_pid == pre_type_pid {
+                    let after_probe = self.landing.focused_text_snapshot(post_pid);
+                    crate::drive_verify::classify_drive_type(&before_probe, &after_probe, text)
+                } else {
+                    "unreadable"
+                };
+                self.drive_evidence = Some(("drive_text", status));
             }
         }
         Ok("hid-events")
@@ -1204,6 +1277,10 @@ impl Input for WinInput {
 
     fn take_posted_at(&mut self) -> Option<Instant> {
         self.posted_at.take()
+    }
+
+    fn take_drive_evidence(&mut self) -> Option<(&'static str, &'static str)> {
+        self.drive_evidence.take()
     }
 }
 

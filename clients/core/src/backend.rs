@@ -359,6 +359,12 @@ pub trait Input {
     fn take_posted_at(&mut self) -> Option<Instant> {
         None
     }
+    /// Take optional local-only foreground Drive verification evidence
+    /// (`("drive_click", ...)` or `("drive_text", ...)`), clearing it so it
+    /// cannot bleed into a later command. Never carries plaintext or UIA trees.
+    fn take_drive_evidence(&mut self) -> Option<(&'static str, &'static str)> {
+        None
+    }
 }
 
 /// Optional client-side screen annotation overlay (`ink.draw` / `ink.norm1000`).
