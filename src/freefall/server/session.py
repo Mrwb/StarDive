@@ -44,7 +44,7 @@ from ..brain.loop import MIXED_STUCK, RAN_BEFORE, REFUSED_STUCK, UNREAD_STUCK
 from ..brain.prompt import BACKGROUND_HINT, plain_note
 from ..commands import Command, PIXELS
 from .. import raixis_auth
-from ..config import RAIXIS_REALTIME, RAIXIS_SEED, RAIXIS_SKYDIVE, REALTIME_SPECS, is_ark_live_spec, split_spec
+from ..config import RAIXIS_REALTIME, RAIXIS_SEED, RAIXIS_STARDIVE, REALTIME_SPECS, is_ark_live_spec, split_spec
 from ..platforms import PLATFORMS, resolve_platform  # `platform` in session.create (platforms.py)
 from ..capture.ring import FrameRing
 from ..clock import SessionClock
@@ -433,18 +433,23 @@ class _DetachedVoiceTask:
     provider: str
 
 
-def _default_mac_speaker_store():
-    from ..audio.speaker_profile import MacSpeakerProfileStore
+def _default_mac_speaker_store(mic_uid: str | None = None):
+    from ..audio.speaker_profile import MacSpeakerProfileStore, normalize_speaker_mic_uid
 
-    return MacSpeakerProfileStore() if sys.platform == "darwin" else None
+    if sys.platform != "darwin":
+        return None
+    uid = normalize_speaker_mic_uid(mic_uid)
+    return MacSpeakerProfileStore(mic_uid=uid) if uid else MacSpeakerProfileStore()
 
 
-def _mac_speaker_encoder(store):
+def _mac_speaker_encoder(store, *, mic_uid: str | None = None):
     from ..audio import speaker_embedding as speaker
+    from ..audio.speaker_profile import normalize_speaker_mic_uid
 
     local = store is None
     if local:
-        store = _default_mac_speaker_store()
+        uid = normalize_speaker_mic_uid(mic_uid)
+        store = _default_mac_speaker_store(uid) if uid else _default_mac_speaker_store()
     if store is None:
         return None
     profile = store.load(expected_model_sha256=speaker.MODEL_SHA256)
@@ -466,17 +471,29 @@ def _default_windows_speaker_store(data_dir=None):
     return SpeakerProfileStore(DpapiProfileBackend(default_windows_profile_path(data_dir)))
 
 
-def _windows_speaker_encoder(store, *, data_dir=None):
+def _windows_speaker_encoder(store, *, data_dir=None, use_saved=False):
     """Load an optional ERes2NetV2 owner profile for Windows WS SpeakerExecutionLock."""
     from ..audio import speaker_embedding as speaker
 
+    mode = None if use_saved else os.environ.get("STARDIVE_SPEAKER")
+    if mode == "off":
+        return None
+    if mode == "session":
+        # Never read or mutate a saved template for an ephemeral call.
+        root = speaker.default_speaker_models_root()
+        speaker._sherpa()
+        if not speaker.models_ready(root):
+            raise LiveStartError("请先在语音设置下载声纹模型，或关闭说话人校验。")
+        return None, speaker.SpeakerEncoder(root)
+    if mode not in (None, "saved"):
+        raise LiveStartError("请重新选择说话人校验模式。")
     local = store is None
     if local:
         store = _default_windows_speaker_store(data_dir)
-    if store is None:
-        return None
-    profile = store.load(expected_model_sha256=speaker.MODEL_SHA256)
+    profile = store.load(expected_model_sha256=speaker.MODEL_SHA256) if store is not None else None
     if profile is None or not profile.enabled:
+        if mode == "saved":
+            raise LiveStartError("请先启用已保存的个人声纹。")
         return None
     root = speaker.default_speaker_models_root()
     if local:
@@ -484,6 +501,24 @@ def _windows_speaker_encoder(store, *, data_dir=None):
         if not speaker.models_ready(root):
             raise speaker.SpeakerModelUnavailableError("Missing speaker models")
     return profile, speaker.SpeakerEncoder(root)
+
+
+def _windows_mic_profile(root):
+    from freefall.audio.mic_calibration import MicProfileStore
+
+    return MicProfileStore(root).resolve_gate_profile(os.environ.get("STARDIVE_WINDOWS_MIC"))
+
+
+def _windows_lock(session_id, loaded):
+    from freefall.audio.speaker_profile import SessionSpeaker
+    from freefall.live.speaker_lock import SpeakerExecutionLock
+
+    if not loaded:
+        return SpeakerExecutionLock(session_id, None)
+    profile, encoder = loaded
+    return SpeakerExecutionLock(
+        session_id, profile, encoder=encoder, session_speaker=SessionSpeaker() if profile is None else None
+    )
 
 
 class Session:
@@ -517,6 +552,7 @@ class Session:
         self.sent_cmd_id = None  # the last cmd_id sent in computer.commands (dispatch.py)
         self.pending = {}
         self.audio = bytearray()
+        self._talk_seq = 0
         self._last_talk_pcm: float | None = None
         # Push to talk ran past MAX_TALK_S: the rest is dropped and input.audio.end says so.
         self.audio_overflow = False
@@ -575,7 +611,7 @@ class Session:
         self._detached_voice_job = None
         self._qwen_text_agent = None
         self._qwen_text_scope = None
-        self._skydive_text_epoch = 0
+        self._stardive_text_epoch = 0
         self._live_writes: set[asyncio.Task[None]] = set()
         self._bg_tasks: set[asyncio.Task] = set()
         self._last_seed_metrics = None
@@ -587,10 +623,11 @@ class Session:
         # end only when no newer attempt came since (live_stop, public #1374).
         self.live_starts = 0
         self._live_gen = 0
-        self._skydive_start = None
+        self._stardive_start = None
         self._fastbrain_purge_lock = asyncio.Lock()
         self._fastbrain_purge_thread_lock = threading.Lock()
         self._fastbrain_purge_gen = 0
+        self._fastbrain_purge_active = False
         # Set from session.create: the app the client aims input at, if any.
         self.target_app = None
         # What the client's frames show: "screen" (the whole display, the
@@ -620,7 +657,9 @@ class Session:
         # until a client names one: the brain's own OS (platforms.py).
         self.platform = None
         self.live_mac_client = False
-        self.app_notes = getattr(cfg, "app_notes", True)  # per-app notes in the prompt
+        self.app_notes = (
+            False if raixis_auth.is_official_build() else getattr(cfg, "app_notes", True)
+        )  # per-app notes in the prompt
         self.instructions = getattr(cfg, "instructions", True)  # user-level instructions in the prompt
         self.last_error = None
         self.capabilities = set()
@@ -667,7 +706,7 @@ class Session:
         self.displays = {}  # display id -> session.create display info (origin, size in points)
         self.active_surfaces: dict[str, ActiveSurfaceRecord] = {}
         self._surface_epoch = 0
-        from ..skydive.pointer_trail import HumanPointerTrail
+        from ..stardive.pointer_trail import HumanPointerTrail
 
         self.pointer_trail = HumanPointerTrail()
         self.last_scroll = None  # (brain clock, dx, dy) of the last scroll that ran: "again"
@@ -1028,6 +1067,7 @@ class Session:
                 return None
             self._last_talk_pcm = now
             self.audio.extend(payload)
+            self._talk_seq = seq
             self.feed_early(payload)
             return None
         if kind != 1 or (self.ring.newest() and seq <= self.ring.seq):
@@ -1147,6 +1187,8 @@ class Session:
         except AudioTooLong:
             raise
         except Exception as exc:
+            if raixis_auth.is_official_build():
+                raise
             # A first check can import native libraries. Keep Stop responsive.
             spec = await asyncio.to_thread(local_speech.downloaded, exclude=self.cfg.stt)
             if spec is None:
@@ -1344,6 +1386,55 @@ class Session:
         if isinstance(self.live, SeedRealtimeAgent):
             await self.emit("live.activity", who="user", active=False, manual_input=True)
 
+    async def _windows_transcript(self, pcm, model, seq):
+        from ..audio import windows_asr
+        from ..audio.speaker_profile import WindowsVoiceFilter
+        from ..config import RAIXIS_SEED
+        from .windows_ui import transcribe
+
+        try:
+            if not isinstance(model, str) or model not in (
+                windows_asr.DEFAULT,
+                windows_asr.SMALL,
+                windows_asr.LARGE,
+                "whisper-local",
+                "raixis",
+            ):
+                raise ValueError("unsupported model")
+            if model == "raixis":
+                if self.cfg.provider != RAIXIS_SEED or voice_stays_local(self.cfg):
+                    raise ValueError("hosted transcription disabled")
+            elif raixis_auth.is_official_build():
+                raise ValueError("unsupported edition")
+            if not 9600 <= len(pcm) <= 1440000 or len(pcm) % 2 or self.guard_tripped():
+                raise ValueError("invalid recording")
+            if model in windows_asr.MODELS and not await asyncio.to_thread(windows_asr.installed, model):
+                await self.emit("error", code="audio", message="请先在语音设置下载所选千问模型。")
+                return
+            loaded = await asyncio.to_thread(
+                _windows_speaker_encoder, self.windows_speaker_store, data_dir=self.cfg.data_dir, use_saved=True
+            )
+            profile, encoder = loaded or (None, None)
+            gate = WindowsVoiceFilter(profile=profile, encoder=encoder)
+            pcm = await asyncio.to_thread(gate.process, pcm)
+            if not pcm or self.guard_tripped() or self._closed:
+                await self.emit("error", code="audio", message="没有识别到语音或声纹不匹配，请重试。")
+                return
+            if model == windows_asr.DEFAULT or model in windows_asr.MODELS:
+                language = os.environ.get("STARDIVE_SPEECH_LANGUAGE", "")
+                async with asyncio.timeout(35):
+                    result = await windows_asr.recognizer(model, language).transcribe(pcm, 24000)
+            else:
+                result = await transcribe(RAIXIS_SEED if model == "raixis" else model, pcm)
+            text = clean_transcript(result)
+            if not text or len(text) > 2000:
+                raise ValueError("invalid transcript")
+            if not self._closed and not self.guard_tripped():
+                await self.emit("live.transcript", role="user", text=text, final=True, acting=False, recording_seq=seq)
+        except Exception as exc:
+            _log.warning("windows_transcription_failed type=%s", type(exc).__name__)
+            await self.emit("error", code="audio", message="语音转写失败，请检查所选语音服务和本机模型。")
+
     def _speech_event_id(self, event) -> str | None:
         key = event.get("id")
         if (
@@ -1415,7 +1506,7 @@ class Session:
                             {k: d[k] for k in ("display", "scale", "changed_rect", "region", "windows") if k in d}
                         )
                         if "tile_grid" in d:
-                            from ..skydive.vision import decode_tile_grid_rgb, rgb_grid_to_luma
+                            from ..stardive.vision import decode_tile_grid_rgb, rgb_grid_to_luma
 
                             raw_grid = decode_tile_grid_rgb(d["tile_grid"])
                             if raw_grid is not None:
@@ -1432,7 +1523,7 @@ class Session:
                                 f.meta[ratio_key] = float(val)
                         validated_tiles = None
                         if "diff_tiles" in d:
-                            from ..skydive.vision import validate_diff_tiles
+                            from ..stardive.vision import validate_diff_tiles
 
                             validated_tiles = validate_diff_tiles(d["diff_tiles"])
                             if validated_tiles is not None:
@@ -1483,7 +1574,7 @@ class Session:
                             and self.capture_mode == "screen"
                             and not self.private_capture
                             and (
-                                getattr(active_live, "spec", None) == RAIXIS_SKYDIVE
+                                getattr(active_live, "spec", None) == RAIXIS_STARDIVE
                                 or isinstance(self.live, ArkConversation)
                                 or (
                                     isinstance(self.live, SeedRealtimeAgent)
@@ -1532,6 +1623,25 @@ class Session:
                 self._expire_stalled_talk(self.clock.now())
                 if not self.audio:
                     await self.emit("error", code="audio_empty", message="No audio: hold the talk keys")
+                    return
+                if "transcribe_only" in d:
+                    clip = bytes(self.audio)
+                    self.drop_audio()
+                    if (
+                        set(d) != {"transcribe_only"}
+                        or not self.owner
+                        or not self.owner_proof
+                        or self.platform != "windows"
+                        or self.desktop is not None
+                        or self.live is not None
+                        or self.cfg.stt != "off"
+                        or self.turn_busy()
+                    ):
+                        await self.emit("error", code="audio", message="当前会话无法单独转写录音。")
+                        return
+                    self.transcription = asyncio.create_task(
+                        self._windows_transcript(clip, d["transcribe_only"], self._talk_seq)
+                    )
                     return
                 # Where a spoken "click" lands: the pointer when the talk keys
                 # were released (instant commands).
@@ -1661,10 +1771,10 @@ class Session:
                     # even when a stop arrives before `_qwen_text_agent` is created or
                     # after an earlier agent has been closed.
                     if active_live is None:
-                        self._skydive_text_epoch += 1
+                        self._stardive_text_epoch += 1
                     else:
-                        self._skydive_text_epoch = max(
-                            self._skydive_text_epoch, int(getattr(active_live, "_interrupt_seq", 0))
+                        self._stardive_text_epoch = max(
+                            self._stardive_text_epoch, int(getattr(active_live, "_interrupt_seq", 0))
                         )
                 if scope == "escape":
                     await self.invalidate_surfaces_on_interrupt(reason="escape")
@@ -1698,7 +1808,7 @@ class Session:
                 except LiveStartError:
                     if self.live is None and (
                         self.cfg.provider.startswith("bailian:")
-                        or (d.get("provider") or self.cfg.live_provider) in (*REALTIME_SPECS, RAIXIS_SKYDIVE)
+                        or (d.get("provider") or self.cfg.live_provider) in (*REALTIME_SPECS, RAIXIS_STARDIVE)
                     ):
                         self.drop_audio()
             case "live.stop":
@@ -2258,20 +2368,31 @@ class Session:
         if not data_dir:
             return
         from pathlib import Path
+        from freefall.stardive.memory_policy import (
+            MANAGED_DB_FILENAME,
+            _PRE_STARDIVE_DB_FILENAME,
+            _unlink_corrupt_sqlite_files,
+            is_corrupt_sqlite_error,
+        )
 
-        db_path = Path(data_dir).expanduser() / "fastbrain-memory.sqlite"
-        if not db_path.exists() or db_path.is_symlink():
+        base_dir = Path(data_dir).expanduser()
+        db_path = base_dir / MANAGED_DB_FILENAME
+        stale_db_path = base_dir / _PRE_STARDIVE_DB_FILENAME
+        has_db = db_path.exists() and not db_path.is_symlink()
+        has_stale = stale_db_path.exists() and not stale_db_path.is_symlink()
+        if not has_db and not has_stale:
             self._pending_fastbrain_purge = False
             return
         import sqlite3
-        from freefall.skydive.context import ColdMemoryStore
-        from freefall.skydive.memory_policy import _unlink_corrupt_sqlite_files
+        from freefall.stardive.context import ColdMemoryStore
 
         self._fastbrain_purge_gen += 1
         gen = self._fastbrain_purge_gen
 
         def _purge_and_vacuum_sync() -> None:
             with self._fastbrain_purge_thread_lock:
+                if stale_db_path.exists() and not stale_db_path.is_symlink():
+                    _unlink_corrupt_sqlite_files(stale_db_path)
                 if not db_path.exists() or db_path.is_symlink():
                     return
                 try:
@@ -2282,6 +2403,9 @@ class Session:
                     finally:
                         store.close()
                 except sqlite3.DatabaseError as exc:
+                    # Busy, permission and I/O errors are not evidence of corruption.
+                    if not is_corrupt_sqlite_error(exc):
+                        raise
                     _unlink_corrupt_sqlite_files(db_path)
                     log(f"memory.clear unlinked corrupt fastbrain store: {type(exc).__name__}: {exc}")
 
@@ -2297,6 +2421,7 @@ class Session:
             return
 
         self._pending_fastbrain_purge = True
+        self._fastbrain_purge_active = True
 
         async def _bg_purge() -> None:
             async with self._fastbrain_purge_lock:
@@ -2307,8 +2432,15 @@ class Session:
                         self._pending_fastbrain_purge = True
                     log(f"memory.clear managed fastbrain store failed: {type(exc).__name__}: {exc}")
                     return
+                finally:
+                    if self._fastbrain_purge_gen == gen:
+                        self._fastbrain_purge_active = False
                 if self._fastbrain_purge_gen == gen:
                     self._pending_fastbrain_purge = False
+                    # Only the last clear can reattach the current agents. A new
+                    # goal collected during the purge is migrated from RAM.
+                    if not self._closed and self.memory_on:
+                        self._refresh_memory_agents()
 
         task = loop.create_task(_bg_purge(), name="fastbrain-db-purge")
         self._live_writes.add(task)
@@ -2363,14 +2495,17 @@ class Session:
         self.memory = updated if memory_enabled else ""
         self._client_memory_enabled = memory_enabled
         if memory_enabled and not clear and (changed or enabled_changed):
-            if self.live is not None and hasattr(self.live, "refresh_user_context"):
-                self.live.refresh_user_context()
-            if self._qwen_text_agent is not None and hasattr(self._qwen_text_agent, "refresh_user_context"):
-                self._qwen_text_agent.refresh_user_context()
+            self._refresh_memory_agents()
+
+    def _refresh_memory_agents(self) -> None:
+        if self.live is not None and hasattr(self.live, "refresh_user_context"):
+            self.live.refresh_user_context()
+        if self._qwen_text_agent is not None and hasattr(self._qwen_text_agent, "refresh_user_context"):
+            self._qwen_text_agent.refresh_user_context()
 
     async def record_fastbrain_task(self, title: str, *, outcome: str = "done") -> None:
         """Write back a completed user-initiated fast-brain task to client Memory without mutating TaskStore."""
-        from ..skydive.context import contains_sensitive_secret, redact_memory_text
+        from ..stardive.context import contains_sensitive_secret, redact_memory_text
 
         if not isinstance(title, str) or not title.strip() or contains_sensitive_secret(title):
             return
@@ -2474,14 +2609,14 @@ class Session:
         spec = requested if requested is not None else self.cfg.live_provider
         if not spec:
             return None
-        is_qwen_live = spec == RAIXIS_SKYDIVE or split_spec(spec)[0] == "qwen-direct"
+        is_qwen_live = spec == RAIXIS_STARDIVE or split_spec(spec)[0] == "qwen-direct"
         if not is_qwen_live:
             return None
-        if raixis_auth.is_official_build() and spec != RAIXIS_SKYDIVE:
+        if raixis_auth.is_official_build() and spec != RAIXIS_STARDIVE:
             raise ValueError(raixis_auth.RAIXIS_ONLY_ERROR)
         if requested is not None and not self.owner:
             spec = egress.check("live provider", requested, self.cfg)
-        if spec == RAIXIS_SKYDIVE:
+        if spec == RAIXIS_STARDIVE:
             if not (
                 self.owner and raixis_auth.is_raixis_provider(self.cfg.provider) and is_ark_live_spec(self.cfg.provider)
             ):
@@ -2507,7 +2642,7 @@ class Session:
         agent, self._qwen_text_agent = self._qwen_text_agent, None
         self._qwen_text_scope = None
         if agent is not None:
-            self._skydive_text_epoch = max(self._skydive_text_epoch, int(getattr(agent, "_interrupt_seq", 0)))
+            self._stardive_text_epoch = max(self._stardive_text_epoch, int(getattr(agent, "_interrupt_seq", 0)))
             if self.live is None:
                 self.click_history = None
             self._track_retiring_live(agent)
@@ -2516,7 +2651,7 @@ class Session:
     async def start_qwen_text(self, text: str, spec: str, *, pointer=None):
         """Run a typed instruction on QwenDirectLiveAgent without opening the microphone."""
         from ..live.qwen_direct import QwenDirectLiveAgent
-        from ..skydive.adapters.qwen_realtime import hosted_error
+        from ..stardive.adapters.qwen_realtime import hosted_error
 
         cleaned = text.strip()
         if not cleaned:
@@ -2542,7 +2677,7 @@ class Session:
                 spec,
                 speak=False,
                 stream_audio_live=False,
-                initial_epoch=self._skydive_text_epoch,
+                initial_epoch=self._stardive_text_epoch,
             )
             self._qwen_text_scope = scope
         agent = self._qwen_text_agent
@@ -2553,7 +2688,7 @@ class Session:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                msg = hosted_error(exc).strip() if spec == RAIXIS_SKYDIVE else redact(str(exc))
+                msg = hosted_error(exc).strip() if spec == RAIXIS_STARDIVE else redact(str(exc))
                 if not msg:
                     msg = "发送指令失败，请稍后重试。"
                 await self.emit("error", code="task", message=msg)
@@ -3168,7 +3303,7 @@ class Session:
         if isinstance(provider, RaixisProvider):
             return provider
         active_live = self.live or self._qwen_text_agent
-        if active_live is not None and getattr(active_live, "spec", "") == RAIXIS_SKYDIVE:
+        if active_live is not None and getattr(active_live, "spec", "") == RAIXIS_STARDIVE:
             try:
                 hosted = get_provider(RAIXIS_SEED, self.cfg)
             except Exception:
@@ -3686,7 +3821,7 @@ class Session:
     def _make_macos_audio_gate(self, settings):
         """Construct macOS fast-brain AudioGate with strict Scheme-A FireRedVAD (zero degradation)."""
         from freefall.audio.silero import SileroDetector
-        from freefall.skydive.audio_gate import DEFAULT_PRODUCTION_MAX_UTTERANCE_MS, AudioGate
+        from freefall.stardive.audio_gate import DEFAULT_PRODUCTION_MAX_UTTERANCE_MS, AudioGate
 
         detector = SileroDetector(require_firered=True)
         if not detector.available or detector.backend != "firered":
@@ -3710,7 +3845,7 @@ class Session:
     def _make_windows_audio_gate(self, settings):
         """Construct Windows WS fast-brain AudioGate with strict Scheme-A FireRedVAD (zero degradation)."""
         from freefall.audio.silero import SileroDetector
-        from freefall.skydive.audio_gate import DEFAULT_PRODUCTION_MAX_UTTERANCE_MS, AudioGate
+        from freefall.stardive.audio_gate import DEFAULT_PRODUCTION_MAX_UTTERANCE_MS, AudioGate
 
         detector = SileroDetector(require_firered=True)
         if not detector.available or detector.backend != "firered":
@@ -3734,6 +3869,12 @@ class Session:
     async def live_start(self, provider=None, speak=False, *, record_replay=False):
         from ..live import LiveAgent, ProviderGrounder, Resolver, fallbacks, make_backend
         from ..live.base import MissingLiveKey
+
+        # Reject pre-migration launches before any hosted provider can be selected.
+        if "STARDIVE_WINDOWS_ASR" in os.environ and os.environ.get("STARDIVE_LIVE") == "1":
+            reason = "本机转写不支持连续语音，请更新客户端并重新选择语音模式。"
+            await self.emit("live.state", on=False, error=reason)
+            raise LiveStartError(reason)
 
         # Finish the mode change, including the previous off acknowledgement,
         # before counting a new attempt. Release the lock before connecting.
@@ -3759,7 +3900,7 @@ class Session:
                 self.live_starts += 1
                 self._live_gen += 1
                 expected_gen = self._live_gen
-                self._skydive_start = None
+                self._stardive_start = None
         cfg = self.cfg
         if provider is not None and not isinstance(provider, str):
             raise ValueError("invalid live provider")
@@ -3776,7 +3917,7 @@ class Session:
             raise LiveStartError(reason)
         if not spec or (
             raixis_auth.is_official_build()
-            and spec not in (RAIXIS_REALTIME, RAIXIS_SKYDIVE)
+            and spec not in (RAIXIS_REALTIME, RAIXIS_STARDIVE)
             and not raixis_auth.is_raixis_provider(spec)
         ):
             error = raixis_auth.RAIXIS_ONLY_ERROR if spec else "Choose a live provider before starting live voice."
@@ -3791,7 +3932,7 @@ class Session:
                 log(f"refused live.start: {exc}")
                 await self.emit("live.state", on=False, provider=redact(provider[:256]), error=str(exc))
                 raise LiveStartError(str(exc)) from None
-        if spec == RAIXIS_SKYDIVE and not (
+        if spec == RAIXIS_STARDIVE and not (
             self.owner and raixis_auth.is_raixis_provider(cfg.provider) and is_ark_live_spec(cfg.provider)
         ):
             reason = "请在本机 StarDive 中登录锐识账号后开启实时语音。"
@@ -3815,7 +3956,7 @@ class Session:
                 provider=spec,
                 error=f"{why}: Live mode would stream your voice to its model",
             )
-            if spec == RAIXIS_SKYDIVE:
+            if spec == RAIXIS_STARDIVE:
                 raise LiveStartError("Live voice is off while audio stays on this Mac")
             if spec in REALTIME_SPECS:
                 raise LiveStartError("Seed-Realtime is off while voice stays on this Mac")
@@ -3851,18 +3992,18 @@ class Session:
                 self.live_starts += 1
                 self._live_gen += 1
                 expected_gen = self._live_gen
-                self._skydive_start = None
+                self._stardive_start = None
         # The chosen model first, then the same company's fallbacks (a model
         # out of quota or not served yet). A client other than the app gets a
         # fallback only when the brain's config allows it too.
-        skydive = spec == RAIXIS_SKYDIVE or split_spec(spec)[0] == "qwen-direct"
+        stardive = spec == RAIXIS_STARDIVE or split_spec(spec)[0] == "qwen-direct"
         opening = (self.live_starts, spec)
-        if skydive:
+        if stardive:
             if self._closed:
                 return
-            self._skydive_start = opening
+            self._stardive_start = opening
         candidates = [spec]
-        for alt in () if skydive else fallbacks(spec):
+        for alt in () if stardive else fallbacks(spec):
             if not self.owner:
                 try:
                     egress.check("live provider", alt, cfg)
@@ -3878,12 +4019,12 @@ class Session:
                 if self._closed or self.guard_tripped() or self._live_gen != expected_gen:
                     return
                 cand_vendor = split_spec(candidate)[0]
-                if skydive:
+                if stardive:
                     from freefall.live.qwen_direct import QwenDirectLiveAgent
 
                     if self._live_writes:
                         await self._drain_retiring_writes()
-                    if self._skydive_start != opening or self._live_gen != expected_gen:
+                    if self._stardive_start != opening or self._live_gen != expected_gen:
                         return
                     if self._closed or self.guard_tripped():
                         await self.live_stop()
@@ -3897,23 +4038,25 @@ class Session:
                         from freefall.audio.mic_calibration import AudioEvalLog, MicProfileStore
                         from freefall.live.speaker_lock import SpeakerExecutionLock
 
+                        root = Path(self.cfg.data_dir).expanduser()
+                        settings, mic = await asyncio.to_thread(
+                            lambda store_root=root: MicProfileStore(store_root).resolve_gate_profile()
+                        )
+                        if self._stardive_start != opening or self._live_gen != expected_gen:
+                            return
                         try:
-                            loaded = await asyncio.to_thread(_mac_speaker_encoder, self.mac_speaker_store)
+                            loaded = await asyncio.to_thread(
+                                _mac_speaker_encoder, self.mac_speaker_store, mic_uid=mic.mic_uid
+                            )
                         except Exception:
                             raise LiveStartError("请前往「设置 → 语音」修复或关闭个人声纹。") from None
-                        if self._skydive_start != opening or self._live_gen != expected_gen:
+                        if self._stardive_start != opening or self._live_gen != expected_gen:
                             return
                         if loaded:
                             profile, encoder = loaded
                             speaker_lock = SpeakerExecutionLock(self.voice_session_id, profile, encoder=encoder)
-                        root = Path(self.cfg.data_dir).expanduser()
-
-                        def _load_macos_gate(store_root=root):
-                            settings_, mic_ = MicProfileStore(store_root).resolve_gate_profile()
-                            return settings_, mic_, self._make_macos_audio_gate(settings_)
-
-                        settings, mic, gate = await asyncio.to_thread(_load_macos_gate)
-                        if self._skydive_start != opening or self._live_gen != expected_gen:
+                        gate = await asyncio.to_thread(self._make_macos_audio_gate, settings)
+                        if self._stardive_start != opening or self._live_gen != expected_gen:
                             return
                         meta = dict(
                             mic_uid=mic.mic_uid,
@@ -3926,8 +4069,18 @@ class Session:
                             effective_vad_threshold=settings.vad_threshold,
                             speaker_lock_enabled=bool(loaded),
                         )
+                        from freefall.stardive.adapters.qwen_realtime import normalize_native_vad
+
+                        raw_native_vad = os.environ.get("STARDIVE_NATIVE_VAD")
+                        native_vad_mode = (
+                            ("semantic_vad_ec" if (self.stream_audio_live_client and not record_replay) else None)
+                            if raw_native_vad is None
+                            else normalize_native_vad(raw_native_vad)
+                        )
                         audio_options = dict(
-                            audio_gate=gate, audio_eval=AudioEvalLog(root / "audio-eval.jsonl", meta=meta)
+                            audio_gate=gate,
+                            audio_eval=AudioEvalLog(root / "audio-eval.jsonl", meta=meta),
+                            native_vad=native_vad_mode,
                         )
                     elif (
                         self.owner
@@ -3937,8 +4090,7 @@ class Session:
                     ):
                         from pathlib import Path
 
-                        from freefall.audio.mic_calibration import AudioEvalLog, MicProfileStore
-                        from freefall.live.speaker_lock import SpeakerExecutionLock
+                        from freefall.audio.mic_calibration import AudioEvalLog
 
                         try:
                             loaded = await asyncio.to_thread(
@@ -3946,26 +4098,22 @@ class Session:
                             )
                         except Exception as exc:
                             _log.warning(
-                                "session_windows_speaker_init_failed session_id=%s path=skydive exc_type=%s",
+                                "session_windows_speaker_init_failed session_id=%s path=stardive exc_type=%s",
                                 self.id,
                                 type(exc).__name__,
                             )
                             raise LiveStartError("请前往「设置 → 语音」修复或关闭个人声纹。") from None
-                        if self._skydive_start != opening or self._live_gen != expected_gen:
+                        if self._stardive_start != opening or self._live_gen != expected_gen:
                             return
-                        if loaded:
-                            profile, encoder = loaded
-                            speaker_lock = SpeakerExecutionLock(self.voice_session_id, profile, encoder=encoder)
-                        else:
-                            speaker_lock = SpeakerExecutionLock(self.voice_session_id, None)
+                        speaker_lock = _windows_lock(self.voice_session_id, loaded)
                         root = Path(self.cfg.data_dir).expanduser()
 
                         def _load_windows_gate(store_root=root):
-                            settings_, mic_ = MicProfileStore(store_root).resolve_gate_profile()
+                            settings_, mic_ = _windows_mic_profile(store_root)
                             return settings_, mic_, self._make_windows_audio_gate(settings_)
 
                         settings, mic, gate = await asyncio.to_thread(_load_windows_gate)
-                        if self._skydive_start != opening or self._live_gen != expected_gen:
+                        if self._stardive_start != opening or self._live_gen != expected_gen:
                             return
                         meta = dict(
                             mic_uid=mic.mic_uid,
@@ -3978,12 +4126,17 @@ class Session:
                             effective_vad_threshold=settings.vad_threshold,
                             speaker_lock_enabled=bool(loaded),
                         )
+                        from freefall.stardive.adapters.qwen_realtime import normalize_native_vad
+
                         audio_options = dict(
                             audio_gate=gate,
                             audio_eval=AudioEvalLog(root / "audio-eval.jsonl", meta=meta),
                             eou_default_silence_ms=450,
                             eou_speculate_without_probe=True,
                         )
+                        raw_native_vad = os.environ.get("STARDIVE_NATIVE_VAD")
+                        if raw_native_vad is not None:
+                            audio_options["native_vad"] = normalize_native_vad(raw_native_vad)
                     candidate_agent = QwenDirectLiveAgent(
                         self,
                         candidate,
@@ -3996,7 +4149,7 @@ class Session:
                     ready = False
                     try:
                         await candidate_agent.start()
-                        if self._skydive_start != opening or self._live_gen != expected_gen:
+                        if self._stardive_start != opening or self._live_gen != expected_gen:
                             return
                         if self._closed or self.guard_tripped():
                             await self.live_stop()
@@ -4021,7 +4174,11 @@ class Session:
                     if self._closed or self.guard_tripped() or self._live_gen != expected_gen:
                         return
                     candidate_agent = ArkConversation(self, candidate, speak=speak, verified_logged_in=verified)
-                    if self.owner and resolve_platform(self.platform) == "windows" and self.desktop is None:
+                    if (
+                        self.owner
+                        and resolve_platform(self.platform) == "windows"
+                        and (self.desktop is None or os.environ.get("STARDIVE_LIVE") == "1")
+                    ):
                         try:
                             loaded = await asyncio.to_thread(
                                 _windows_speaker_encoder, self.windows_speaker_store, data_dir=self.cfg.data_dir
@@ -4037,23 +4194,31 @@ class Session:
                             with suppress(Exception):
                                 await candidate_agent.close()
                             return
-                        if loaded:
-                            from freefall.audio.speaker_profile import WindowsVoiceFilter
+                        if loaded or os.environ.get("STARDIVE_WINDOWS_MIC"):
+                            from pathlib import Path
 
-                            profile, encoder = loaded
-                            candidate_agent.microphone = WindowsVoiceFilter(profile=profile, encoder=encoder)
+                            from freefall.audio.speaker_profile import SessionSpeaker, WindowsVoiceFilter
+
+                            gate, mic = await asyncio.to_thread(
+                                _windows_mic_profile, Path(self.cfg.data_dir).expanduser()
+                            )
+                            if self._closed or self.guard_tripped() or self._live_gen != expected_gen:
+                                await candidate_agent.close()
+                                return
+                            if loaded or mic.calibrated or mic.sensitivity_mode != "auto":
+                                profile, encoder = loaded or (None, None)
+                                candidate_agent.microphone = WindowsVoiceFilter(
+                                    profile=profile,
+                                    encoder=encoder,
+                                    gate_profile=gate,
+                                    session_speaker=SessionSpeaker() if loaded and profile is None else None,
+                                )
                     if (
                         cand_vendor == "raixis"
                         and (self.desktop or (self.owner and resolve_platform(self.platform) == "windows"))
                         and os.environ.get("STARDIVE_LIVE") == "1"
                     ):
                         candidate_agent.vad.guard_quiet_onsets = True
-                        if "STARDIVE_WINDOWS_ASR" in os.environ:
-                            from freefall.server.windows_ui import take_asr
-
-                            candidate_agent.local_asr = take_asr(
-                                os.environ["STARDIVE_WINDOWS_ASR"], os.environ.get("STARDIVE_SPEECH_LANGUAGE", "")
-                            )
                     agent = candidate_agent
                     break
                 if cand_vendor in ("seed-realtime", "raixis-realtime"):
@@ -4096,6 +4261,36 @@ class Session:
                 resolver = Resolver(ax, grounder, self.ring.newest, chooser=decider, elements=elements, ring=self.ring)
                 agent_type = SeedRealtimeAgent if candidate in REALTIME_SPECS else LiveAgent
                 candidate_agent = agent_type(self, backend, resolver, decider, speak=speak)
+                if (
+                    candidate == RAIXIS_REALTIME
+                    and self.owner
+                    and resolve_platform(self.platform) == "windows"
+                    and (
+                        os.environ.get("STARDIVE_WINDOWS_MIC")
+                        or os.environ.get("STARDIVE_SPEAKER") in ("session", "saved")
+                    )
+                ):
+                    from pathlib import Path
+
+                    from freefall.live.speaker_lock import WindowsStreamFilter
+
+                    try:
+                        loaded = await asyncio.to_thread(
+                            _windows_speaker_encoder, self.windows_speaker_store, data_dir=self.cfg.data_dir
+                        )
+                        settings, mic = await asyncio.to_thread(
+                            _windows_mic_profile, Path(self.cfg.data_dir).expanduser()
+                        )
+                        if loaded or mic.calibrated or mic.sensitivity_mode != "auto":
+                            gate = await asyncio.to_thread(self._make_windows_audio_gate, settings)
+                            candidate_agent.windows_filter = WindowsStreamFilter(
+                                gate, _windows_lock(self.voice_session_id, loaded)
+                            )
+                    except Exception as exc:
+                        raise LiveStartError("请检查麦克风校准和说话人校验设置。") from exc
+                    if self._closed or self.guard_tripped() or self._live_gen != expected_gen:
+                        await candidate_agent.close()
+                        return
                 await candidate_agent.start()
                 agent = candidate_agent
                 break
@@ -4106,16 +4301,16 @@ class Session:
                 elif backend is not None:
                     with suppress(Exception):
                         await backend.close()
-                if self._skydive_start == opening:
+                if self._stardive_start == opening:
                     await self.live_stop()
                 raise
             except Exception as exc:
-                if skydive:
+                if stardive:
                     # A cold stop already acknowledged this attempt. Its late
                     # failure must not end a replacement using the same provider.
-                    if self._skydive_start != opening or self._live_gen != expected_gen:
+                    if self._stardive_start != opening or self._live_gen != expected_gen:
                         return
-                    self._skydive_start = None
+                    self._stardive_start = None
                 elif self._closed or self._live_gen != expected_gen:
                     if candidate_agent is not None:
                         with suppress(Exception):
@@ -4128,7 +4323,7 @@ class Session:
                 # redact() scrubs URL credentials and the proxy passwords in use.
                 detail = (
                     str(exc)
-                    if candidate == RAIXIS_SKYDIVE and isinstance(exc, ProviderError)
+                    if candidate == RAIXIS_STARDIVE and isinstance(exc, ProviderError)
                     else f"{type(exc).__name__}: {exc}"
                 )
                 reason = " ".join(redact(detail).split())[:300]
@@ -4154,13 +4349,13 @@ class Session:
         discard_agent = None
         async with self._hold_mode_change():
             if self._closed or self.guard_tripped() or self.live is not None or self._live_gen != expected_gen:
-                if skydive and self._skydive_start == opening:
-                    self._skydive_start = None
+                if stardive and self._stardive_start == opening:
+                    self._stardive_start = None
                 discard_agent = agent
             else:
-                if skydive:
-                    self._skydive_start = None
-                self._skydive_text_epoch = 0
+                if stardive:
+                    self._stardive_start = None
+                self._stardive_text_epoch = 0
                 self.live = agent
         if discard_agent is not None:
             with suppress(Exception):
@@ -4258,12 +4453,12 @@ class Session:
                     pause_emit_provider = self.live.backend.name
             if pause_emit_provider is None:
                 self._live_gen += 1
-                opening, self._skydive_start = self._skydive_start, None
+                opening, self._stardive_start = self._stardive_start, None
                 agent, self.live = self.live, None
                 if isinstance(agent, QwenDirectLiveAgent):
                     # Turning off the mic does not reset the client's epoch floor. A
                     # subsequent typed turn must also supersede late live packets.
-                    self._skydive_text_epoch = max(self._skydive_text_epoch, agent._interrupt_seq + 1)
+                    self._stardive_text_epoch = max(self._stardive_text_epoch, agent._interrupt_seq + 1)
                 self.click_history = None
                 self.private_table_span = None
                 starts = self.live_starts

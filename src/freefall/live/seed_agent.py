@@ -12,6 +12,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
+from . import spoken_decision
 from .. import __version__, draw
 from ..audio.utterance import is_stop
 from ..audio.voice import INTENT_COMPLETE
@@ -443,6 +444,7 @@ class SeedRealtimeAgent(LiveAgent):
         self._feedback = _ActionFeedback()
         self._encoder = ViewEncoder()
         self._pending_bytes = 0
+        self.windows_filter = None
         self._wake = WakeBuffer() if self.backend.name == RAIXIS_REALTIME else None
         self.hosted = HostedTasks(self) if self._wake else None
         self.confirmation = None
@@ -604,13 +606,11 @@ class SeedRealtimeAgent(LiveAgent):
         self._approval_mic = None
         self.hosted.clear()
         self._answered_control = True
-        if text.strip().rstrip("。.!！").lower() in {"拒绝", "取消", "不允许", "reject"}:
+        if spoken_decision.declined(text):
             s.resolve(key, False)
             return
-        pattern = (
-            r"(允许本次|allow once|确认)[。.!！]?" if key.startswith("local-") else r"(允许本次|allow once)[。.!！]?"
-        )
-        if not start or not (match := re.fullmatch(pattern, text.strip().lower())):
+        phrase = spoken_decision.affirmative(text)
+        if not start or not phrase:
             return
         item, seq = start
         if (
@@ -630,7 +630,7 @@ class SeedRealtimeAgent(LiveAgent):
             return
         # Never approve on the brain. The client still needs this exact visible
         # card and a post-settle live microphone packet, and makes the decision.
-        await s.emit("live.transcript", role="user", final=True, text=match[1], confirm_id=key, audio_seq=seq)
+        await s.emit("live.transcript", role="user", final=True, text=phrase, confirm_id=key, audio_seq=seq)
 
     def _observe(self, kind: str) -> None:
         self.timing.observe(kind)
@@ -657,6 +657,9 @@ class SeedRealtimeAgent(LiveAgent):
     def pause_audio(self) -> bool:
         if not super().pause_audio():
             return False
+        if self.windows_filter is not None:
+            self._generation += 1
+            self._wake.reset()
         self._pending_bytes = 0
         discard = getattr(self.backend, "discard_input_audio", None)
         if callable(discard):
@@ -667,6 +670,8 @@ class SeedRealtimeAgent(LiveAgent):
         return True
 
     async def close(self, *, keep_task: bool = False) -> None:
+        if self.windows_filter is not None:
+            self.windows_filter.speaker.end_call()
         if self.hosted:
             self.hosted.clear()
         try:
@@ -836,7 +841,14 @@ class SeedRealtimeAgent(LiveAgent):
                 active = False
             if generation != self._generation:
                 partial.clear()
+                if self.windows_filter is not None:
+                    self.windows_filter.reset()
                 generation = self._generation
+            if self.windows_filter is not None:
+                chunk = await self.windows_filter.feed(chunk)
+                if self.closed or self._audio_paused or generation != self._generation:
+                    self.windows_filter.reset()
+                    continue
             partial.extend(chunk)
             while len(partial) >= PACKET:
                 packet = bytes(partial[:PACKET])

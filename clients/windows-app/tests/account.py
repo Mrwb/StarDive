@@ -21,6 +21,27 @@ class AccountTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(bridge.sp, "CREATE_NO_WINDOW", 0, create=True))
 
+    def test_windows_mic_settings_are_local_and_device_specific(self):
+        from freefall.audio.mic_calibration import MicProfileStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = MicProfileStore(Path(tmp))
+            with patch("freefall.audio.mic_calibration.MicProfileStore", return_value=store):
+                first = dict(op="mic_profile", micProfile="a" * 64)
+                second = dict(op="mic_profile", micProfile="b" * 64)
+                self.assertEqual(bridge.run(dict(first, action="status"))["sensitivity_mode"], "auto")
+                bridge.run(dict(first, action="set-mode", mode="quiet"))
+                self.assertEqual(bridge.run(dict(first, action="status"))["sensitivity_mode"], "quiet")
+                self.assertEqual(bridge.run(dict(second, action="status"))["sensitivity_mode"], "auto")
+                for invalid in (
+                    dict(first, action="set-mode", mode="unknown"),
+                    dict(first, action="calibrate", pcm="invalid"),
+                    dict(first, action="status", micProfile="../unexpected"),
+                ):
+                    with self.assertRaises(bridge.Failure):
+                        bridge.run(invalid)
+                self.assertEqual(bridge.run(dict(first, action="delete"))["sensitivity_mode"], "auto")
+
     @patch.object(bridge, "saved_key", side_effect=AssertionError("unexpected key lookup"))
     def test_official_rejects_overrides_before_key_access(self, _):
         with patch.dict(os.environ, STARDIVE_EDITION="official"):
@@ -52,6 +73,34 @@ class AccountTests(unittest.TestCase):
             ):
                 with self.assertRaisesRegex(bridge.Failure, "不支持"):
                     bridge.run(dict(op=op, edition="opensource"))
+            with self.assertRaisesRegex(bridge.Failure, "官方发行版不提供本机离线语音模型"):
+                bridge.run(dict(op="asr_model", action="status", asrModel="qwen3-asr:0.6b"))
+            with self.assertRaisesRegex(bridge.Failure, "官方发行版不支持应用备注"):
+                bridge.run(dict(op="notes", action="read"))
+            for speech in ("local", "whisper-local"):
+                with self.assertRaisesRegex(bridge.Failure, "官方发行版仅支持星图锐识云端语音服务"):
+                    bridge.run(dict(op="voice", speech=speech, pcm=""))
+            self.assertEqual(bridge.speech_language({"speechLanguage": "zh"}), "")
+            with (
+                patch.dict(os.environ, STARDIVE_ISLAND_INPUT="1", STARDIVE_DESKTOP_UI="1"),
+                patch.object(bridge.threading, "Thread"),
+            ):
+                with self.assertRaisesRegex(bridge.Failure, "仅支持通过锐识网关使用连续语音"):
+                    bridge.Task().run(
+                        dict(
+                            op="live",
+                            provider="raixis",
+                            speech="local-live",
+                            mode="drive",
+                            stream="12345678-1234-1234-1234-123456789abc",
+                            scope="screen",
+                            target="pointer",
+                            pace=1,
+                            tolerance="standard",
+                        )
+                    )
+        with patch.dict(os.environ, STARDIVE_EDITION="opensource"):
+            self.assertEqual(bridge.speech_language({"speechLanguage": "zh"}), "zh")
 
     @patch.object(bridge, "is_official_build", return_value=False)
     def test_no_implicit_fallback(self, _):
