@@ -322,6 +322,7 @@ public struct LiveTranscript: Codable, Equatable, Sendable {
     public var final: Bool?
     public var confirm_id: String?
     public var audio_seq: UInt32?
+    public var recording_seq: UInt32?
     public var kind: String?
     public var options: [String]?
     public var after_reply: Bool?
@@ -351,7 +352,13 @@ public struct LiveActivity: Codable, Equatable, Sendable {
 
 public struct FrameRequest: Codable, Equatable, Sendable {
     public var max_edge: Int
-    public init(max_edge: Int) { self.max_edge = max_edge }
+    /// Optional `[x, y, w, h]` sub-region on the `0..1000` normalized grid of the
+    /// shared display or target app for native physical-pixel ROI capture.
+    public var region: [Int]? = nil
+    public init(max_edge: Int, region: [Int]? = nil) {
+        self.max_edge = max_edge
+        self.region = region
+    }
 }
 
 public struct AXQuery: Codable, Equatable, Sendable {
@@ -602,10 +609,14 @@ public struct FrameMeta: Codable, Equatable, Sendable {
     public var diff_tiles: [[Int]]? = nil
     /// True when more than 32 tiles changed in this frame (or on initial/resized frame).
     public var diff_tile_overflow: Bool? = nil
+    /// Exact `[x, y, w, h]` normalized `0..1000` sub-region actually captured for an
+    /// on-demand native ROI frame; omitted on full-surface frames.
+    public var crop_region: [Double]? = nil
     public init(seq: UInt32, width: Int, height: Int, display: UInt32, scale: Double, changedRect: [Int]?, region: [Double]? = nil,
                 windows: Int? = nil, captured: Double? = nil, tileGrid: String? = nil,
                 tileDiffRatio: Double? = nil, tileRGBDiffRatio: Double? = nil,
-                diffTiles: [[Int]]? = nil, diffTileOverflow: Bool? = nil) {
+                diffTiles: [[Int]]? = nil, diffTileOverflow: Bool? = nil,
+                cropRegion: [Double]? = nil) {
         self.seq = seq
         self.width = width
         self.height = height
@@ -620,6 +631,7 @@ public struct FrameMeta: Codable, Equatable, Sendable {
         self.tile_rgb_diff_ratio = tileRGBDiffRatio
         self.diff_tiles = diffTiles
         self.diff_tile_overflow = diffTileOverflow
+        self.crop_region = cropRegion
     }
 }
 
@@ -1001,7 +1013,7 @@ public struct UISurfaceClose: Codable, Equatable, Sendable {
 }
 
 public enum StarDive {
-    public static let version = "0.0.26"
+    public static let version = "0.0.29"
     public static let clientName = "StarDive.app/0.0"
     /// Value put in kCGEventSourceUserData on every event StarDive posts, so the
     /// listen-only tap can tell agent input from user input. Same as the Python core.

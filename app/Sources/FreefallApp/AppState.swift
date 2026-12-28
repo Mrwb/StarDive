@@ -1091,7 +1091,10 @@ final class AppState: ObservableObject {
         listeningPaused = true
         pausedByIdleSilence = byIdleSilence
         if live || stopDraining {
-            let discardBeforeStop = live && (!hasActiveTask || !keepTask)
+            // Manual idle mute in StarDive omits discard so the brain can flush and
+            // gate-verify a just-spoken utterance before retiring the muted stream;
+            // silence timeout, hard stops, and non-StarDive streams still discard first.
+            let discardBeforeStop = live && (!keepTask || byIdleSilence || (!hasActiveTask && !usesStarDive))
             endLive(notify: true, keepTask: keepTask, discardAudioFirst: discardBeforeStop)
         }
     }
@@ -1261,6 +1264,7 @@ final class AppState: ObservableObject {
     @Published var settingsPane: SettingsView.Pane? = .general
     var showSettings: (SettingsView.Pane) -> Void = { _ in }
     var showHistory: () -> Void = {}
+    var showGuide: () -> Void = {}
     var showFeedback: (UserFeedback.Context) -> Void = { _ in }
     @Published var feedbackContext = UserFeedback.Context(source: .menuBar)
     @Published var feedbackSubmitting = false
@@ -1471,8 +1475,10 @@ final class AppState: ObservableObject {
     @Published var raixisSigningOut = false
     private var raixisSignInCancel: (() -> Void)?
     @Published private var raixisRefreshCancel: (() -> Void)?
+    @Published private var raixisRechargeCancel: (() -> Void)?
     @Published private(set) var creditRefreshFailed = false
     var refreshingRaixisAccount: Bool { raixisRefreshCancel != nil }
+    var openingRaixisRecharge: Bool { raixisRechargeCancel != nil }
     var lowCreditProfile: RaixisAccount.Profile? {
         guard case .signedIn(let profile) = raixisStatus,
               profile.hasLowCredits else { return nil }
@@ -1489,6 +1495,8 @@ final class AppState: ObservableObject {
         arguments, timeout, done in
         AppState.runBrainTool(arguments: arguments, timeout: timeout, done: done)
     }
+    /// Brings StarDive back to the front once browser sign-in succeeds; wired by AppDelegate.
+    var activateAfterRaixisSignIn: () -> Void = {}
     /// Runs `stardive feedback --stdin --json` with a UTF-8 JSON payload on stdin; replaced in tests.
     lazy var runRaixisFeedbackCLI: ([String], Data, TimeInterval, @escaping (Int32?, Data, Data, Bool) -> Void) -> () -> Void = {
         arguments, stdin, timeout, done in
@@ -2132,12 +2140,13 @@ final class AppState: ObservableObject {
         connect()
     }
 
-    func acceptDisclosure() {
+    func acceptDisclosure(connectIfNeeded: Bool = true) {
         let wanted = needsDisclosure  // something tried to connect before
         let liveWanted = wantsLive
         consent.accept(shownRecipients)
         needsDisclosure = false
         wantsLive = false
+        guard connectIfNeeded else { return }
         if !firstLook && demo != .running {
             reportActivationFunnel("share_selected", mode: mode.rawValue)
         }
@@ -2500,6 +2509,7 @@ final class AppState: ObservableObject {
         configureLiveCapabilities(&cfg)
         cfg.confirmCountdown = confirmationWait
         cfg.pointerTolerance = pointerTolerance
+        cfg.takeoverCooldownSeconds = 0.45
         cfg.drawingsVisible = drawingsVisible
         overlay.drawing.setVisibleToModel(drawingsVisible)
         cfg.speakLive = liveVoice
@@ -4014,7 +4024,10 @@ final class AppState: ObservableObject {
 
     @MainActor func selectMicrophoneProfile() {
         let device = resolvedMicrophone
-        micCalibration.select(micUid: device?.uid ?? "default", deviceName: device?.name ?? "")
+        let uid = device?.uid ?? "default"
+        let name = device?.name ?? ""
+        micCalibration.select(micUid: uid, deviceName: name)
+        speakerProfile.select(micUid: uid, deviceName: name)
     }
 
     /// The saved microphone when it is connected; nil = system default.
@@ -4432,6 +4445,9 @@ final class AppState: ObservableObject {
                     && self.session == nil && !self.brainIsRunning() {
                     self.connect()
                 }
+                if self.testRun == nil {
+                    self.activateAfterRaixisSignIn()
+                }
                 return
             }
             if timedOut {
@@ -4464,6 +4480,31 @@ final class AppState: ObservableObject {
         raixisRefreshCancel = nil
     }
 
+    /// Requests a short-lived one-time web handoff URL via `stardive recharge-url --json`
+    /// so the user lands directly on the StarDive recharge page already signed in; falls
+    /// back silently to `fallback` on any error or timeout.
+    func openRaixisRecharge(fallback: URL) {
+        guard !raixisSigningOut, raixisRechargeCancel == nil else { return }
+        let safeFallback = RaixisAccount.validatedRechargeURL(fallback.absoluteString)
+        var finished = false
+        let cancel = runRaixisCLI(
+            ["recharge-url", "--json", "--fallback-url", safeFallback.absoluteString],
+            5
+        ) { [weak self] code, stdout, _, timedOut in
+            finished = true
+            guard let self else { return }
+            self.raixisRechargeCancel = nil
+            guard !self.raixisSigningOut else { return }
+            let target = (!timedOut && code == 0)
+                ? RaixisAccount.parseRechargeURL(stdout, fallback: safeFallback)
+                : safeFallback
+            _ = self.openExternalURL(target)
+        }
+        if !finished {
+            raixisRechargeCancel = cancel
+        }
+    }
+
     /// Signs out via `stardive logout --json` and stops any active Raixis brain/session/reconnect.
     func signOutRaixis() {
         guard !raixisSigningOut else { return }
@@ -4471,6 +4512,8 @@ final class AppState: ObservableObject {
         raixisSignInCancel = nil
         raixisRefreshCancel?()
         raixisRefreshCancel = nil
+        raixisRechargeCancel?()
+        raixisRechargeCancel = nil
         let token = UUID()
         raixisOpToken = token
         raixisSigningOut = true
@@ -4921,21 +4964,41 @@ final class PermissionsModel: ObservableObject {
             grants = current
         }
     }
-    /// This app's grants as `InputReadiness` reads them (no prompt).
-    static var current: InputReadiness.Permissions {
-        let mic: InputReadiness.Microphone = switch AVCaptureDevice.authorizationStatus(for: .audio) {
+    static func evaluate(
+        screenRecording: Bool,
+        axTrusted: Bool,
+        canPostEvents: Bool,
+        microphone: AVAuthorizationStatus
+    ) -> InputReadiness.Permissions {
+        let mic: InputReadiness.Microphone = switch microphone {
         case .authorized: .allowed
         case .denied: .denied
         case .restricted: .restricted
         default: .notAsked
         }
-        return InputReadiness.Permissions(screenRecording: CGPreflightScreenCaptureAccess(),
-                                          accessibility: AXIsProcessTrusted(), microphone: mic)
+        return InputReadiness.Permissions(
+            screenRecording: screenRecording,
+            accessibility: axTrusted && canPostEvents,
+            microphone: mic
+        )
+    }
+
+    static func isAllGranted(_ permissions: InputReadiness.Permissions) -> Bool {
+        permissions.accessibility && permissions.screenRecording && permissions.microphone == .allowed
+    }
+
+    /// This app's grants as `InputReadiness` reads them (no prompt).
+    static var current: InputReadiness.Permissions {
+        evaluate(
+            screenRecording: CGPreflightScreenCaptureAccess(),
+            axTrusted: AXIsProcessTrusted(),
+            canPostEvents: CGEventPoster.canPost,
+            microphone: AVCaptureDevice.authorizationStatus(for: .audio)
+        )
     }
     /// Accessibility, Screen Recording and Microphone are all allowed (no prompt).
     static var allGranted: Bool {
-        AXIsProcessTrusted() && CGPreflightScreenCaptureAccess()
-            && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+        isAllGranted(current)
     }
     /// A recent frame can spare a repeat prompt. It never changes the reported grant.
     static func shouldRequestScreenRecording(preflight: Bool, lastFrame: Date?, now: Date = Date()) -> Bool {

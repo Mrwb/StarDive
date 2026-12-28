@@ -256,6 +256,24 @@ def _point(value):
     return {"x": float(x), "y": float(y)}
 
 
+def _validate_crop_region(value) -> list[float] | None:
+    """Validate client-reported `media.frame.meta.crop_region` `[x, y, w, h]` in 0..1000."""
+    if not isinstance(value, list) or len(value) != 4:
+        return None
+    if any(type(v) not in (int, float) or not math.isfinite(v) for v in value):
+        return None
+    x, y, w, h = (float(v) for v in value)
+    if not (0.0 <= x <= 1000.0 and 0.0 <= y <= 1000.0 and 0.0 < w <= 1000.0 and 0.0 < h <= 1000.0):
+        return None
+    if x + w > 1000.0 + 1e-3 or y + h > 1000.0 + 1e-3:
+        return None
+    w = min(w, 1000.0 - x)
+    h = min(h, 1000.0 - y)
+    if w <= 0.0 or h <= 0.0:
+        return None
+    return [x, y, w, h]
+
+
 def log(line: str) -> None:
     """One line on stderr: the app keeps the brain's stderr as brain.log."""
     print(line, file=sys.stderr, flush=True)
@@ -433,18 +451,23 @@ class _DetachedVoiceTask:
     provider: str
 
 
-def _default_mac_speaker_store():
-    from ..audio.speaker_profile import MacSpeakerProfileStore
+def _default_mac_speaker_store(mic_uid: str | None = None):
+    from ..audio.speaker_profile import MacSpeakerProfileStore, normalize_speaker_mic_uid
 
-    return MacSpeakerProfileStore() if sys.platform == "darwin" else None
+    if sys.platform != "darwin":
+        return None
+    uid = normalize_speaker_mic_uid(mic_uid)
+    return MacSpeakerProfileStore(mic_uid=uid) if uid else MacSpeakerProfileStore()
 
 
-def _mac_speaker_encoder(store):
+def _mac_speaker_encoder(store, *, mic_uid: str | None = None):
     from ..audio import speaker_embedding as speaker
+    from ..audio.speaker_profile import normalize_speaker_mic_uid
 
     local = store is None
     if local:
-        store = _default_mac_speaker_store()
+        uid = normalize_speaker_mic_uid(mic_uid)
+        store = _default_mac_speaker_store(uid) if uid else _default_mac_speaker_store()
     if store is None:
         return None
     profile = store.load(expected_model_sha256=speaker.MODEL_SHA256)
@@ -466,17 +489,29 @@ def _default_windows_speaker_store(data_dir=None):
     return SpeakerProfileStore(DpapiProfileBackend(default_windows_profile_path(data_dir)))
 
 
-def _windows_speaker_encoder(store, *, data_dir=None):
+def _windows_speaker_encoder(store, *, data_dir=None, use_saved=False):
     """Load an optional ERes2NetV2 owner profile for Windows WS SpeakerExecutionLock."""
     from ..audio import speaker_embedding as speaker
 
+    mode = None if use_saved else os.environ.get("STARDIVE_SPEAKER")
+    if mode == "off":
+        return None
+    if mode == "session":
+        # Never read or mutate a saved template for an ephemeral call.
+        root = speaker.default_speaker_models_root()
+        speaker._sherpa()
+        if not speaker.models_ready(root):
+            raise LiveStartError("请先在语音设置下载声纹模型，或关闭说话人校验。")
+        return None, speaker.SpeakerEncoder(root)
+    if mode not in (None, "saved"):
+        raise LiveStartError("请重新选择说话人校验模式。")
     local = store is None
     if local:
         store = _default_windows_speaker_store(data_dir)
-    if store is None:
-        return None
-    profile = store.load(expected_model_sha256=speaker.MODEL_SHA256)
+    profile = store.load(expected_model_sha256=speaker.MODEL_SHA256) if store is not None else None
     if profile is None or not profile.enabled:
+        if mode == "saved":
+            raise LiveStartError("请先启用已保存的个人声纹。")
         return None
     root = speaker.default_speaker_models_root()
     if local:
@@ -484,6 +519,24 @@ def _windows_speaker_encoder(store, *, data_dir=None):
         if not speaker.models_ready(root):
             raise speaker.SpeakerModelUnavailableError("Missing speaker models")
     return profile, speaker.SpeakerEncoder(root)
+
+
+def _windows_mic_profile(root):
+    from freefall.audio.mic_calibration import MicProfileStore
+
+    return MicProfileStore(root).resolve_gate_profile(os.environ.get("STARDIVE_WINDOWS_MIC"))
+
+
+def _windows_lock(session_id, loaded):
+    from freefall.audio.speaker_profile import SessionSpeaker
+    from freefall.live.speaker_lock import SpeakerExecutionLock
+
+    if not loaded:
+        return SpeakerExecutionLock(session_id, None)
+    profile, encoder = loaded
+    return SpeakerExecutionLock(
+        session_id, profile, encoder=encoder, session_speaker=SessionSpeaker() if profile is None else None
+    )
 
 
 class Session:
@@ -503,6 +556,8 @@ class Session:
         self._conversation_tasks = {}
         self.clock = SessionClock()
         self.ring = FrameRing(cfg.ring_size)
+        self.roi_ring = FrameRing(4)
+        self._pending_meta_frames: dict[int, tuple[float, int, bytes, int, int, float]] = {}
         self.click_history = None
         self._validated_jpeg: tuple[bytes, int, int] | None = None
         # task_ids: the brain's counter, shared by every session (Hub), so an
@@ -517,6 +572,7 @@ class Session:
         self.sent_cmd_id = None  # the last cmd_id sent in computer.commands (dispatch.py)
         self.pending = {}
         self.audio = bytearray()
+        self._talk_seq = 0
         self._last_talk_pcm: float | None = None
         # Push to talk ran past MAX_TALK_S: the rest is dropped and input.audio.end says so.
         self.audio_overflow = False
@@ -972,8 +1028,8 @@ class Session:
     def media(self, msg):
         """Synchronous ingress for in-process callers. The socket uses receive()."""
         if pending := self._ingest_media(msg, defer_heavy=False):
-            _, ts, seq, payload = pending
-            self._accept_frame(ts, seq, payload, *_jpeg_size(payload))
+            _, ts, seq, payload, received_at = pending
+            self._accept_frame(ts, seq, payload, *_jpeg_size(payload), received_at=received_at)
 
     def _ingest_media(self, msg, *, defer_heavy: bool = False):
         """Handle audio, linked displays and heartbeats. When `defer_heavy=True`, return heavy CPU work for offloading."""
@@ -1032,17 +1088,28 @@ class Session:
                 return None
             self._last_talk_pcm = now
             self.audio.extend(payload)
+            self._talk_seq = seq
             self.feed_early(payload)
             return None
-        if kind != 1 or (self.ring.newest() and seq <= self.ring.seq):
+        pending_meta = getattr(self, "_pending_meta_frames", None)
+        max_pending_seq = max(pending_meta) if pending_meta else 0
+        roi_ring = getattr(self, "roi_ring", None)
+        if (
+            kind != 1
+            or (self.ring.newest() and seq <= self.ring.seq)
+            or (roi_ring is not None and roi_ring.newest() and seq <= roi_ring.seq)
+            or (max_pending_seq and seq <= max_pending_seq)
+        ):
             raise ValueError("invalid frame kind or sequence")
         # An exact heartbeat can share the last accepted JPEG and its decoded
         # dimensions. The privacy mask and observation time can still change.
+        # Frame age includes validation and time queued for a decoder worker.
+        received_at = self.clock.now()
         payload = bytes(payload)
         previous = self._validated_jpeg
         if previous is None or payload != previous[0]:
-            return ("jpeg", ts, seq, payload)
-        self._accept_frame(ts, seq, *previous)
+            return ("jpeg", ts, seq, payload, received_at)
+        self._accept_frame(ts, seq, *previous, received_at=received_at)
         return None
 
     def _commit_display_foreground(self, frame: Frame, seq: int) -> None:
@@ -1055,7 +1122,106 @@ class Session:
         if hasattr(active_live, "record_frame"):
             active_live.record_frame(frame)
 
-    def _accept_frame(self, ts, seq, payload, w, h):
+    def _apply_fullscreen_meta_fields(self, f: Frame, d: dict) -> None:
+        f.meta.update({k: d[k] for k in ("display", "scale", "changed_rect", "region", "windows") if k in d})
+        if "tile_grid" in d:
+            from ..stardive.vision import decode_tile_grid_rgb, rgb_grid_to_luma
+
+            raw_grid = decode_tile_grid_rgb(d["tile_grid"])
+            if raw_grid is not None:
+                f.meta["tile_grid_rgb"] = raw_grid
+                f.meta["tile_grid_luma"] = rgb_grid_to_luma(raw_grid)
+        for ratio_key in ("tile_diff_ratio", "tile_rgb_diff_ratio"):
+            val = d.get(ratio_key)
+            if (
+                isinstance(val, (int, float))
+                and not isinstance(val, bool)
+                and math.isfinite(val)
+                and 0.0 <= float(val) <= 1.0
+            ):
+                f.meta[ratio_key] = float(val)
+        validated_tiles = None
+        if "diff_tiles" in d:
+            from ..stardive.vision import validate_diff_tiles
+
+            validated_tiles = validate_diff_tiles(d["diff_tiles"])
+            if validated_tiles is not None:
+                f.meta["diff_tiles"] = validated_tiles
+                if validated_tiles:
+                    f.changed = True
+        if type(d.get("diff_tile_overflow")) is bool:
+            f.meta["diff_tile_overflow"] = d["diff_tile_overflow"]
+            if d["diff_tile_overflow"]:
+                f.changed = True
+        if (
+            validated_tiles == []
+            and f.meta.get("diff_tile_overflow") is False
+            and not (f.meta.get("tile_diff_ratio", 0.0) > 0.0 or f.meta.get("tile_rgb_diff_ratio", 0.0) > 0.0)
+        ):
+            # Client explicitly confirmed lossless zero change and adjacent
+            # tile ratios agree: ignore sub-threshold JPEG byte jitter.
+            f.changed = False
+        # When the pixels were captured (client clock). Only a
+        # real time at or before the frame's own `ts` counts:
+        # _settle trusts it to place the frame after an input.
+        cap = d.get("captured")
+        ts = f.meta.get("client_ts")
+        if (
+            isinstance(cap, (int, float))
+            and not isinstance(cap, bool)
+            and math.isfinite(cap)
+            and isinstance(ts, (int, float))
+            and cap <= ts
+        ):
+            f.meta["captured"] = float(cap)
+        f.meta["meta_received"] = True
+
+    def _finish_fullscreen_meta(self, f: Frame, d: dict) -> None:
+        # The JPEG comes first: until this arrives, _settle
+        # cannot tell whether the frame says when it was captured.
+        if self.desktop and f is self.ring.newest() and not self.private_capture:
+            floor = d.get("mapping_floor")
+            self.mapping_floor = floor if type(floor) is int and 0 <= floor <= f.seq else None
+        active_live = self.live or getattr(self, "_qwen_text_agent", None)
+        if hasattr(active_live, "record_frame_meta"):
+            active_live.record_frame_meta(f)
+        if (
+            self.desktop
+            and self.platform == "windows"
+            and self.owner
+            and self.mode == "drive"
+            and self.capture_mode == "screen"
+            and not self.private_capture
+            and (
+                getattr(active_live, "spec", None) == RAIXIS_STARDIVE
+                or isinstance(self.live, ArkConversation)
+                or (isinstance(self.live, SeedRealtimeAgent) and getattr(self.live, "hosted", None) is not None)
+            )
+            and self.cfg.provider.startswith("raixis:")
+            and f is self.ring.newest()
+            and getattr(self, "mapping_floor", None) is not None
+            and self.frame_hold(f) is None
+        ):
+            from .windows_click import ClickHistory
+            from .windows_ui import surface
+
+            if self.click_history is None:
+                self.click_history = ClickHistory()
+            self.click_history.record(f, surface(self, f)["region"])
+        else:
+            self.click_history = None
+
+    def _commit_fullscreen_frame(
+        self,
+        ts,
+        seq,
+        payload,
+        w,
+        h,
+        *,
+        received_at: float,
+        meta_event: dict | None = None,
+    ) -> Frame | None:
         if self.frame_guard is not None and not self.frame_guard(payload):
             # Dropped before the ring, so no model ever sees it. A tripped
             # guard ends Live and any task at once; a frame of a new size
@@ -1072,7 +1238,7 @@ class Session:
                     self.guard_refresh = asyncio.get_running_loop().create_task(work)
                 except RuntimeError:
                     work.close()  # no event loop (unit tests)
-            return
+            return None
         if self.cfg.ring_size:
             self._validated_jpeg = (payload, w, h)
         prev = self.ring.newest()
@@ -1091,20 +1257,40 @@ class Session:
                     self.private_table_span = None
         if self._frame_generation:
             meta["hold_generation"] = self._frame_generation if self.frames_held is None else -1
-        pushed = self.ring.push(
-            Frame(
-                payload,
-                w,
-                h,
-                self.clock.now(),
-                changed=not prev or prev.jpeg != payload,
-                meta=meta,
-            ),
-            seq=seq,
+        frame = Frame(
+            payload,
+            w,
+            h,
+            received_at,
+            changed=not prev or prev.jpeg != payload,
+            meta=meta,
         )
+        if meta_event is not None:
+            self._apply_fullscreen_meta_fields(frame, meta_event)
+        pushed = self.ring.push(frame, seq=seq)
         active_live = self.live or getattr(self, "_qwen_text_agent", None)
         if hasattr(active_live, "record_frame"):
             active_live.record_frame(pushed)
+        if meta_event is not None:
+            self._finish_fullscreen_meta(pushed, meta_event)
+        return pushed
+
+    def _accept_frame(self, ts, seq, payload, w, h, *, received_at: float):
+        pending_meta = getattr(self, "_pending_meta_frames", None)
+        if (
+            pending_meta is not None
+            and "frame.inspect.region" in getattr(self, "capabilities", ())
+            and getattr(self, "display_inbox", None) is None
+        ):
+            # Stage binary JPEGs until their companion `media.frame.meta` reveals
+            # whether they are native ROI crops or full-surface frames. This keeps
+            # cropped ROI frames completely isolated from `self.ring`, `frame_guard`,
+            # `_validated_jpeg`, `pixel_diff`, `native_vad`, and `diff_detector`.
+            pending_meta[seq] = (ts, seq, payload, w, h, received_at)
+            while len(pending_meta) > 8:
+                pending_meta.pop(next(iter(pending_meta)))
+            return
+        self._commit_fullscreen_frame(ts, seq, payload, w, h, received_at=received_at)
 
     async def wait_for_frame_meta(self, frame):
         """Native clients send the JPEG first, then its mapping in a separate message."""
@@ -1350,6 +1536,55 @@ class Session:
         if isinstance(self.live, SeedRealtimeAgent):
             await self.emit("live.activity", who="user", active=False, manual_input=True)
 
+    async def _windows_transcript(self, pcm, model, seq):
+        from ..audio import windows_asr
+        from ..audio.speaker_profile import WindowsVoiceFilter
+        from ..config import RAIXIS_SEED
+        from .windows_ui import transcribe
+
+        try:
+            if not isinstance(model, str) or model not in (
+                windows_asr.DEFAULT,
+                windows_asr.SMALL,
+                windows_asr.LARGE,
+                "whisper-local",
+                "raixis",
+            ):
+                raise ValueError("unsupported model")
+            if model == "raixis":
+                if self.cfg.provider != RAIXIS_SEED or voice_stays_local(self.cfg):
+                    raise ValueError("hosted transcription disabled")
+            elif raixis_auth.is_official_build():
+                raise ValueError("unsupported edition")
+            if not 9600 <= len(pcm) <= 1440000 or len(pcm) % 2 or self.guard_tripped():
+                raise ValueError("invalid recording")
+            if model in windows_asr.MODELS and not await asyncio.to_thread(windows_asr.installed, model):
+                await self.emit("error", code="audio", message="请先在语音设置下载所选千问模型。")
+                return
+            loaded = await asyncio.to_thread(
+                _windows_speaker_encoder, self.windows_speaker_store, data_dir=self.cfg.data_dir, use_saved=True
+            )
+            profile, encoder = loaded or (None, None)
+            gate = WindowsVoiceFilter(profile=profile, encoder=encoder)
+            pcm = await asyncio.to_thread(gate.process, pcm)
+            if not pcm or self.guard_tripped() or self._closed:
+                await self.emit("error", code="audio", message="没有识别到语音或声纹不匹配，请重试。")
+                return
+            if model == windows_asr.DEFAULT or model in windows_asr.MODELS:
+                language = os.environ.get("STARDIVE_SPEECH_LANGUAGE", "")
+                async with asyncio.timeout(35):
+                    result = await windows_asr.recognizer(model, language).transcribe(pcm, 24000)
+            else:
+                result = await transcribe(RAIXIS_SEED if model == "raixis" else model, pcm)
+            text = clean_transcript(result)
+            if not text or len(text) > 2000:
+                raise ValueError("invalid transcript")
+            if not self._closed and not self.guard_tripped():
+                await self.emit("live.transcript", role="user", text=text, final=True, acting=False, recording_seq=seq)
+        except Exception as exc:
+            _log.warning("windows_transcription_failed type=%s", type(exc).__name__)
+            await self.emit("error", code="audio", message="语音转写失败，请检查所选语音服务和本机模型。")
+
     def _speech_event_id(self, event) -> str | None:
         key = event.get("id")
         if (
@@ -1365,14 +1600,14 @@ class Session:
             if pending := self._ingest_media(msg, defer_heavy=True):
                 kind = pending[0]
                 if kind == "jpeg":
-                    _, ts, seq, payload = pending
+                    _, ts, seq, payload, received_at = pending
                     scope = self._observe_epoch, self._frame_generation
                     w, h = await asyncio.to_thread(_jpeg_size, payload)
                     # Stop or a capture hold can invalidate the frame during validation.
                     if self._closed or scope != (self._observe_epoch, self._frame_generation):
                         return
                     if self.ring.newest() is None or seq > self.ring.seq:
-                        self._accept_frame(ts, seq, payload, w, h)
+                        self._accept_frame(ts, seq, payload, w, h, received_at=received_at)
                 elif kind == "display":
                     _, inbox, source, partial, generation, clear_epoch = pending
                     scope = self._observe_epoch, self._frame_generation
@@ -1408,6 +1643,69 @@ class Session:
                     "display" in d and (type(d["display"]) is not int or not 0 <= d["display"] <= 0xFFFFFFFF)
                 ):
                     raise ValueError("invalid frame metadata")
+                pending_meta = getattr(self, "_pending_meta_frames", None)
+                staged = pending_meta.pop(d["seq"], None) if pending_meta is not None else None
+                has_crop_region = "crop_region" in d and d["crop_region"] is not None
+                crop_region = _validate_crop_region(d["crop_region"]) if has_crop_region else None
+                if has_crop_region and crop_region is None:
+                    if staged is None:
+                        dropped = self.ring.pop_seq(d["seq"])
+                        if dropped is not None:
+                            prev = self.ring.newest()
+                            self._validated_jpeg = (prev.jpeg, prev.width, prev.height) if prev is not None else None
+                            active_live = self.live or getattr(self, "_qwen_text_agent", None)
+                            if hasattr(active_live, "discard_roi_frame"):
+                                active_live.discard_roi_frame(dropped)
+                    raise ValueError("invalid frame metadata")
+                if crop_region is not None:
+                    if staged is not None:
+                        s_ts, s_seq, s_payload, s_w, s_h, s_received_at = staged
+                        roi_meta = {"client_ts": s_ts, "display": self.display}
+                        if self._frame_generation:
+                            roi_meta["hold_generation"] = self._frame_generation if self.frames_held is None else -1
+                        roi_frame = Frame(s_payload, s_w, s_h, s_received_at, changed=True, meta=roi_meta)
+                        roi_frame.seq = s_seq
+                    else:
+                        roi_frame = self.ring.pop_seq(d["seq"])
+                        if roi_frame is not None:
+                            prev = self.ring.newest()
+                            self._validated_jpeg = (prev.jpeg, prev.width, prev.height) if prev is not None else None
+                            active_live = self.live or getattr(self, "_qwen_text_agent", None)
+                            if hasattr(active_live, "discard_roi_frame"):
+                                active_live.discard_roi_frame(roi_frame)
+                    if roi_frame is not None:
+                        roi_frame.meta.update(
+                            {k: d[k] for k in ("display", "scale", "changed_rect", "region", "windows") if k in d}
+                        )
+                        cap = d.get("captured")
+                        ts = roi_frame.meta.get("client_ts")
+                        if (
+                            isinstance(cap, (int, float))
+                            and not isinstance(cap, bool)
+                            and math.isfinite(cap)
+                            and isinstance(ts, (int, float))
+                            and cap <= ts
+                        ):
+                            roi_frame.meta["captured"] = float(cap)
+                        roi_frame.meta["crop_region"] = crop_region
+                        roi_frame.meta["meta_received"] = True
+                        if (roi_ring := getattr(self, "roi_ring", None)) is not None:
+                            roi_ring.push(roi_frame, seq=roi_frame.seq)
+                    self.ring.notify()
+                    return
+                if staged is not None:
+                    s_ts, s_seq, s_payload, s_w, s_h, s_received_at = staged
+                    self._commit_fullscreen_frame(
+                        s_ts,
+                        s_seq,
+                        s_payload,
+                        s_w,
+                        s_h,
+                        received_at=s_received_at,
+                        meta_event=d,
+                    )
+                    self.ring.notify()
+                    return
                 from .windows_click import PRIVATE_CLICK_MAX_FRAMES
 
                 limit = (
@@ -1417,98 +1715,8 @@ class Session:
                 )
                 for f in self.ring.latest(limit):
                     if f.seq == d["seq"]:
-                        f.meta.update(
-                            {k: d[k] for k in ("display", "scale", "changed_rect", "region", "windows") if k in d}
-                        )
-                        if "tile_grid" in d:
-                            from ..stardive.vision import decode_tile_grid_rgb, rgb_grid_to_luma
-
-                            raw_grid = decode_tile_grid_rgb(d["tile_grid"])
-                            if raw_grid is not None:
-                                f.meta["tile_grid_rgb"] = raw_grid
-                                f.meta["tile_grid_luma"] = rgb_grid_to_luma(raw_grid)
-                        for ratio_key in ("tile_diff_ratio", "tile_rgb_diff_ratio"):
-                            val = d.get(ratio_key)
-                            if (
-                                isinstance(val, (int, float))
-                                and not isinstance(val, bool)
-                                and math.isfinite(val)
-                                and 0.0 <= float(val) <= 1.0
-                            ):
-                                f.meta[ratio_key] = float(val)
-                        validated_tiles = None
-                        if "diff_tiles" in d:
-                            from ..stardive.vision import validate_diff_tiles
-
-                            validated_tiles = validate_diff_tiles(d["diff_tiles"])
-                            if validated_tiles is not None:
-                                f.meta["diff_tiles"] = validated_tiles
-                                if validated_tiles:
-                                    f.changed = True
-                        if type(d.get("diff_tile_overflow")) is bool:
-                            f.meta["diff_tile_overflow"] = d["diff_tile_overflow"]
-                            if d["diff_tile_overflow"]:
-                                f.changed = True
-                        if (
-                            validated_tiles == []
-                            and f.meta.get("diff_tile_overflow") is False
-                            and not (
-                                f.meta.get("tile_diff_ratio", 0.0) > 0.0 or f.meta.get("tile_rgb_diff_ratio", 0.0) > 0.0
-                            )
-                        ):
-                            # Client explicitly confirmed lossless zero change and adjacent
-                            # tile ratios agree: ignore sub-threshold JPEG byte jitter.
-                            f.changed = False
-                        # When the pixels were captured (client clock). Only a
-                        # real time at or before the frame's own `ts` counts:
-                        # _settle trusts it to place the frame after an input.
-                        cap = d.get("captured")
-                        ts = f.meta.get("client_ts")
-                        if (
-                            isinstance(cap, (int, float))
-                            and not isinstance(cap, bool)
-                            and math.isfinite(cap)
-                            and isinstance(ts, (int, float))
-                            and cap <= ts
-                        ):
-                            f.meta["captured"] = float(cap)
-                        # The JPEG comes first: until this arrives, _settle
-                        # cannot tell whether the frame says when it was captured.
-                        if self.desktop and f is self.ring.newest() and not self.private_capture:
-                            floor = d.get("mapping_floor")
-                            self.mapping_floor = floor if type(floor) is int and 0 <= floor <= f.seq else None
-                        f.meta["meta_received"] = True
-                        active_live = self.live or getattr(self, "_qwen_text_agent", None)
-                        if hasattr(active_live, "record_frame_meta"):
-                            active_live.record_frame_meta(f)
-                        if (
-                            self.desktop
-                            and self.platform == "windows"
-                            and self.owner
-                            and self.mode == "drive"
-                            and self.capture_mode == "screen"
-                            and not self.private_capture
-                            and (
-                                getattr(active_live, "spec", None) == RAIXIS_STARDIVE
-                                or isinstance(self.live, ArkConversation)
-                                or (
-                                    isinstance(self.live, SeedRealtimeAgent)
-                                    and getattr(self.live, "hosted", None) is not None
-                                )
-                            )
-                            and self.cfg.provider.startswith("raixis:")
-                            and f is self.ring.newest()
-                            and getattr(self, "mapping_floor", None) is not None
-                            and self.frame_hold(f) is None
-                        ):
-                            from .windows_click import ClickHistory
-                            from .windows_ui import surface
-
-                            if self.click_history is None:
-                                self.click_history = ClickHistory()
-                            self.click_history.record(f, surface(self, f)["region"])
-                        else:
-                            self.click_history = None
+                        self._apply_fullscreen_meta_fields(f, d)
+                        self._finish_fullscreen_meta(f, d)
                 # Readers wake on a push; this frame may only match now that
                 # its capture time is known (_settle, ring.shows_after).
                 self.ring.notify()
@@ -1538,6 +1746,25 @@ class Session:
                 self._expire_stalled_talk(self.clock.now())
                 if not self.audio:
                     await self.emit("error", code="audio_empty", message="No audio: hold the talk keys")
+                    return
+                if "transcribe_only" in d:
+                    clip = bytes(self.audio)
+                    self.drop_audio()
+                    if (
+                        set(d) != {"transcribe_only"}
+                        or not self.owner
+                        or not self.owner_proof
+                        or self.platform != "windows"
+                        or self.desktop is not None
+                        or self.live is not None
+                        or self.cfg.stt != "off"
+                        or self.turn_busy()
+                    ):
+                        await self.emit("error", code="audio", message="当前会话无法单独转写录音。")
+                        return
+                    self.transcription = asyncio.create_task(
+                        self._windows_transcript(clip, d["transcribe_only"], self._talk_seq)
+                    )
                     return
                 # Where a spoken "click" lands: the pointer when the talk keys
                 # were released (instant commands).
@@ -1636,6 +1863,8 @@ class Session:
                 else:
                     self.pointer_trail.clear_current(ts=self.state_t)
             case "computer.command.results":
+                from .dispatch import CommandReceipt
+
                 for r in d["results"]:
                     # A result without a command id answers nothing this
                     # session sent: skip it, keep the others (public #1226).
@@ -1645,7 +1874,8 @@ class Session:
                             # A background click can settle after OS dispatch. Keep the
                             # envelope clock separate from the actual posting time.
                             r = r | {"_result_ts": event.get("ts")}
-                        self.resolve(current, r)
+                        # The next JPEG can arrive before the dispatcher resumes.
+                        self.resolve(current, CommandReceipt(r, self.clock.now()))
             case "confirm.reply":
                 if d["confirm_id"] != getattr(self, "cmd_id", None):
                     self.resolve(d["confirm_id"], d["approved"] is True)
@@ -2251,7 +2481,7 @@ class Session:
             b.provider.use_session_hint(self._openrouter_reasoning)
         return b
 
-    def _purge_managed_fastbrain_db(self, *, legacy_only: bool = False, retry_sidecars: bool = False) -> None:
+    def _purge_managed_fastbrain_db(self, *, legacy_only: bool = False) -> None:
         """Purge the managed fast-brain SQLite store for an authenticated local owner.
 
         Serializes open + `purge_scope` + `VACUUM` off the event loop whenever a
@@ -2278,7 +2508,7 @@ class Session:
         has_db = not legacy_only and db_path.exists() and not db_path.is_symlink()
         try:
             has_stale = not stale_db_path.is_symlink() and stale_db_path.is_file()
-            sidecars_only = retry_sidecars and not has_stale
+            sidecars_only = not has_stale
             if sidecars_only:
                 has_stale = any(Path(str(stale_db_path) + tail).is_file() for tail in ("-wal", "-shm"))
         except OSError as exc:
@@ -2384,7 +2614,9 @@ class Session:
         memory_enabled = bool(updated) if enabled is None else bool(enabled)
         changed = self.memory != updated
         enabled_changed = prev_enabled != memory_enabled
-        should_revoke = clear or not memory_enabled
+        # Legacy clients send only an empty text for clear. A switch always carries enabled.
+        purge = clear or (enabled is None and not updated)
+        should_revoke = purge or not memory_enabled
         if should_revoke:
             had_memory = bool(self.memory) or prev_enabled
             if had_memory or self.live is not None or self._qwen_text_agent is not None:
@@ -2393,36 +2625,44 @@ class Session:
             self._conversation_tasks.clear()
             self._history.clear()
             revoked_disk = False
-            if isinstance(self.live, SeedRealtimeAgent):
-                self.live.revoke_memory()
-            elif self.live is not None and hasattr(self.live, "revoke_memory"):
-                if getattr(self.live, "_managed_disk_db", False) and not getattr(
-                    self.live, "_writer_closing_store", False
+            legacy_queued = False
+            for agent in (self.live, self._qwen_text_agent, *self._retiring_live_agents):
+                if agent is None or not hasattr(agent, "revoke_memory"):
+                    continue
+                if not purge and hasattr(agent, "suspend_memory"):
+                    agent.suspend_memory()
+                    continue
+                disk_writer = getattr(agent, "_managed_disk_db", False) and not getattr(
+                    agent, "_writer_closing_store", False
+                )
+                revoked_disk = revoked_disk or disk_writer
+                agent.revoke_memory()
+                if not memory_enabled and hasattr(agent, "_memory_suspended"):
+                    agent._memory_suspended = True
+                # An active managed writer already retires the legacy store
+                # after its own purge. No second purge or cleanup is needed.
+                worker = getattr(agent, "_write_worker", None)
+                if (
+                    disk_writer
+                    and worker is not None
+                    and not worker.done()
+                    and getattr(getattr(agent, "context", None), "_purge_on_exit_prefix", None) is not None
                 ):
-                    revoked_disk = True
-                self.live.revoke_memory()
-            if self._qwen_text_agent is not None and hasattr(self._qwen_text_agent, "revoke_memory"):
-                if getattr(self._qwen_text_agent, "_managed_disk_db", False) and not getattr(
-                    self._qwen_text_agent, "_writer_closing_store", False
-                ):
-                    revoked_disk = True
-                self._qwen_text_agent.revoke_memory()
-            for retiring in list(self._retiring_live_agents):
-                if hasattr(retiring, "revoke_memory"):
-                    if getattr(retiring, "_managed_disk_db", False) and not getattr(
-                        retiring, "_writer_closing_store", False
-                    ):
-                        revoked_disk = True
-                    retiring.revoke_memory()
-            if clear:
-                self._purge_managed_fastbrain_db(legacy_only=revoked_disk, retry_sidecars=True)
-            elif not revoked_disk:
-                self._purge_managed_fastbrain_db()
+                    legacy_queued = True
+            if purge and not legacy_queued:
+                self._purge_managed_fastbrain_db(legacy_only=revoked_disk)
         elif self.memory and changed:
             self.voice_session_id = "s_" + uuid.uuid4().hex
         self.memory = updated if memory_enabled else ""
         self._client_memory_enabled = memory_enabled
-        if memory_enabled and not clear and (changed or enabled_changed):
+        has_pending_agent_purge = any(
+            getattr(getattr(agent, "context", None), "_purge_on_exit_prefix", None) is not None
+            for agent in (self.live, self._qwen_text_agent)
+        )
+        if memory_enabled and (
+            (not clear and (changed or enabled_changed))
+            or (clear and not has_pending_agent_purge and not self._pending_fastbrain_purge)
+        ):
             self._refresh_memory_agents()
 
     def _refresh_memory_agents(self) -> None:
@@ -2440,7 +2680,7 @@ class Session:
         safe_title = redact_memory_text(title.strip(), limit=200).strip()
         if not safe_title or "[redacted" in safe_title:
             return
-        if self.desktop_memory is not None and outcome == "done":
+        if self.memory_on and self.desktop_memory is not None and outcome == "done":
             await self._record_desktop_memory(safe_title)
         self._fastbrain_task_seq += 1
         task_id = f"fb_{self._fastbrain_task_seq}"
@@ -2460,7 +2700,7 @@ class Session:
 
     async def _record_desktop_memory(self, title: str) -> None:
         dm = self.desktop_memory
-        if dm is None:
+        if dm is None or not self.memory_on:
             return
 
         def _write() -> str:
@@ -2473,7 +2713,7 @@ class Session:
             if self.desktop is not None:
                 self.desktop.send("status", label="本机记忆写入失败")
         else:
-            if self.desktop_memory is dm:
+            if self.desktop_memory is dm and self.memory_on:
                 self.memory = ctx
 
     def mark_user_task(self, task):
@@ -2490,11 +2730,18 @@ class Session:
         self._history = [h for h in self._history if h[1] == self.mode and now - h[0] <= HISTORY_TTL_S]
         return [(q, a, user) for _, _, q, a, user in self._history]
 
-    def live_context(self) -> str:
+    def live_preferences(self) -> str:
+        return self.live_context(include_recent=False)
+
+    def live_context(self, *, include_recent: bool = True) -> str:
         """User memory and current-app notes formatted as fenced untrusted context for Live models."""
         parts: list[str] = []
-        if self.memory:
-            parts.append(memory_hint(self.memory))
+        memory = self.memory
+        if not include_recent:
+            # MemoryStore.context sends preferences first, then one bounded task list.
+            memory = memory.partition("Recent tasks (newest first):")[0].strip()
+        if memory:
+            parts.append(memory_hint(memory))
         if self.app_notes and getattr(self.cfg, "data_dir", ""):
             front = self.state.get("frontmost_app")
             app_name = self.target_app or (front if isinstance(front, str) else None)
@@ -3038,6 +3285,8 @@ class Session:
                 self._invalidate_observations()
             self.frames_held = None
             self.ring.notify()
+            if (roi_ring := getattr(self, "roi_ring", None)) is not None:
+                roi_ring.notify()
             return
         if not isinstance(reason, str) or not reason or len(reason) > 200 or not reason.isprintable():
             raise ValueError("invalid frames_held")
@@ -3049,6 +3298,8 @@ class Session:
         self.frames_held = (reason, self.frames_held[1] if self.frames_held else self.clock.now())
         self._frame_hold = self.frames_held
         self.ring.notify()
+        if (roi_ring := getattr(self, "roi_ring", None)) is not None:
+            roi_ring.notify()
 
     def frame_hold(self, frame=None):
         """A hold includes recovery until a frame accepted after clear arrives.
@@ -3798,6 +4049,12 @@ class Session:
         from ..live import LiveAgent, ProviderGrounder, Resolver, fallbacks, make_backend
         from ..live.base import MissingLiveKey
 
+        # Reject pre-migration launches before any hosted provider can be selected.
+        if "STARDIVE_WINDOWS_ASR" in os.environ and os.environ.get("STARDIVE_LIVE") == "1":
+            reason = "本机转写不支持连续语音，请更新客户端并重新选择语音模式。"
+            await self.emit("live.state", on=False, error=reason)
+            raise LiveStartError(reason)
+
         # Finish the mode change, including the previous off acknowledgement,
         # before counting a new attempt. Release the lock before connecting.
         resuming_paused = False
@@ -3960,8 +4217,16 @@ class Session:
                         from freefall.audio.mic_calibration import AudioEvalLog, MicProfileStore
                         from freefall.live.speaker_lock import SpeakerExecutionLock
 
+                        root = Path(self.cfg.data_dir).expanduser()
+                        settings, mic = await asyncio.to_thread(
+                            lambda store_root=root: MicProfileStore(store_root).resolve_gate_profile()
+                        )
+                        if self._stardive_start != opening or self._live_gen != expected_gen:
+                            return
                         try:
-                            loaded = await asyncio.to_thread(_mac_speaker_encoder, self.mac_speaker_store)
+                            loaded = await asyncio.to_thread(
+                                _mac_speaker_encoder, self.mac_speaker_store, mic_uid=mic.mic_uid
+                            )
                         except Exception:
                             raise LiveStartError("请前往「设置 → 语音」修复或关闭个人声纹。") from None
                         if self._stardive_start != opening or self._live_gen != expected_gen:
@@ -3969,13 +4234,7 @@ class Session:
                         if loaded:
                             profile, encoder = loaded
                             speaker_lock = SpeakerExecutionLock(self.voice_session_id, profile, encoder=encoder)
-                        root = Path(self.cfg.data_dir).expanduser()
-
-                        def _load_macos_gate(store_root=root):
-                            settings_, mic_ = MicProfileStore(store_root).resolve_gate_profile()
-                            return settings_, mic_, self._make_macos_audio_gate(settings_)
-
-                        settings, mic, gate = await asyncio.to_thread(_load_macos_gate)
+                        gate = await asyncio.to_thread(self._make_macos_audio_gate, settings)
                         if self._stardive_start != opening or self._live_gen != expected_gen:
                             return
                         meta = dict(
@@ -3989,8 +4248,18 @@ class Session:
                             effective_vad_threshold=settings.vad_threshold,
                             speaker_lock_enabled=bool(loaded),
                         )
+                        from freefall.stardive.adapters.qwen_realtime import normalize_native_vad
+
+                        raw_native_vad = os.environ.get("STARDIVE_NATIVE_VAD")
+                        native_vad_mode = (
+                            ("semantic_vad_ec" if (self.stream_audio_live_client and not record_replay) else None)
+                            if raw_native_vad is None
+                            else normalize_native_vad(raw_native_vad)
+                        )
                         audio_options = dict(
-                            audio_gate=gate, audio_eval=AudioEvalLog(root / "audio-eval.jsonl", meta=meta)
+                            audio_gate=gate,
+                            audio_eval=AudioEvalLog(root / "audio-eval.jsonl", meta=meta),
+                            native_vad=native_vad_mode,
                         )
                     elif (
                         self.owner
@@ -4000,8 +4269,7 @@ class Session:
                     ):
                         from pathlib import Path
 
-                        from freefall.audio.mic_calibration import AudioEvalLog, MicProfileStore
-                        from freefall.live.speaker_lock import SpeakerExecutionLock
+                        from freefall.audio.mic_calibration import AudioEvalLog
 
                         try:
                             loaded = await asyncio.to_thread(
@@ -4016,15 +4284,11 @@ class Session:
                             raise LiveStartError("请前往「设置 → 语音」修复或关闭个人声纹。") from None
                         if self._stardive_start != opening or self._live_gen != expected_gen:
                             return
-                        if loaded:
-                            profile, encoder = loaded
-                            speaker_lock = SpeakerExecutionLock(self.voice_session_id, profile, encoder=encoder)
-                        else:
-                            speaker_lock = SpeakerExecutionLock(self.voice_session_id, None)
+                        speaker_lock = _windows_lock(self.voice_session_id, loaded)
                         root = Path(self.cfg.data_dir).expanduser()
 
                         def _load_windows_gate(store_root=root):
-                            settings_, mic_ = MicProfileStore(store_root).resolve_gate_profile()
+                            settings_, mic_ = _windows_mic_profile(store_root)
                             return settings_, mic_, self._make_windows_audio_gate(settings_)
 
                         settings, mic, gate = await asyncio.to_thread(_load_windows_gate)
@@ -4041,12 +4305,17 @@ class Session:
                             effective_vad_threshold=settings.vad_threshold,
                             speaker_lock_enabled=bool(loaded),
                         )
+                        from freefall.stardive.adapters.qwen_realtime import normalize_native_vad
+
                         audio_options = dict(
                             audio_gate=gate,
                             audio_eval=AudioEvalLog(root / "audio-eval.jsonl", meta=meta),
                             eou_default_silence_ms=450,
                             eou_speculate_without_probe=True,
                         )
+                        raw_native_vad = os.environ.get("STARDIVE_NATIVE_VAD")
+                        if raw_native_vad is not None:
+                            audio_options["native_vad"] = normalize_native_vad(raw_native_vad)
                     candidate_agent = QwenDirectLiveAgent(
                         self,
                         candidate,
@@ -4084,7 +4353,11 @@ class Session:
                     if self._closed or self.guard_tripped() or self._live_gen != expected_gen:
                         return
                     candidate_agent = ArkConversation(self, candidate, speak=speak, verified_logged_in=verified)
-                    if self.owner and resolve_platform(self.platform) == "windows" and self.desktop is None:
+                    if (
+                        self.owner
+                        and resolve_platform(self.platform) == "windows"
+                        and (self.desktop is None or os.environ.get("STARDIVE_LIVE") == "1")
+                    ):
                         try:
                             loaded = await asyncio.to_thread(
                                 _windows_speaker_encoder, self.windows_speaker_store, data_dir=self.cfg.data_dir
@@ -4100,23 +4373,31 @@ class Session:
                             with suppress(Exception):
                                 await candidate_agent.close()
                             return
-                        if loaded:
-                            from freefall.audio.speaker_profile import WindowsVoiceFilter
+                        if loaded or os.environ.get("STARDIVE_WINDOWS_MIC"):
+                            from pathlib import Path
 
-                            profile, encoder = loaded
-                            candidate_agent.microphone = WindowsVoiceFilter(profile=profile, encoder=encoder)
+                            from freefall.audio.speaker_profile import SessionSpeaker, WindowsVoiceFilter
+
+                            gate, mic = await asyncio.to_thread(
+                                _windows_mic_profile, Path(self.cfg.data_dir).expanduser()
+                            )
+                            if self._closed or self.guard_tripped() or self._live_gen != expected_gen:
+                                await candidate_agent.close()
+                                return
+                            if loaded or mic.calibrated or mic.sensitivity_mode != "auto":
+                                profile, encoder = loaded or (None, None)
+                                candidate_agent.microphone = WindowsVoiceFilter(
+                                    profile=profile,
+                                    encoder=encoder,
+                                    gate_profile=gate,
+                                    session_speaker=SessionSpeaker() if loaded and profile is None else None,
+                                )
                     if (
                         cand_vendor == "raixis"
                         and (self.desktop or (self.owner and resolve_platform(self.platform) == "windows"))
                         and os.environ.get("STARDIVE_LIVE") == "1"
                     ):
                         candidate_agent.vad.guard_quiet_onsets = True
-                        if "STARDIVE_WINDOWS_ASR" in os.environ:
-                            from freefall.server.windows_ui import take_asr
-
-                            candidate_agent.local_asr = take_asr(
-                                os.environ["STARDIVE_WINDOWS_ASR"], os.environ.get("STARDIVE_SPEECH_LANGUAGE", "")
-                            )
                     agent = candidate_agent
                     break
                 if cand_vendor in ("seed-realtime", "raixis-realtime"):
@@ -4159,6 +4440,36 @@ class Session:
                 resolver = Resolver(ax, grounder, self.ring.newest, chooser=decider, elements=elements, ring=self.ring)
                 agent_type = SeedRealtimeAgent if candidate in REALTIME_SPECS else LiveAgent
                 candidate_agent = agent_type(self, backend, resolver, decider, speak=speak)
+                if (
+                    candidate == RAIXIS_REALTIME
+                    and self.owner
+                    and resolve_platform(self.platform) == "windows"
+                    and (
+                        os.environ.get("STARDIVE_WINDOWS_MIC")
+                        or os.environ.get("STARDIVE_SPEAKER") in ("session", "saved")
+                    )
+                ):
+                    from pathlib import Path
+
+                    from freefall.live.speaker_lock import WindowsStreamFilter
+
+                    try:
+                        loaded = await asyncio.to_thread(
+                            _windows_speaker_encoder, self.windows_speaker_store, data_dir=self.cfg.data_dir
+                        )
+                        settings, mic = await asyncio.to_thread(
+                            _windows_mic_profile, Path(self.cfg.data_dir).expanduser()
+                        )
+                        if loaded or mic.calibrated or mic.sensitivity_mode != "auto":
+                            gate = await asyncio.to_thread(self._make_windows_audio_gate, settings)
+                            candidate_agent.windows_filter = WindowsStreamFilter(
+                                gate, _windows_lock(self.voice_session_id, loaded)
+                            )
+                    except Exception as exc:
+                        raise LiveStartError("请检查麦克风校准和说话人校验设置。") from exc
+                    if self._closed or self.guard_tripped() or self._live_gen != expected_gen:
+                        await candidate_agent.close()
+                        return
                 await candidate_agent.start()
                 agent = candidate_agent
                 break

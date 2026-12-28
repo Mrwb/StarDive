@@ -585,6 +585,15 @@ def test_swift_codable_fields_agree_with_the_spec():
             assert required <= always, f"{swift_name} may omit required {sorted(required - always)}"
 
 
+def test_recording_transcript_is_separate_from_voice_approval():
+    recording = dict(role="user", text="允许本次", final=True, acting=False, recording_seq=42)
+    assert not errors(envelope("live.transcript", recording))
+    for extra in (dict(acting=True), dict(final=False), dict(confirm_id="c", audio_seq=42)):
+        assert errors(envelope("live.transcript", recording | extra))
+    for extra in (dict(discard=True), dict(pointer=dict(x=0, y=0))):
+        assert errors(envelope("input.audio.end", dict(transcribe_only="raixis") | extra))
+
+
 def test_live_transcript_after_reply_and_acting_flags_validate_against_spec():
     for payload in (
         {"role": "user", "text": "打开黄金矿工", "final": True, "after_reply": True},
@@ -616,3 +625,37 @@ def test_live_transcript_after_reply_and_acting_flags_validate_against_spec():
             "data": invalid,
         }
         assert errors(env), f"expected schema error for {invalid!r}"
+
+
+def test_frame_inspect_region_request_and_crop_region_meta_validate():
+    assert "frame.inspect.region" in SPEC["x-capabilities"]
+
+    req_valid = envelope("frame.request", {"max_edge": 1280, "region": [120, 380, 560, 340]})
+    assert not errors(req_valid), errors(req_valid)
+    for bad_region in (
+        [-1, 0, 100, 100],
+        [0, 0, 1001, 100],
+        [0, 0, 0, 0],
+        [100, 100, 0, 200],
+        [1000, 0, 100, 100],
+        [0, 0, 100],
+        [0, 0, 100, 100, 1],
+        [0.5, 0, 100, 100],
+    ):
+        assert errors(envelope("frame.request", {"max_edge": 1280, "region": bad_region})), bad_region
+
+    meta_valid = envelope(
+        "media.frame.meta",
+        {"seq": 19, "width": 992, "height": 640, "display": 1, "scale": 2, "crop_region": [121.0, 383.5, 589.5, 325.9]},
+    )
+    assert not errors(meta_valid), errors(meta_valid)
+    for bad_crop in (
+        [-0.1, 0, 100, 100],
+        [0, 0, 1000.5, 100],
+        [0, 0, 0, 0],
+        [1000, 0, 100, 100],
+        [100, 100, 0, 50],
+        [0, 0, 100],
+        [0, 0, 100, 100, 1],
+    ):
+        assert errors(envelope("media.frame.meta", {"seq": 19, "crop_region": bad_crop})), bad_crop
