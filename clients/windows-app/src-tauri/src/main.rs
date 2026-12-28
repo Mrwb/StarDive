@@ -50,37 +50,77 @@ fn island_activity(app: AppHandle, window: WebviewWindow, active: Option<bool>) 
 }
 
 #[derive(Default)]
-struct ActiveChild(Mutex<Option<u32>>);
+struct ActiveChild {
+    cutoff: AtomicU64,
+    slot: Mutex<Option<BridgeChild>>,
+}
+
+struct BridgeChild {
+    pid: u32,
+    epoch: u64,
+    handle: Option<std::os::windows::io::OwnedHandle>,
+}
 
 impl ActiveChild {
-    fn set(&self, pid: u32) {
-        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some(pid);
+    fn cancel_pending(&self) -> u64 {
+        self.cutoff.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    fn set(&self, child: &std::process::Child, epoch: u64) {
+        use std::os::windows::io::AsHandle;
+        let handle = child.as_handle().try_clone_to_owned().ok();
+        *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(BridgeChild {
+            pid: child.id(),
+            epoch,
+            handle,
+        });
     }
 
     fn clear_if(&self, pid: u32) {
-        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if *guard == Some(pid) {
-            *guard = None;
-        }
+        self.slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take_if(|child| child.pid == pid);
     }
 
-    /// Last-resort kill used only when `Running.0` is stuck behind a full 4 KB pipe
-    /// on a hung child during `stop()`, breaking the pipe so the control writer unblocks.
-    fn terminate_if_running(&self) {
-        let pid = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
-        let Some(pid) = pid else { return };
-        use windows::Win32::{
-            Foundation::CloseHandle,
-            System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess},
-        };
-        // SAFETY: terminates only the bridge child PID spawned by this process.
-        unsafe {
-            if let Ok(proc_h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
-                let _ = TerminateProcess(proc_h, 2);
-                let _ = CloseHandle(proc_h);
+    fn predates(&self, cutoff: u64) -> bool {
+        self.slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|child| child.epoch < cutoff)
+    }
+
+    // Only the original owned process handle can break a stalled pipe. Never reopen a recycled PID.
+    fn terminate_if_running(&self, cutoff: u64) {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::{Foundation::HANDLE, System::Threading::TerminateProcess};
+        let slot = self.slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(child) = slot.as_ref()
+            && child.epoch < cutoff
+            && let Some(handle) = &child.handle
+        {
+            // SAFETY: the slot retains the OS handle for the duration of the call.
+            unsafe {
+                let _ = TerminateProcess(HANDLE(handle.as_raw_handle()), 2);
             }
         }
+    }
+}
+
+#[test]
+fn late_stop_cannot_target_a_replacement_bridge() {
+    let owner = ActiveChild::default();
+    let stop = owner.cancel_pending();
+    for epoch in [0, stop] {
+        *owner.slot.lock().unwrap() = Some(BridgeChild {
+            pid: 1,
+            epoch,
+            handle: None,
+        });
+        assert_eq!(owner.predates(stop), epoch == 0);
+        owner.clear_if(1);
+        assert!(!owner.predates(stop));
     }
 }
 
@@ -546,14 +586,15 @@ fn notify(app: &AppHandle, msg: Value) {
     app.state::<BridgeControlWriter>().push_control(app, msg.to_string());
 }
 
-fn notify_stop(app: &AppHandle) {
+fn notify_stop(app: &AppHandle, cutoff: u64) {
     let payload = json!({"stop": true}).to_string();
     let running = app.state::<Running>();
     let deadline = std::time::Instant::now() + Duration::from_millis(150);
     loop {
         match running.0.try_lock() {
             Ok(mut lock) => {
-                if let Some(pipe) = lock.as_mut()
+                if app.state::<ActiveChild>().predates(cutoff)
+                    && let Some(pipe) = lock.as_mut()
                     && let Err(err) = writeln!(pipe, "{payload}").and_then(|()| pipe.flush())
                 {
                     log_bridge_note("WARNING", "stop_pipe_write", None, err.raw_os_error(), None);
@@ -562,7 +603,9 @@ fn notify_stop(app: &AppHandle) {
             }
             Err(std::sync::TryLockError::Poisoned(e)) => {
                 let mut lock = e.into_inner();
-                if let Some(pipe) = lock.as_mut() {
+                if app.state::<ActiveChild>().predates(cutoff)
+                    && let Some(pipe) = lock.as_mut()
+                {
                     let _ = writeln!(pipe, "{payload}").and_then(|()| pipe.flush());
                 }
                 return;
@@ -572,7 +615,7 @@ fn notify_stop(app: &AppHandle) {
                     // The control writer is blocked on a full 4 KB pipe to a hung child.
                     // Terminate the child so the pipe breaks immediately without freezing the UI thread.
                     log_bridge_note("WARNING", "stop_pipe_stalled_kill", None, None, None);
-                    app.state::<ActiveChild>().terminate_if_running();
+                    app.state::<ActiveChild>().terminate_if_running(cutoff);
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -586,15 +629,16 @@ static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 fn stop(app: &AppHandle) {
     let active = app.state::<session_host::SessionHost>().stop_active();
     if !active {
-        cancel_local(app, None);
+        let cutoff = app.state::<ActiveChild>().cancel_pending();
+        cancel_local(app, None, None);
         let bg = app.clone();
         let _ = std::thread::Builder::new()
             .name("stardive-stop".into())
-            .spawn(move || notify_stop(&bg));
+            .spawn(move || notify_stop(&bg, cutoff));
     }
 }
 
-fn cancel_local(app: &AppHandle, reason: Option<&str>) {
+fn cancel_local(app: &AppHandle, reason: Option<&str>, journal: Option<&str>) {
     let gate = app.state::<NativeMicGate>();
     let mut stream = gate.stream.lock().unwrap_or_else(|e| e.into_inner());
     gate.open.store(false, Ordering::Release);
@@ -604,7 +648,11 @@ fn cancel_local(app: &AppHandle, reason: Option<&str>) {
     let _ = app.emit_to("island", "confirm_dismiss", json!({}));
     let _ = app.emit_to("island", "ui_surface_escape", json!({}));
     let _ = app.emit_to("pinned", "ui_surface_escape", json!({}));
-    let _ = app.emit("cancel", reason);
+    if let Some(id) = journal {
+        let _ = app.emit("cancel", json!({"reason": reason, "journalId": id}));
+    } else {
+        let _ = app.emit("cancel", reason);
+    }
     clear_overlay(app);
 }
 
@@ -627,7 +675,7 @@ fn shutdown_app_services(app: &AppHandle) {
     let _ = app.emit("cancel", ());
     clear_overlay(app);
     app.state::<native_audio::NativeAudioService>().stop(None);
-    notify_stop(app);
+    notify_stop(app, app.state::<ActiveChild>().cancel_pending());
     app.state::<BridgeControlWriter>().shutdown();
     app.state::<session_host::SessionHost>().shutdown();
     app.state::<brain_manager::BrainManager>().shutdown();
@@ -862,7 +910,17 @@ pub(crate) fn launch(root: &std::path::Path, use_boot: bool) -> Result<Command, 
     Ok(cmd)
 }
 
-fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Reservation>) -> Result<Value, String> {
+fn execute(app: AppHandle, req: Value, reservation: Option<&session_host::Reservation>) -> Result<Value, String> {
+    let epoch = app.state::<ActiveChild>().cutoff.load(Ordering::Acquire);
+    execute_at(app, req, reservation, epoch)
+}
+
+fn execute_at(
+    app: AppHandle,
+    mut req: Value,
+    reservation: Option<&session_host::Reservation>,
+    bridge_epoch: u64,
+) -> Result<Value, String> {
     if let Some(fields) = req.as_object_mut() {
         fields.remove("_previous");
     }
@@ -1003,6 +1061,13 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
     );
     let mut cmd = launch(exe.parent().ok_or("无法定位本机服务")?, use_boot)?;
     let mut lock = runtime.0.lock().map_err(|_| "任务状态异常")?;
+    let active_child = app.state::<ActiveChild>();
+    let cancelled = || {
+        job && (SHUTTING_DOWN.load(Ordering::Acquire) || active_child.cutoff.load(Ordering::Acquire) != bridge_epoch)
+    };
+    if cancelled() {
+        return Err("已停止，未提交指令".into());
+    }
     if job && (lock.is_some() || app.state::<session_host::SessionHost>().is_busy()) {
         return Err("请先停止当前任务".into());
     }
@@ -1022,6 +1087,12 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
         log_bridge_error("bridge_stdin_missing", Some(op), None, None);
         "无法提交指令".to_string()
     })?;
+    if cancelled() {
+        drop(pipe);
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("已停止，未提交指令".into());
+    }
     if let Err(err) = writeln!(pipe, "{req}").and_then(|()| pipe.flush()) {
         log_bridge_error("bridge_stdin_write", Some(op), err.raw_os_error(), None);
         drop(pipe);
@@ -1029,12 +1100,11 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
         let _ = child.wait();
         return Err("无法提交指令".into());
     }
-    let active_child = app.state::<ActiveChild>();
     let control_writer = app.state::<BridgeControlWriter>();
     let child_pid = child.id();
     let _running_guard = if job {
         *lock = Some(pipe);
-        active_child.set(child_pid);
+        active_child.set(&child, bridge_epoch);
         control_writer.activate_session(&app);
         RunningSlotGuard {
             runtime: &runtime,
@@ -1295,6 +1365,9 @@ async fn native_mic_start(
         let gate = app.state::<NativeMicGate>();
         let mut current = gate.stream.lock().unwrap_or_else(|e| e.into_inner());
         gate.open.store(false, Ordering::Release);
+        if SHUTTING_DOWN.load(Ordering::Acquire) {
+            return Ok(json!({"ok":false,"cancelled":true}));
+        }
         *current = Some(stream.clone());
         app.state::<native_audio::NativeAudioService>().generation()
     };
@@ -1361,6 +1434,8 @@ async fn native_mic_start(
             })),
             Err(err) => Ok(json!({
                 "ok": false,
+                "cancelled": err == "capture cancelled" || err.contains("superseded")
+                    || gate_state.stream.lock().map_or(true, |s| s.as_deref() != Some(&stream)),
                 "error": err,
             })),
         }
@@ -1387,18 +1462,40 @@ async fn native_mic_stop(app: AppHandle, window: WebviewWindow, stream: Option<S
     if !matches!(window.label(), "island" | "main") {
         return;
     }
-    let _ = tauri::async_runtime::spawn_blocking(move || {
-        let gate = app.state::<NativeMicGate>();
-        {
-            let mut current = gate.stream.lock().unwrap_or_else(|e| e.into_inner());
-            if stream.is_none() || *current == stream {
-                gate.open.store(false, Ordering::Release);
-                *current = None;
-            }
+    stop_mic_for(&app, stream.as_deref());
+}
+
+impl NativeMicGate {
+    fn close_matching(&self, stream: Option<&str>, revoke: impl FnOnce()) -> bool {
+        let mut current = self.stream.lock().unwrap_or_else(|e| e.into_inner());
+        if stream.is_some() && current.as_deref() != stream {
+            return false;
         }
-        app.state::<native_audio::NativeAudioService>().stop(stream.as_deref());
-    })
-    .await;
+        self.open.store(false, Ordering::Release);
+        *current = None;
+        // Revoke the generation before another start can reserve the gate.
+        // The service joins the old workers outside this critical section.
+        revoke();
+        true
+    }
+}
+
+fn stop_mic_for(app: &AppHandle, stream: Option<&str>) {
+    app.state::<NativeMicGate>().close_matching(stream, || {
+        app.state::<native_audio::NativeAudioService>().interrupt();
+    });
+}
+
+#[test]
+fn late_mic_stop_cannot_clear_new_stream_or_its_queue() {
+    let gate = NativeMicGate::default();
+    *gate.stream.lock().unwrap() = Some("new".into());
+    gate.open.store(true, Ordering::Release);
+    assert!(!gate.close_matching(Some("old"), || panic!("wrong stream")));
+    assert!(gate.open.load(Ordering::Acquire));
+    assert!(gate.close_matching(Some("new"), || {}));
+    assert!(!gate.open.load(Ordering::Acquire));
+    assert!(!gate.close_matching(Some("new"), || panic!("duplicate stop")));
 }
 
 #[tauri::command]
@@ -1644,24 +1741,47 @@ async fn request(app: AppHandle, window: WebviewWindow, req: Value) -> Result<Va
         funnel::report(&app, profile.as_ref(), "raixis", funnel::Stage::Share, mode);
         return Ok(Value::Null);
     }
+    let bridge_epoch = app.state::<ActiveChild>().cutoff.load(Ordering::Acquire);
+    let live = (req["op"] == "live")
+        .then(|| req["stream"].as_str())
+        .flatten()
+        .filter(|s| s.len() == 36)
+        .map(|s| (app.clone(), s.to_owned()));
     let reservation = if matches!(req["op"].as_str(), Some("task" | "voice" | "live")) {
-        Some(app.state::<session_host::SessionHost>().reserve(app.clone())?)
+        let journal = req["journalId"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 128)
+            .map(str::to_owned);
+        Some(app.state::<session_host::SessionHost>().reserve(app.clone(), journal)?)
     } else {
         None
     };
-    tauri::async_runtime::spawn_blocking(move || {
+    let result = tauri::async_runtime::spawn_blocking(move || {
         if let Some(r) = &reservation {
             r.monitor(req["mode"] == "background")?;
         }
         let account = matches!(req["op"].as_str(), Some("whoami" | "login"));
-        let mut result = execute(app, req, reservation.as_ref())?;
+        let mut result = execute_at(app, req, reservation.as_ref(), bridge_epoch)?;
         if account && let Some(fields) = result.as_object_mut() {
             fields.remove("funnelKey");
         }
         Ok(result)
     })
     .await
-    .map_err(|_| "本机服务中断")?
+    .unwrap_or_else(|_| Err("本机服务中断".into()));
+    // The blocking worker has released the live reservation.
+    // The stream-specific notification also covers lost WebView invoke replies.
+    if let Some((host, stream)) = live {
+        stop_mic_for(&host, Some(&stream));
+        let payload = match &result {
+            Ok(value) => json!({"stream":stream,"kind":"finished","result":value}),
+            Err(error) => json!({"stream":stream,"kind":"finished","error":error}),
+        };
+        if host.emit_to("island", "live", payload).is_err() {
+            log_bridge_note("WARNING", "live_finish_notify_failed", Some("live"), None, None);
+        }
+    }
+    result
 }
 
 fn main() {
@@ -1770,13 +1890,17 @@ fn main() {
             let lock_handle = handle.clone();
             session_lock::start(move |reason| {
                 log_bridge_note("INFO", "session_lock_stop", Some(reason), None, None);
-                let active = lock_handle.state::<session_host::SessionHost>().stop_active();
+                let reason = "已停止：系统锁屏或休眠，已自动停止监听。";
+                let active = lock_handle
+                    .state::<session_host::SessionHost>()
+                    .stop_with_reason(Some(reason));
                 if !active {
-                    cancel_local(&lock_handle, Some("已停止：系统锁屏或休眠，已自动停止监听。"));
+                    let cutoff = lock_handle.state::<ActiveChild>().cancel_pending();
+                    cancel_local(&lock_handle, Some(reason), None);
                     let bg = lock_handle.clone();
                     let _ = std::thread::Builder::new()
                         .name("stardive-lock-stop".into())
-                        .spawn(move || notify_stop(&bg));
+                        .spawn(move || notify_stop(&bg, cutoff));
                 }
             });
             sync_overlay_visibility(&handle);

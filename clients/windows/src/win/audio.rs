@@ -441,7 +441,11 @@ unsafe fn open_capture_stream(
     requested_id: Option<&str>,
     requested_label: Option<&str>,
     data_event: HANDLE,
+    cancelled: &AtomicBool,
 ) -> Result<OpenedCapture, String> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err("capture cancelled".into());
+    }
     let (device, device_id, device_name) = unsafe { select_capture_device(enumerator, requested_id, requested_label) }?;
     let client: IAudioClient = unsafe { device.Activate(CLSCTX_ALL, None) }
         .map_err(|e| format!("wasapi: activate capture IAudioClient: {e}"))?;
@@ -510,6 +514,9 @@ unsafe fn open_capture_stream(
     unsafe { client.SetEventHandle(data_event) }.map_err(|e| format!("wasapi: SetEventHandle: {e}"))?;
     let capture: IAudioCaptureClient =
         unsafe { client.GetService() }.map_err(|e| format!("wasapi: capture GetService: {e}"))?;
+    if cancelled.load(Ordering::Acquire) {
+        return Err("capture cancelled".into());
+    }
     unsafe { client.Start() }.map_err(|e| format!("wasapi: capture Start: {e}"))?;
 
     Ok(OpenedCapture {
@@ -752,7 +759,7 @@ struct ServiceState {
     /// ensuring concurrent `start()`/`stop()` calls can never install an
     /// outdated session or leak capture/loopback worker threads.
     generation: u64,
-    pending_stream_id: Option<String>,
+    pending: Option<(String, Arc<AtomicBool>)>,
 }
 
 /// Thread-safe singleton service owning the active native WASAPI capture +
@@ -794,7 +801,11 @@ impl NativeAudioService {
     /// Invalidate pending starts and signal WASAPI synchronously. Only the
     /// detached, old session can be joined by the reaper.
     pub fn interrupt(&self) {
-        if let Some(session) = self.take_session(None) {
+        self.interrupt_stream(None);
+    }
+
+    fn interrupt_stream(&self, stream_id: Option<&str>) {
+        if let Some(session) = self.take_session(stream_id) {
             session.stop_flag.store(true, Ordering::Release);
             session.stop_event.signal();
             session.ring.clear();
@@ -809,16 +820,16 @@ impl NativeAudioService {
             (Some(_), None) => true,
             (None, _) => false,
         };
-        let matches_pending = match (&st.pending_stream_id, stream_id) {
-            (Some(p), Some(target)) => p == target,
+        let matches_pending = match (&st.pending, stream_id) {
+            (Some((p, _)), Some(target)) => p == target,
             (_, None) => true,
             (None, _) => false,
         };
         if stream_id.is_none() || matches_active || matches_pending {
             st.generation = st.generation.wrapping_add(1);
         }
-        if matches_pending {
-            st.pending_stream_id = None;
+        if matches_pending && let Some((_, flag)) = st.pending.take() {
+            flag.store(true, Ordering::Release);
         }
         if matches_active { st.active.take() } else { None }
     }
@@ -826,7 +837,7 @@ impl NativeAudioService {
     fn clear_pending_if_current(&self, my_gen: u64) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.generation == my_gen {
-            st.pending_stream_id = None;
+            st.pending = None;
         }
     }
 
@@ -876,6 +887,8 @@ impl NativeAudioService {
         on_status: Option<StatusCallback>,
         expected: Option<u64>,
     ) -> Result<StartInfo, String> {
+        // A pending start already owns workers, even before ActiveSession exists.
+        let stop_flag = Arc::new(AtomicBool::new(false));
         let (my_gen, prev) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if expected.is_some_and(|g| g != st.generation) {
@@ -883,14 +896,18 @@ impl NativeAudioService {
             }
             st.generation = st.generation.wrapping_add(1);
             let next_gen = st.generation;
-            st.pending_stream_id = Some(config.stream_id.clone());
+            if let Some((_, old)) = st.pending.replace((config.stream_id.clone(), stop_flag.clone())) {
+                old.store(true, Ordering::Release);
+            }
             (next_gen, st.active.take())
         };
         if let Some(session) = prev {
             session.shutdown();
         }
 
-        let stop_flag = Arc::new(AtomicBool::new(false));
+        if stop_flag.load(Ordering::Acquire) {
+            return Err("capture cancelled".into());
+        }
         let stop_event = match EventHandle::create(true) {
             Ok(ev) => Arc::new(ev),
             Err(err) => {
@@ -931,6 +948,12 @@ impl NativeAudioService {
 
         let loopback_mode = lb_mode_rx.recv_timeout(Duration::from_millis(600)).unwrap_or("off");
 
+        if stop_flag.load(Ordering::Acquire) {
+            if let Some(lb) = loopback_thread {
+                let _ = lb.join();
+            }
+            return Err("capture cancelled".into());
+        }
         let stop_flag_cap = stop_flag.clone();
         let stop_event_cap = stop_event.clone();
         let capture_dirty_cap = capture_dirty.clone();
@@ -1007,7 +1030,7 @@ impl NativeAudioService {
             if st.generation != my_gen {
                 (true, Some(session))
             } else {
-                st.pending_stream_id = None;
+                st.pending = None;
                 (false, st.active.replace(session))
             }
         };
@@ -1147,6 +1170,7 @@ fn run_capture_worker(
             config.device_id.as_deref(),
             config.device_label.as_deref(),
             data_event.raw(),
+            &stop_flag,
         )
     } {
         Ok(cap) => cap,
@@ -1211,6 +1235,7 @@ fn run_capture_worker(
                         config.device_id.as_deref(),
                         config.device_label.as_deref(),
                         data_event.raw(),
+                        &stop_flag,
                     )
                 } {
                     Ok(rebuilt) => {
@@ -1275,12 +1300,18 @@ fn run_capture_worker(
                 match &sink {
                     PacketSink::Base64(cb) => {
                         packetizer_b64.push(&resampled, |b64, rms| {
+                            if stop_flag.load(Ordering::Acquire) {
+                                return;
+                            }
                             packets_sent.fetch_add(1, Ordering::Relaxed);
                             cb(&config.stream_id, b64, rms);
                         });
                     }
                     PacketSink::Raw20ms(cb) => {
                         packetizer_20ms.push(&resampled, |raw, rms| {
+                            if stop_flag.load(Ordering::Acquire) {
+                                return;
+                            }
                             packets_sent.fetch_add(1, Ordering::Relaxed);
                             cb(&config.stream_id, raw, rms);
                         });
@@ -1388,6 +1419,25 @@ unsafe fn open_render_stream(enumerator: &IMMDeviceEnumerator, ready_event: HAND
 const MAX_PLAYBACK_QUEUE_SAMPLES: usize = TARGET_SAMPLE_RATE as usize * 8;
 /// Release idle WASAPI render endpoint after 2 seconds of silence.
 const RENDER_IDLE_CLOSE: Duration = Duration::from_secs(2);
+
+#[cfg(test)]
+#[test]
+fn cancelling_pending_capture_signals_only_its_own_workers() {
+    let service = NativeAudioService::new();
+    for _ in 0..100 {
+        let flag = Arc::new(AtomicBool::new(false));
+        service.state.lock().unwrap().pending = Some(("current".into(), flag.clone()));
+        let generation = service.generation();
+        service.interrupt_stream(Some("old"));
+        assert_eq!(generation, service.generation());
+        assert!(!flag.load(Ordering::Acquire));
+        service.stop(Some("current"));
+        service.interrupt_stream(Some("current"));
+        assert!(flag.load(Ordering::Acquire));
+        assert_eq!(generation + 1, service.generation());
+        assert!(service.state.lock().unwrap().pending.is_none());
+    }
+}
 
 #[cfg(test)]
 #[test]

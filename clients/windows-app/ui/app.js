@@ -2577,13 +2577,22 @@ function island(){
     }
     const gen=++generation, id=crypto.randomUUID(), sources=new Set();
     startLog("session_start");
-    const current=()=>gen===generation;
+    let ending=false, finished;
+    const owned=()=>gen===generation&&live===call;
+    const current=()=>owned()&&!ending;
+    // A dropped WebView subscription must not prevent the other releases.
+    function release(resource){
+      try{Promise.resolve(resource?.()).catch(()=>{});}catch{}
+    }
     let submitted=false;
     let reply="";
     let mut_native = { active: false, unlisten: null };
     let micProfile;
     let ctx, mic, signal, processor, connected=false, muted=false, pausedByIdleSilence=false, idlePauseTimer=null, idleDeadlineAt=0, sustainedVoiceFrames=0, togglingMic=false, unlisten, cursor=0, queued=0, tail=Promise.resolve();
-    const flush=()=>{for(const s of sources){s.onended=null;s.stop();s.disconnect();}sources.clear();cursor=0;};
+    const flush=()=>{
+      for(const s of sources){s.onended=null;release(()=>s.stop());release(()=>s.disconnect());}
+      sources.clear();cursor=0;
+    };
     function idleResumeSubtitle(){
       const sc=prefs().voiceShortcut;
       return sc?(voiceShortcutDisplay(sc)+" 或点麦恢复"):"点麦克风恢复收音";
@@ -2633,14 +2642,14 @@ function island(){
     }
     function stopMicCapture(){
       sustainedVoiceFrames=0;
-      mut_native.unlisten?.();mut_native.unlisten=null;
-      if(mut_native.active){mut_native.active=false;Promise.resolve(invoke("native_mic_stop",{stream:id})).catch(()=>{});}
-      if(processor){processor.onaudioprocess=null;processor.disconnect();processor=null;}
+      release(mut_native.unlisten);mut_native.unlisten=null;
+      if(mut_native.active){mut_native.active=false;release(()=>invoke("native_mic_stop",{stream:id}));}
+      if(processor){processor.onaudioprocess=null;release(()=>processor.disconnect());processor=null;}
       if(mic){
-        mic.getAudioTracks().forEach(t=>{t.onended=null;t.stop();});
+        mic.getAudioTracks().forEach(t=>{t.onended=null;release(()=>t.stop());});
         mic=null;
       }
-      signal?.close();signal=null;
+      release(()=>signal?.close());signal=null;
       // A cancelled permission request can finish after another call starts.
       if(live===call)voiceSignal("idle");
     }
@@ -2677,7 +2686,7 @@ function island(){
         if(!current()||muted)return false;
         if(micProfile&&key!==micProfile)throw Error("麦克风已更换，请重新开启语音。");
         micProfile=key;
-        mut_native.unlisten=await listen("native-mic",({payload:ev})=>{
+        const detach=await listen("native-mic",({payload:ev})=>{
           if(!current()||ev?.stream!==id)return;
           if(ev.kind==="level"&&connected&&!muted){
             voiceSignal("listening");
@@ -2686,12 +2695,15 @@ function island(){
             if(current()&&!muted)panel("stop");
           }
         });
+        if(!current()||muted||!mut_native.active){release(detach);return false;}
+        mut_native.unlisten=detach;
         if(connected&&!muted){
           Promise.resolve(invoke("native_mic_gate",{stream:id,open:true})).catch(()=>{});
           voiceSignal("listening");
         }
         return true;
       }
+      if(nativeInfo?.cancelled)throw new Error("已停止：麦克风启动已取消");
       if(nativeInfo?.error==="device_not_found"&&p.micDevice){
         throw new DOMException("deviceId","OverconstrainedError");
       }
@@ -2770,6 +2782,7 @@ function island(){
           call.pausedByIdleSilence=false;
           voiceSignal("loading");
           const ok=await attachMicCapture();
+          if(!current())return;
           if(!ok){
             muted=true;
             call.muted=true;
@@ -2787,6 +2800,7 @@ function island(){
             if(current())say("恢复收音失败",String(e),"failure_visible");
             return;
           }
+          if(!current())return;
           syncMicButton();
           scheduleIdlePause(true);
           if(current()&&connected&&!live.planning&&!live.working)say(gateway?"正在聆听 · 自动断句":"正在聆听","直接说出指令即可");
@@ -2806,20 +2820,30 @@ function island(){
     function close(finished=false){
       // Permission and listener registration can resolve after Stop, even during a new call.
       clearIdlePauseTimer();
-      connected=false;muted=false;pausedByIdleSilence=false;unlisten?.();unlisten=null;
+      ending=true;
+      connected=false;muted=false;pausedByIdleSilence=false;
+      // A submitted call still owns its reservation. Accept only its terminal receipt.
+      if(!submitted||finished){release(unlisten);unlisten=null;}
       stopMicCapture();
       if(live!==call)return;
       call.connected=false;call.muted=false;call.pausedByIdleSilence=false;
-      clearChoices();
-      stopSpeech();reply="";flush();
-      if(ctx&&ctx.state!=="closed")ctx.close();
+      clearChoices();clearConfirm();
+      release(stopSpeech);reply="";flush();
+      if(ctx&&ctx.state!=="closed")release(()=>ctx.close());
+      ctx=null;
       $("mic").classList.remove("listening");
       // Only a request already sent to the native bridge must wait for it to finish.
       if(!submitted||finished){live=null;state(false);}
       else{$("mic").disabled=true;}
     }
     function receive({payload:m}){
-      if(!current()||m.stream!==id)return;
+      if(m?.stream!==id||live!==call)return;
+      if(m.kind==="finished"&&submitted){
+        finished?.(m.error?Promise.reject(m.error):m.result);
+        finished=null;
+        return;
+      }
+      if(!current())return;
       if(m.kind==="route"){
         gateway=m.hosted!==true;
         live.gateway=gateway;
@@ -2830,7 +2854,12 @@ function island(){
         syncMicButton();
         signal?.update();
         if(connected&&!muted){voiceSignal("listening");scheduleIdlePause(true);}
-        else if(!connected){clearIdlePauseTimer();voiceSignal("loading");}
+        else if(!connected){
+          // Both hosts report an audio-only pause separately. Off ends this stream.
+          ending=true;
+          clearIdlePauseTimer();stopMicCapture();
+          say("正在停止语音","正在结束本次共享");
+        }
         if(connected&&!muted&&!live.planning&&!live.working)say(gateway?"正在聆听 · 自动断句":"正在聆听",p.speaker==="session"?"请先独自说一句完整指令":gateway?destination(p):"直接说出指令即可");
         else if(!connected){stopSpeech();reply="";flush();}
       }else if(m.kind==="audio_paused"){
@@ -2964,8 +2993,11 @@ function island(){
       unlisten=await listen("live",receive);
       if(!current())return;
       submitted=true;
-      const end=await request("live",{...p,micProfile,stream:id,journalId});
-      if(current()){
+      // The host emits the same terminal result after releasing the reservation.
+      // Either path can win, including when the invoke reply never arrives.
+      const terminal=new Promise(resolve=>{finished=resolve;});
+      const end=await Promise.race([request("live",{...p,micProfile,stream:id,journalId}),terminal]);
+      if(owned()){
         if(end?.muted){
           if(live?.lastAnswer)say("回复",live.lastAnswer,"answer_visible");
           else say("已暂停聆听",end.text||"已停止语音和画面共享");
@@ -2974,7 +3006,7 @@ function island(){
         }
       }
     }catch(e){
-      if(current()){
+      if(owned()){
         if(e?.name==="OverconstrainedError"&&p.micDevice&&!mic)
           say("所选麦克风不可用","请重新连接设备，或在设置 → "+voiceSectionTitle()+" → 语音中选择系统默认。","failure_visible");
         else if(String(e).startsWith("已停止："))say("已停止",String(e).slice(4),"failure_visible");
@@ -2982,7 +3014,7 @@ function island(){
       }
     }
     finally{
-      close(true);
+      finished=null;close(true);
       if(submitted)localStorage.setItem("raixisBalanceRefresh",String(Date.now()));
     }
   }
@@ -3128,12 +3160,16 @@ function island(){
   listen("ui_surface_close",({payload:m})=>{islandSurfaceStore?.close(m);});
   listen("ui_surface_escape",()=>{islandSurfaceStore?.handleEscapeStop();});
   listen("cancel",event=>{
-    resetEscape();cancelledGeneration=++generation;clearChoices();clearConfirm();islandSurfaceStore?.handleEscapeStop();stopSpeech();
+    const payload=event?.payload;
+    if(payload?.journalId&&payload.journalId!==journalId)return;
+    resetEscape();
+    if(generation===cancelledGeneration)return;
+    const reason=typeof payload==="string"?payload:payload?.reason;cancelledGeneration=++generation;clearChoices();clearConfirm();islandSurfaceStore?.handleEscapeStop();stopSpeech();
     clearTimeout(collapse);delete pill.dataset.reply;
     live?.close();
     recording?.cancel();
     panel("clear");edit(false);
-    if(typeof event?.payload==="string"&&event.payload.startsWith("已停止："))say("已停止",event.payload.slice(4),"failure_visible");
+    if(reason?.startsWith("已停止："))say("已停止",reason.slice(4),"failure_visible");
     else say("已停止","已执行的操作不会撤销，请核对结果");
   });
   addEventListener("storage",e=>{

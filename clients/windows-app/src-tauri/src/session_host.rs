@@ -38,7 +38,7 @@ use freefall_client_core::protocol::brain::Speaker;
 use freefall_client_core::protocol::{BrainEvent, Mode, SessionCreated};
 use freefall_client_core::safety::PointerTolerance;
 use freefall_client_core::session::{Client, ClientConfig};
-use freefall_windows::win::audio::{NativeAudioService, NativeVoicePlayer, SharedVoiceOutput};
+use freefall_windows::win::audio::{NativeVoicePlayer, SharedVoiceOutput};
 use freefall_windows::win::overlay::NativeOverlayService;
 use freefall_windows::win::{interrupt::InputRun, monitor::Monitor};
 use serde_json::{Value, json};
@@ -252,6 +252,7 @@ type Active = Arc<Mutex<Option<Arc<Run>>>>;
 
 struct Run {
     desktop: std::sync::OnceLock<Arc<freefall_windows::win::desktop_guard::DesktopGuard>>,
+    first_stop: std::sync::OnceLock<Option<&'static str>>,
     input: InputRun,
     monitor: Mutex<Option<Monitor>>,
     sender: Mutex<Option<PrioritizedSender>>,
@@ -271,17 +272,30 @@ impl Run {
         self.desktop.get()?.reason().map(|reason| reason.message())
     }
 
+    fn stop_reason(&self) -> Option<&'static str> {
+        *self.first_stop.get_or_init(|| self.desktop_reason())
+    }
+
+    fn stop_with_reason(&self, reason: Option<&'static str>) {
+        // Only explicit stop callers probe here. The low-level hook stays lock-free.
+        if !self.input.token.stopped() {
+            self.first_stop.get_or_init(|| self.desktop_reason().or(reason));
+        }
+        self.interrupt();
+    }
+
     fn check(&self) -> Result<(), String> {
-        if let Some(guard) = self.desktop.get()
+        if !self.input.token.stopped()
+            && let Some(guard) = self.desktop.get()
             && let Err(reason) = guard.check()
         {
             self.interrupt();
-            return Err(reason.message().into());
+            return Err(self.stop_reason().unwrap_or(reason.message()).into());
         }
         self.input
             .token
             .check()
-            .map_err(|_| "已停止。已派发的操作结果待核对。".into())
+            .map_err(|_| self.stop_reason().unwrap_or("已停止。已派发的操作结果待核对。").into())
     }
 
     fn finish(&self, slot: &mut Option<PersistentSession>, result: Result<Value, String>) -> Result<Value, String> {
@@ -556,7 +570,7 @@ impl SessionHost {
         self.raixis_profile.lock().ok().and_then(|g| g.clone())
     }
 
-    pub(super) fn reserve(&self, app: AppHandle) -> Result<Reservation, String> {
+    pub(super) fn reserve(&self, app: AppHandle, journal: Option<String>) -> Result<Reservation, String> {
         let mut active = self.active.lock().map_err(|_| "会话状态异常")?;
         if self.shutdown_flag.load(Ordering::Acquire) {
             return Err("本机桌面会话已关闭。".into());
@@ -584,6 +598,7 @@ impl SessionHost {
         let (wake, rx) = mpsc::channel();
         let run = Arc::new(Run {
             desktop: Default::default(),
+            first_stop: Default::default(),
             input: InputRun::default(),
             monitor: Mutex::new(None),
             sender: Mutex::new(None),
@@ -602,7 +617,7 @@ impl SessionHost {
                     sender.interrupt();
                 }
                 voice.flush();
-                super::cancel_local(&app, r.desktop_reason());
+                super::cancel_local(&app, r.stop_reason(), journal.as_deref());
             },
         )?;
         *active = Some(run.clone());
@@ -638,8 +653,9 @@ impl SessionHost {
     /// Forward one raw 20 ms (960 B) PCM16LE mic frame straight to the WS audio lane.
     /// Returns `true` if `stream_id` is currently owned by `SessionHost`.
     pub fn push_live_pcm20ms(&self, stream_id: &str, pcm: &[u8]) -> bool {
-        let bridge = self.live_audio.lock().ok().and_then(|g| g.clone());
-        if let Some(b) = bridge
+        // Serialize the last enqueue with mute/detach. send_20ms only enqueues locally.
+        let bridge = self.live_audio.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(b) = bridge.as_ref()
             && b.stream_id == stream_id
         {
             b.send_20ms(stream_id, pcm);
@@ -650,9 +666,13 @@ impl SessionHost {
 
     /// Revoke input and any pending confirmation before the worker can process replies.
     pub fn stop_active(&self) -> bool {
+        self.stop_with_reason(None)
+    }
+
+    pub(super) fn stop_with_reason(&self, reason: Option<&'static str>) -> bool {
         let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(run) = active.as_ref() {
-            run.interrupt();
+            run.stop_with_reason(reason);
             true
         } else {
             false
@@ -899,6 +919,7 @@ fn reserve_idle_ui(
     let (wake, rx) = mpsc::channel();
     let run = Arc::new(Run {
         desktop: Default::default(),
+        first_stop: Default::default(),
         input: InputRun::default(),
         monitor: Mutex::new(None),
         sender: Mutex::new(None),
@@ -918,7 +939,7 @@ fn reserve_idle_ui(
                 sender.interrupt();
             }
             voice.flush();
-            super::cancel_local(&app_cancel, r.desktop_reason());
+            super::cancel_local(&app_cancel, r.stop_reason(), None);
         },
     )?;
     *slot = Some(run.clone());
@@ -1468,16 +1489,20 @@ fn run_session_worker(
                         &raixis_profile,
                     )
                 });
+                // Early returns from execute_live can bypass its normal epilogue.
+                // Revoke the uplink before any potentially slow WS teardown.
+                if let Some(bridge) = live_audio.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    bridge.active.store(false, Ordering::Release);
+                    bridge.sender.clear_pending_media();
+                }
+                voice_enabled.store(false, Ordering::Release);
+                voice_player.flush();
+                super::stop_mic_for(&app, req["stream"].as_str());
                 let res = run.finish(&mut session, res);
                 if let Some(ref mut s) = session {
                     s.client.stop_capture();
                 }
                 overlay.clear();
-                if let Ok(mut g) = live_audio.lock() {
-                    *g = None;
-                }
-                app.state::<NativeAudioService>().interrupt();
-                voice_player.flush();
                 mark_raixis_profile_stale(&raixis_profile);
                 let _ = app.emit_to("main", "memory-changed", ());
                 let _ = reply.send(res);
@@ -2705,7 +2730,11 @@ fn execute_live(
         }
     }
 
-    bridge.active.store(false, Ordering::Release);
+    {
+        let _guard = live_audio.lock().unwrap_or_else(|e| e.into_inner());
+        bridge.active.store(false, Ordering::Release);
+        bridge.sender.clear_pending_media();
+    }
     fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
     let _ = session.client.release_input();
     if need_stop_drain && !drain_live_stop_ack(&mut session.client, LIVE_STOP_DRAIN_TIMEOUT) {
@@ -3054,7 +3083,7 @@ fn drain_live_stop_ack<T: freefall_client_core::transport::Transport>(
         match client.transport_mut().recv(left.min(Duration::from_millis(50))) {
             Ok(Some(Incoming::Closed)) | Err(_) => return false,
             Ok(Some(Incoming::Text(text))) => match BrainEvent::parse(&text) {
-                Ok(BrainEvent::LiveState(st)) if !st.on => return true,
+                Ok(BrainEvent::LiveState(st)) if !st.on && st.task_active != Some(true) => return true,
                 Err(_) => return false,
                 _ => {}
             },
@@ -3864,6 +3893,7 @@ mod tests {
         (
             Arc::new(Run {
                 desktop: Default::default(),
+                first_stop: Default::default(),
                 input: InputRun::default(),
                 monitor: Mutex::new(None),
                 sender: Mutex::new(None),
@@ -4432,6 +4462,32 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             "qwen3-asr:1.7b"
         );
         assert!(resolve_windows_asr_model(&json!({"asrModel": "evil:model"})).is_err());
+    }
+
+    #[test]
+    fn first_stop_survives_competing_cleanup_and_new_run() {
+        let (run, wake) = fake_run();
+        run.stop_with_reason(Some("desktop"));
+        run.stop_with_reason(Some("shutdown"));
+        run.interrupt();
+        assert_eq!(run.check().unwrap_err(), "desktop");
+        assert_eq!(wake.try_iter().count(), 1);
+        let (next, _) = fake_run();
+        assert!(next.check().is_ok());
+        next.stop_with_reason(None);
+        next.stop_with_reason(Some("later"));
+        assert_eq!(next.stop_reason(), None);
+    }
+
+    #[test]
+    fn paused_audio_does_not_acknowledge_a_full_stop() {
+        use freefall_client_core::transport::{Transport, mem_pair};
+        let (backends, _) = freefall_client_core::fakes::backends(None);
+        let (end, mut peer) = mem_pair();
+        let mut client = Client::new(ClientConfig::new("stardive-windows/0.1"), end, backends);
+        peer.send_text(r#"{"type":"live.state","data":{"on":false,"task_active":true}}"#.into())
+            .unwrap();
+        assert!(!drain_live_stop_ack(&mut client, Duration::from_millis(40)));
     }
 
     #[test]
