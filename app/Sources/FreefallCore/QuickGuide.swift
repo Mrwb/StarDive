@@ -151,6 +151,8 @@ public enum QuickGuide {
 
     public static func build(_ input: Input) -> Snapshot {
         let activeShortcuts: [Shortcut?] = [input.voiceToggle, input.taskToggle, input.talk, input.open]
+            // Expand ⇧⌘K before ⌘K so an overlapping shortcut cannot leave a raw modifier.
+            .sorted { ($0?.display.count ?? 0) > ($1?.display.count ?? 0) }
         let autoPauseZh = input.idlePauseMinutes > 0
             ? "（静默 \(input.idlePauseMinutes) 分钟后才自动暂停）"
             : "（当前已关闭静默自动暂停）"
@@ -163,8 +165,9 @@ public enum QuickGuide {
         let shortcutsWarning: String?
         let findTipText: String
 
+        // Keep the configured keys in the list, but suggest only registered shortcuts.
         if input.usesPushToTalk {
-            let openDisplay = input.open?.display
+            let openDisplay = input.openShortcutNote == nil ? input.open?.display : nil
             let sharedWarning: String? =
                 (input.talkShortcutNote != nil && input.talkShortcutNote == input.openShortcutNote)
                 ? input.talkShortcutNote : nil
@@ -211,7 +214,7 @@ public enum QuickGuide {
                 ),
                 ShortcutRow(
                     id: "open",
-                    keycaps: [openDisplay ?? tr("未设置", "Not set")],
+                    keycaps: [input.open?.display ?? tr("未设置", "Not set")],
                     spokenShortcut: spoken(input.open),
                     title: tr("打开指令框", "Open command box"),
                     detail: tr("在任意应用上唤起灵动岛，可直接打字或查看状态。", "Summon the island from any app to type or check status."),
@@ -232,8 +235,8 @@ public enum QuickGuide {
                 "The island hides when idle—\(wakeEn) anytime, or drag to move."
             )
         } else {
-            let voiceDisplay = input.voiceToggle?.display
-            let taskDisplay = input.taskToggle?.display
+            let voiceDisplay = input.voiceShortcutNote == nil ? input.voiceToggle?.display : nil
+            let taskDisplay = input.taskShortcutNote == nil ? input.taskToggle?.display : nil
             let sharedWarning: String? =
                 (input.voiceShortcutNote != nil && input.voiceShortcutNote == input.taskShortcutNote)
                 ? input.voiceShortcutNote : nil
@@ -276,7 +279,7 @@ public enum QuickGuide {
             shortcuts = [
                 ShortcutRow(
                     id: "voice-toggle",
-                    keycaps: [voiceDisplay ?? tr("未设置", "Not set")],
+                    keycaps: [input.voiceToggle?.display ?? tr("未设置", "Not set")],
                     spokenShortcut: spoken(input.voiceToggle),
                     title: tr("唤醒小岛 / 开麦与静音", "Wake island / Mute & unmute"),
                     detail: tr(
@@ -288,7 +291,7 @@ public enum QuickGuide {
                 ),
                 ShortcutRow(
                     id: "task-toggle",
-                    keycaps: [taskDisplay ?? tr("未设置", "Not set")],
+                    keycaps: [input.taskToggle?.display ?? tr("未设置", "Not set")],
                     spokenShortcut: spoken(input.taskToggle),
                     title: tr("仅停止当前任务", "Stop current task only"),
                     detail: tr(taskDetailZh, taskDetailEn),
@@ -324,10 +327,15 @@ public enum QuickGuide {
                 "当前已关闭敏感操作确认；可在「设置 → 安全」中重新开启付款、删除前确认。",
                 "Sensitive-action confirmation is currently off; re-enable it anytime in Settings > Safety."
             )
+        } else if !input.supportsLiveVoice {
+            confirmTipText = tr(
+                "无法语音确认时，StarDive 会跳过需要确认的步骤。你可以在原应用中手动完成。",
+                "Without voice confirmation, StarDive skips the step. Complete it manually in the app."
+            )
         } else {
             confirmTipText = tr(
-                "涉及付款、删除等敏感操作前，StarDive 会在右上角先向你确认，口头回答后才执行。",
-                "Before spending money or deleting files, StarDive asks in the top-right card for spoken confirmation."
+                "付款、删除等操作如需语音确认，请先核对右上角的提示。无法语音确认时，StarDive 会跳过这一步。",
+                "Check the card before confirming by voice. StarDive skips the step if voice is unavailable."
             )
         }
 
