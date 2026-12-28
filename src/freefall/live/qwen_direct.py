@@ -421,7 +421,7 @@ def _failure_reply_message(rcpt: str) -> str:
         return "无法核实当前输入焦点，为防误输入已停止。"
     if code == "frame_held":
         return "画面共享已暂停（如密码保护或权限受限），未执行操作。"
-    if "no permission to post events" in code or "accessibility" in code.lower():
+    if code == "post_permission_denied" or "no permission to post events" in code or "accessibility" in code.lower():
         return "缺少 macOS 辅助功能权限，无法发送键鼠操作。请在「系统设置 → 隐私与安全性 → 辅助功能」中授权后重试。"
     if code == "bad_command" or code.startswith("bad_command:"):
         return "生成的控制指令格式不被客户端接受，已停止执行。"
@@ -4773,7 +4773,8 @@ class QwenDirectLiveAgent:
                                 )
                         elif cmd.verb == "type" and rcpt == "dispatched_check_new_frame":
                             input_hint = _CHECK_TYPING
-                            unverified_typing = True
+                            if self.s.mode != "drive":
+                                unverified_typing = True
                         if control == "recall":
                             sid = int(cmd.args["step_id"])
                             recalled_frame = await self.context.recall(sid)

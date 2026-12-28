@@ -326,4 +326,81 @@ struct VerificationLifecycleTests {
         #expect(e.axTypeSettleTimeout >= 0.5)
         #expect(e.frontmostWait >= 1.0)
     }
+
+    // MARK: - 4. Plan A: lightweight read-only AX readback for foreground drive typing
+
+    @Test("Foreground drive type verifies focused AX value without leaking field text")
+    func driveTypeVerifiesFocusedAXValueWhenTextIsInserted() {
+        let manual = ManualClock()
+        let poster = RecordingPoster()
+        let e = Executor(mode: .drive, poster: poster, clock: manual.clock)
+        e.frontmostPID = { 42 }
+        var sleepCalls = 0
+        e.axTypeSleep = { _ in
+            sleepCalls += 1
+            manual.advance(seconds: 0.015)
+        }
+        var readCalls = 0
+        e.readDriveFocusedText = { pid in
+            #expect(pid == 42)
+            return .init(before: "", readAfter: {
+                readCalls += 1
+                return readCalls >= 2 ? "早上好" : ""
+            })
+        }
+
+        let out = e.execute(CommandParser.parse(#"type "早上好""#)!.command!, mapping: nil)
+        #expect(out.ok)
+        #expect(out.via == "hid-events")
+        #expect(out.observed["ax_result"] == "insertion_verified")
+        #expect(out.observed["value"] == nil, "Must never transmit typed text content over wire")
+        #expect(sleepCalls == 1)
+    }
+
+    @Test("Foreground drive type skips post-type polling when AX is unavailable, unchanged, or slow")
+    func driveTypeOmitsVerifiedAndBoundsOverheadWhenAXUnavailableOrUnchanged() {
+        // Case A: Electron/Web field returning nil before typing -> zero post-type polling/sleep.
+        let manualA = ManualClock()
+        let eA = Executor(mode: .drive, poster: RecordingPoster(), clock: manualA.clock)
+        eA.frontmostPID = { 42 }
+        var sleepsA = 0
+        eA.axTypeSleep = { _ in sleepsA += 1 }
+        eA.readDriveFocusedText = { _ in nil }
+        let outA = eA.execute(CommandParser.parse(#"type "早上好""#)!.command!, mapping: nil)
+        #expect(outA.ok)
+        #expect(outA.observed["ax_result"] == nil)
+        #expect(sleepsA == 0, "Unavailable AX field must add zero post-type wait")
+
+        // Case B: Text already present and unchanged after typing -> must not falsely claim insertion_verified.
+        let manualB = ManualClock()
+        let eB = Executor(mode: .drive, poster: RecordingPoster(), clock: manualB.clock)
+        eB.frontmostPID = { 42 }
+        eB.axTypeSleep = { _ in manualB.advance(seconds: 0.015) }
+        eB.readDriveFocusedText = { _ in .init(before: "早上好", readAfter: { "早上好" }) }
+        let outB = eB.execute(CommandParser.parse(#"type "早上好""#)!.command!, mapping: nil)
+        #expect(outB.ok)
+        #expect(outB.observed["ax_result"] == nil)
+
+        // Case C: Slow AX read exceeding wall-clock budget stops after one read without compounding timeouts.
+        let manualC = ManualClock()
+        let eC = Executor(mode: .drive, poster: RecordingPoster(), clock: manualC.clock)
+        eC.frontmostPID = { 42 }
+        var readsC = 0
+        var sleepsC = 0
+        eC.axTypeSleep = { _ in
+            sleepsC += 1
+            manualC.advance(seconds: 0.015)
+        }
+        eC.readDriveFocusedText = { _ in
+            .init(before: "", readAfter: {
+                readsC += 1
+                manualC.advance(seconds: 0.06)
+                return nil
+            })
+        }
+        let outC = eC.execute(CommandParser.parse(#"type "早上好""#)!.command!, mapping: nil)
+        #expect(outC.ok)
+        #expect(outC.observed["ax_result"] == nil)
+        #expect(readsC == 1 && sleepsC == 0, "Wall-clock budget must stop slow AX reads after a single attempt")
+    }
 }

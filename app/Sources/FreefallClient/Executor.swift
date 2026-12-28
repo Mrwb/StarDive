@@ -403,6 +403,15 @@ public final class Executor {
     /// inconclusive, so the executor must not insert the same text again.
     public var axTypeSettleTimeout: Double = 0.8
     var axTypeSleep: (useconds_t) -> Void = { usleep($0) }
+    /// Lightweight single-element read-only AX snapshot for foreground `drive` `type` verification.
+    /// Zero tree traversal, bounded 50ms IPC timeout, never reads secure fields, never leaks text.
+    struct DriveFocusedTextSnapshot {
+        let before: String
+        let readAfter: () -> String?
+    }
+    /// Bounded post-type readback window for foreground `drive` `type` (seconds).
+    var driveTypeReadbackTimeout: TimeInterval = 0.06
+    var readDriveFocusedText: (pid_t) -> DriveFocusedTextSnapshot?
     /// Bounded read-only recheck window for Finder's File -> Open (⌘O) menu item
     /// after selecting a row from an initially empty selection (G8). Never replays input.
     public var folderMenuSettleTimeout: Double = 0.8
@@ -419,6 +428,39 @@ public final class Executor {
         self.frontmostBundleID = isLivePoster ? { Apps.frontmost?.bundleIdentifier } : { nil }
         self.isSecureInputEnabled = isLivePoster ? { IsSecureEventInputEnabled() } : { false }
         self.periodSubstitutionGuard = isLivePoster ? PeriodSubstitutionGuard.shared : nil
+        self.readDriveFocusedText = isLivePoster ? Self.defaultReadDriveFocusedText : { _ in nil }
+    }
+
+    private static func defaultReadDriveFocusedText(pid: pid_t) -> DriveFocusedTextSnapshot? {
+        guard AXPermission.trusted else { return nil }
+        let app = AXNode.application(pid: pid)
+        AXUIElementSetMessagingTimeout(app.element, 0.05)
+        guard let focused = app.focused, focused.pid == pid else { return nil }
+        AXUIElementSetMessagingTimeout(focused.element, 0.05)
+        let attrs = focused.attributes([kAXRoleAttribute, kAXSubroleAttribute, kAXValueAttribute])
+        let role = attrs.string(kAXRoleAttribute) ?? ""
+        let subrole = attrs.string(kAXSubroleAttribute) ?? ""
+        guard AXNode.textRoles.contains(role), !AXSearch.isSecure(role: role, subrole: subrole),
+              let before = attrs.string(kAXValueAttribute) else { return nil }
+        return DriveFocusedTextSnapshot(before: before, readAfter: { focused.value })
+    }
+
+    private func verifyDriveTypeReadback(_ text: String, snapshot: DriveFocusedTextSnapshot) -> Bool {
+        let deadline = clock.now() + max(0, driveTypeReadbackTimeout)
+        let stepUs: useconds_t = 15_000
+        let maxAttempts = max(1, Int((driveTypeReadbackTimeout * 1000 / 15).rounded()) + 1)
+        var attempt = 0
+        while attempt < maxAttempts {
+            if cancelled { return false }
+            if let after = snapshot.readAfter(),
+               Self.didAXInsert(text, before: snapshot.before, after: after, requireCountIncrease: true) {
+                return true
+            }
+            attempt += 1
+            if attempt >= maxAttempts || clock.now() >= deadline { break }
+            axTypeSleep(stepUs)
+        }
+        return false
     }
 
     public var inputBackend: String {
@@ -697,6 +739,13 @@ public final class Executor {
             // Keys posted to the shared app's process are not HID events.
             let via = planned.isEmpty ? "noop"
                 : keysTo != nil && planned.allSatisfy({ Self.isKey($0) || $0.kind == .sleep }) ? "pid-events" : "hid-events"
+            let driveTextSnapshot: DriveFocusedTextSnapshot?
+            if case .type(let text) = cmd, !text.isEmpty, preferAX, held.isEmpty,
+               let pid = keyPID ?? frontmostPID(), pid > 0, pid != ownPID {
+                driveTextSnapshot = readDriveFocusedText(pid)
+            } else {
+                driveTextSnapshot = nil
+            }
             let sentBefore = postedCount
             var secondTap: String?
             var t = clock.now()
@@ -733,6 +782,10 @@ public final class Executor {
             if commandID != nil, cmd.verb == "click" || cmd.verb == "double",
                let down = planned.first(where: { $0.kind == .mouseDown }), let x = down.x, let y = down.y {
                 observed = ["screen_x": String(x), "screen_y": String(y)]
+            }
+            if let driveTextSnapshot, case .type(let text) = cmd,
+               verifyDriveTypeReadback(text, snapshot: driveTextSnapshot) {
+                observed["ax_result"] = "insertion_verified"
             }
             return ExecOutcome(ok: true, via: via, postedAt: t, observed: observed, planned: planned, cursor: cursor)
         case .background:

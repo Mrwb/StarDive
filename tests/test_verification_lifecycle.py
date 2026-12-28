@@ -264,3 +264,163 @@ def test_brain_early_done_rechecks_completed_frame_arriving_during_check():
     brain.task = "Open target"
     score = asyncio.run(brain._early_done())
     assert score is not None and score >= 0.9, f"Expected rechecked early_done >= 0.9, got {score}"
+
+
+def test_post_permission_denied_failure_reply_and_trace_receipt():
+    """Normalized `post_permission_denied` must explain Accessibility permission and stay visible in agent_trace."""
+    from freefall.agent_trace import RECEIPTS, format_agent_trace, normalize_receipt
+    from freefall.live.qwen_direct import _failure_reply_message
+
+    msg = _failure_reply_message("post_permission_denied")
+    assert "辅助功能" in msg
+    assert "无法核实上一步是否生效" not in msg
+    assert "post_permission_denied" in RECEIPTS
+    assert normalize_receipt("click->post_permission_denied") == "post_permission_denied"
+    line = format_agent_trace(
+        agent="stardive",
+        sid="s1",
+        ev="step",
+        rcpt=["click->post_permission_denied"],
+    )
+    assert "rcpt=post_permission_denied" in line
+
+
+def test_drive_type_with_client_ax_readback_verifies_field_value(monkeypatch, tmp_path):
+    """macOS foreground drive `type` with content-free AX insertion proof verifies as `field_value_verified`."""
+    import json
+
+    brain_host.as_brain_host(monkeypatch, "macos")
+    base = _jpeg(640, 400, (240, 240, 240))
+    typed = _jpeg(640, 400, (40, 120, 220))
+
+    async def run():
+        loop = asyncio.get_running_loop()
+
+        def on_command(ws, session, cmd):
+            at = session.clock.now()
+            observed = {"via": "hid-events", "ax_result": "insertion_verified"}
+            session.resolve(cmd["cmd_id"], {"ok": True, "at": at, "observed": observed})
+            loop.call_later(0.02, lambda: _push_frame(session, 2, 640, 400, typed, ts=at + 0.02))
+
+        holder = []
+        ws = _FakeMacWS(holder, on_command=on_command)
+        session = _make_mac_session(ws)
+        session.mode = "drive"
+        holder.append(session)
+
+        class _CaptureTurnAdapter(_ScriptedAdapter):
+            def __init__(self, replies):
+                super().__init__(replies)
+                self.full_turns: list[str] = []
+
+            async def stream_turn(self, **kwargs):
+                ctx = kwargs["context"]
+                self.full_turns.append(kwargs.get("user_text") or ctx.latest_turn_text())
+                async for delta in super().stream_turn(**kwargs):
+                    yield delta
+
+        adapter = _CaptureTurnAdapter(["type 早上好\n", "done 已输入早上好\n"])
+        agent = session.live = QwenDirectLiveAgent(session, adapter=adapter, heartbeat_s=0.5, flywheel_dir=tmp_path)
+        try:
+            _push_frame(session, 1, 640, 400, base)
+            await agent._run_utterance(None, "输入早上好", text_input=True)
+            replies = [a["text"] for a in ws.answers]
+            assert replies == ["已输入早上好"]
+            assert any("type->field_value_verified" in t for t in adapter.full_turns)
+            assert not any("核对目标输入框" in t for t in adapter.full_turns)
+        finally:
+            await agent.close()
+        rows = [json.loads(line) for line in agent.flywheel.trajectory_path.read_text().splitlines()]
+        assert [r["payload"]["status"] for r in rows if r["kind"] == "turn_end"] == ["done"]
+
+    asyncio.run(run())
+
+
+def test_drive_type_rejects_leaky_or_wrong_via_observed_payload():
+    """Drive typing readback must reject payloads that leak field text or use invalid channels."""
+    from freefall.server.dispatch import _drive_text_verified
+
+    assert _drive_text_verified({"via": "hid-events", "ax_result": "insertion_verified"}) is True
+    assert _drive_text_verified({"via": "pid-events", "ax_result": "insertion_verified"}) is True
+    assert _drive_text_verified({"via": "hid-events", "ax_result": "insertion_verified", "value": "secret"}) is False
+    assert _drive_text_verified({"via": "none", "ax_result": "insertion_verified"}) is False
+    assert _drive_text_verified({"via": "hid-events"}) is False
+
+
+def test_drive_type_visual_change_clears_unverified_prefix_for_rich_text_apps(monkeypatch, tmp_path):
+    """In drive mode without AX readback (e.g. Feishu/Electron), a visually changed post-typing frame observed by the model should not prepend unverified typing warning."""
+    import json
+
+    brain_host.as_brain_host(monkeypatch, "macos")
+    base = _jpeg(640, 400, (240, 240, 240))
+    typed = _jpeg(640, 400, (40, 120, 220))
+    sent = _jpeg(640, 400, (30, 180, 90))
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        seq = [1]
+
+        def on_command(ws, session, cmd):
+            at = session.clock.now()
+            session.resolve(cmd["cmd_id"], {"ok": True, "at": at, "observed": {"via": "hid-events"}})
+            seq[0] += 1
+            cur = seq[0]
+            img = typed if cur == 2 else sent
+            loop.call_later(0.02, lambda c=cur, i=img: _push_frame(session, c, 640, 400, i, ts=at + 0.02))
+
+        holder = []
+        ws = _FakeMacWS(holder, on_command=on_command)
+        session = _make_mac_session(ws)
+        session.mode = "drive"
+        holder.append(session)
+        adapter = _ScriptedAdapter(["type 早上好\n", "click 500 500\n", "done 已发送早上好\n"])
+        agent = session.live = QwenDirectLiveAgent(session, adapter=adapter, heartbeat_s=0.5, flywheel_dir=tmp_path)
+        try:
+            _push_frame(session, 1, 640, 400, base)
+            await agent._run_utterance(None, "给李若涵发早上好", text_input=True)
+            replies = [a["text"] for a in ws.answers]
+            assert replies == ["已发送早上好"]
+            assert any("type->dispatched_check_new_frame" in t for t in adapter.seen_texts)
+            assert any("核对目标输入框" in t for t in adapter.seen_texts)
+        finally:
+            await agent.close()
+        rows = [json.loads(line) for line in agent.flywheel.trajectory_path.read_text().splitlines()]
+        assert [r["payload"]["status"] for r in rows if r["kind"] == "turn_end"] == ["done"]
+
+    asyncio.run(run())
+
+
+def test_drive_type_without_ax_or_visual_change_still_warns_unverified(monkeypatch, tmp_path):
+    """Safety guard: drive `type` with neither AX readback nor visual change MUST keep the unverified warning."""
+    import json
+
+    brain_host.as_brain_host(monkeypatch, "macos")
+    base = _jpeg(640, 400, (240, 240, 240))
+
+    async def run():
+        loop = asyncio.get_running_loop()
+
+        def on_command(ws, session, cmd):
+            at = session.clock.now()
+            session.resolve(cmd["cmd_id"], {"ok": True, "at": at, "observed": {"via": "hid-events"}})
+            # Push only an unchanged quiet frame -> dispatched_no_visual_change.
+            loop.call_later(0.02, lambda: _push_frame(session, 2, 640, 400, base, ts=at + 0.02))
+
+        holder = []
+        ws = _FakeMacWS(holder, on_command=on_command)
+        session = _make_mac_session(ws)
+        session.mode = "drive"
+        holder.append(session)
+        adapter = _ScriptedAdapter(["type 早上好\n", "done 已发送早上好\n"])
+        agent = session.live = QwenDirectLiveAgent(session, adapter=adapter, heartbeat_s=0.1, flywheel_dir=tmp_path)
+        try:
+            _push_frame(session, 1, 640, 400, base)
+            await agent._run_utterance(None, "给李若涵发早上好", text_input=True)
+            replies = [a["text"] for a in ws.answers]
+            assert replies == ["未能核实文字是否写入目标输入框。\n模型回复「已发送早上好」"]
+        finally:
+            await agent.close()
+        rows = [json.loads(line) for line in agent.flywheel.trajectory_path.read_text().splitlines()]
+        assert [r["payload"]["status"] for r in rows if r["kind"] == "turn_end"] == ["unknown"]
+
+    asyncio.run(run())

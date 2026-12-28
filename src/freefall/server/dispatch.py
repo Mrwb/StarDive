@@ -1067,6 +1067,16 @@ def _bound_text_verified(observed: object, text: str) -> bool:
     return len(text) < 200 and not observed.get("truncated") and observed.get("value") == text
 
 
+def _drive_text_verified(observed: object) -> bool:
+    """Foreground drive `type` readback proof: content-free AX insertion confirmation only."""
+    return (
+        isinstance(observed, dict)
+        and observed.get("via") in ("hid-events", "pid-events")
+        and observed.get("ax_result") == "insertion_verified"
+        and observed.keys() <= {"via", "ax_result", "front", "posted"}
+    )
+
+
 @dataclass
 class LiveStep:
     """One model frame, one client dispatch. An ACK alone cannot verify the effect."""
@@ -1985,6 +1995,13 @@ class WireSink(Executor):
             elif step.after_click and s.direct_live_client and resolve_platform(s.platform) == "macos":
                 # Only a bound background type can carry after_click. Keep no field contents.
                 step.text_verified = _bound_text_verified(observed, cmd.args["text"])
+            elif (
+                cmd.verb == "type"
+                and s.mode == "drive"
+                and s.direct_live_client
+                and resolve_platform(s.platform) == "macos"
+            ):
+                step.text_verified = _drive_text_verified(observed)
             elif (
                 cmd.verb == "copy"
                 and isinstance(observed, dict)
