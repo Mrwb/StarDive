@@ -157,6 +157,7 @@ make app && make open
 # 国内镜像加速：make app-cn && make open
 ```
 
+- **首次设置（当前 `main`）**　官方版先登录锐识账号，自编译版先选择模型与接入方式。在「权限与共享范围」核对共享内容和接收方，按需开启 macOS 权限。第三步查看「使用指南」，点击「开始使用」完成设置。以后可右键点击菜单栏中的 StarDive 图标，选择「使用指南…」重看。
 - **首次试用**　共享范围选「仅一个应用」，指定一个不含敏感内容的应用。官方安装包只包含 StarDive。用 `make app` 从源码构建后，还可以在仓库根目录运行 `open -g app/build/FixtureApp.app`，用 FixtureApp 的演示数据试操作。
 - **唤起与语音**　首次设置后，点击程序坞里的 StarDive 即可唤起小岛。官方版默认用左 Shift + Z 切换收音。自编译版启用按住说话时，默认按 `⇧⌘Space` 唤起，按住 `⌃Space` 说话。实际按键以「设置 → 快捷键」为准。
 - **旧版迁移与 Intel 适配计划**：由原名 `SeedDive` / `0.5.x` / `base` 升级时，应用标识与目录已更换为 `com.starixs.StarDive`，请先退出旧服务并重新授权；**Intel Mac（macOS 14+）适配计划**将于 2027 年 1 月启动，欢迎熟悉 `x86_64` 打包的开发者参与 [Issues](https://github.com/starixs/StarDive/issues) 或 [PR](https://github.com/starixs/StarDive/compare)。完整步骤见 [DOUBAO.zh-CN.md](DOUBAO.zh-CN.md)。
@@ -275,7 +276,7 @@ FREEFALL_PROVIDER=ollama:qwen3-vl:4b-instruct .venv/bin/stardive mcp
 </td>
 <td align="center" width="66%" valign="middle">
   <p><strong>Contributors · 社区贡献者</strong> &nbsp; <a href="https://github.com/starixs/StarDive/graphs/contributors"><img src="https://img.shields.io/github/contributors/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Contributors&color=0F766E&labelColor=18181B" alt="Contributors" valign="middle" /></a></p>
-  <a href="https://github.com/starixs/StarDive/graphs/contributors"><img src="https://contrib.rocks/image?repo=starixs/StarDive&max=60&columns=9" alt="StarDive Contributors" width="100%" /></a><br /><br />
+  <a href="https://github.com/starixs/StarDive/graphs/contributors"><img src="https://contrib.rocks/image?repo=starixs/StarDive&max=60&columns=9&v=0.0.29" alt="StarDive Contributors" width="100%" /></a><br /><br />
   <sub>感谢每一位提交代码、修复与建议的开发者 · <a href="https://github.com/starixs/StarDive/graphs/contributors">完整名单</a> · <a href="CONTRIBUTING.md">加入共建</a></sub>
 </td>
 </tr>

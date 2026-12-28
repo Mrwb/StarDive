@@ -156,6 +156,7 @@ git clone https://github.com/starixs/StarDive.git && cd StarDive
 make app && make open
 ```
 
+- **First launch on `main`.** Sign in to Raixis in the official edition or choose a model and connection in a source build. Under **Permissions &amp; sharing**, review what you’ll share and who will receive it. Grant the macOS permissions you need. On the **Quick guide** screen (step 3), click **Start using StarDive** to finish setup. To reopen the guide, right-click the StarDive menu bar icon and choose **Quick Guide…**.
 - **Try it out.** Share a single app that contains no sensitive information. Official installers include only StarDive. If you built from source with `make app`, you can run `open -g app/build/FixtureApp.app` from the repository root and practice with its sample data.
 - **Open the island and use voice.** After setup, click StarDive in the Dock. In the official edition, Left Shift + Z toggles the microphone by default. In source builds with push-to-talk enabled, press `⇧⌘Space` to open the island and hold `⌃Space` while speaking. Check Settings → Shortcuts for your current bindings.
 - **Migration &amp; Intel Mac plan**: upgrading from `SeedDive` / `0.5.x` / `base` moves app ID and storage to `com.starixs.StarDive`; quit older services and re-authorize. **Intel Mac (macOS 14+)** adaptation begins January 2027—join via [Issues](https://github.com/starixs/StarDive/issues) or [PRs](https://github.com/starixs/StarDive/compare). Detailed Chinese setup &amp; diagnostics guide: [DOUBAO.zh-CN.md](DOUBAO.zh-CN.md).
@@ -262,7 +263,7 @@ Run `make venv` once, then use offline checks: `make ui-check` (mock window capt
 </td>
 <td align="center" width="66%" valign="middle">
   <p><strong>Contributors</strong> &nbsp; <a href="https://github.com/starixs/StarDive/graphs/contributors"><img src="https://img.shields.io/github/contributors/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Contributors&color=0F766E&labelColor=18181B" alt="Contributors" valign="middle" /></a></p>
-  <a href="https://github.com/starixs/StarDive/graphs/contributors"><img src="https://contrib.rocks/image?repo=starixs/StarDive&max=60&columns=9" alt="StarDive Contributors" width="100%" /></a><br /><br />
+  <a href="https://github.com/starixs/StarDive/graphs/contributors"><img src="https://contrib.rocks/image?repo=starixs/StarDive&max=60&columns=9&v=0.0.29" alt="StarDive Contributors" width="100%" /></a><br /><br />
   <sub>Thank you to every contributor · <a href="https://github.com/starixs/StarDive/graphs/contributors">All contributors</a> · <a href="CONTRIBUTING.md">Contribute</a></sub>
 </td>
 </tr>
