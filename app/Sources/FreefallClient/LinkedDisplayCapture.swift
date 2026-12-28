@@ -247,12 +247,14 @@ final class LinkedDisplayCapture {
 
     func beginQuestion(_ text: String) {
         let selection = stream.selection
-        let named = selection.mentioned(in: String(text.prefix(512))).filter { $0 != selection.foreground }
+        let query = String(text.prefix(512))
+        let explicit = selection.mentioned(in: query)
+        let named = explicit.filter { $0 != selection.foreground }
         let other = selection.sources.dropFirst().filter { !named.contains($0) }
         // The planner shows at most three individual references. If it
         // needs to recheck a reply after a hold, send those details first.
         questionSources = Array((named + other).prefix(3))
-        prioritize(text)
+        prioritize(text, parsed: (query, explicit))
     }
 
     func endQuestion() { questionSources.removeAll() }
@@ -260,13 +262,17 @@ final class LinkedDisplayCapture {
     /// A match can prioritize a view or veto ambiguous input. It never
     /// grants input authority, forwards OCR strings or switches displays.
     func prioritize(_ text: String) {
+        prioritize(text, parsed: nil)
+    }
+
+    private func prioritize(_ text: String, parsed: (query: String, explicit: [UInt32])?) {
         guard !stream.stopped, !paused, held.isEmpty, !text.isEmpty else { return }
         requestID = UUID()
         needsScreenChoice = false
         lookup = nil
         let selection = stream.selection
-        let query = String(text.prefix(512))
-        let explicit = selection.mentioned(in: query)
+        let query = parsed?.query ?? String(text.prefix(512))
+        let explicit = parsed?.explicit ?? selection.mentioned(in: query)
         stream.prioritize(explicit, at: timestamp())
         if !explicit.isEmpty {
             needsScreenChoice = !explicit.contains(selection.foreground)

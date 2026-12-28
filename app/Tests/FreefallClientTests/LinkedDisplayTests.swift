@@ -284,6 +284,26 @@ import Testing
         #expect(!group.checkLayout() && ended == 1)
     }
 
+    @MainActor @Test func keepTheNamedInputWhenPlanningReferenceDetails() {
+        let group = LinkedDisplayCapture(Self.selection, options: CaptureOptions(), clock: SessionClock())
+        defer { group.stop() }
+        var matches = [[UInt32]]()
+        group.onMatches = { matches.append($0) }
+
+        // The hold-recovery list omits the input display, but the target still includes it.
+        group.beginQuestion("对比第一屏和第三屏")
+        #expect(matches == [[7, 12]])
+        #expect(!group.needsScreenChoice && !group.awaitingTarget)
+
+        group.prioritize("查看第二屏")
+        #expect(matches.last == [3])
+        #expect(group.needsScreenChoice && !group.awaitingTarget)
+
+        group.beginQuestion("第一屏" + String(repeating: " ", count: 512) + "第三屏")
+        #expect(matches == [[7, 12], [3], [7]])
+        #expect(!group.needsScreenChoice && !group.awaitingTarget)
+    }
+
     @MainActor @Test func recoveringAnAnswerPrioritizesFreshReferencesButNeverRestoresAnOldGrant() throws {
         let group = LinkedDisplayCapture(Self.selection, options: CaptureOptions(), clock: SessionClock())
         defer { group.stop() }
