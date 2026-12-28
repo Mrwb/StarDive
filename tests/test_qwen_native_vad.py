@@ -1050,3 +1050,39 @@ def test_pointer_cursor_sent_on_native_first_turn_and_not_fabricated(monkeypatch
             assert any("cursor=(250,500)" in t for t in sent_texts)
 
     asyncio.run(run())
+
+
+def test_native_vad_queued_reply_keeps_reader_ttft(monkeypatch):
+    """Reading a buffered response isn't a second model submission."""
+    from types import SimpleNamespace
+
+    now = [10.0]
+    monkeypatch.setattr(qwen_realtime, "time", SimpleNamespace(monotonic=lambda: now[0]))
+
+    class DelayedPeer(_NativeVadPeer):
+        async def recv(self):
+            raw = await super().recv()
+            if json.loads(raw)["type"] == "response.text.delta":
+                now[0] += 0.180
+            return raw
+
+    async def run():
+        peer = DelayedPeer(vad_replies=[{"reply": "done 好的\n"}])
+        async with _native_live(monkeypatch, [peer]) as (agent, client, mic, dial):
+            consume = agent.native_vad.run
+
+            async def after_reader(turn):
+                await turn.session_task
+                await consume(turn)
+
+            monkeypatch.setattr(agent.native_vad, "run", after_reader)
+            await mic.feed(12, VOICE)
+            await _until(lambda: agent.turn is not None and agent.turn.done())
+            assert dial.call_count == 1 and not client.commands
+            assert round(agent.adapter.last_telemetry.ttft_ms) == 180
+            (timing,) = agent.stats["stage_timings"]
+            assert timing["ttft_ms"] == 180
+            assert {"prep_ms", "submit_tok_ms", "tok_ready_ms"}.isdisjoint(timing)
+            assert "dur_ms" in timing
+
+    asyncio.run(run())
