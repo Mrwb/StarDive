@@ -3047,6 +3047,15 @@ class ContextManager:
         self._window_turns.append(rec)
         if not self._fits_append_budget():
             self._maybe_compact()
+        elif len(self._window_turns) > 1 and len(self._window_turns) - 1 >= self.policy.max_turns_before_compact:
+            # Count alone triggered the rollover. There is no caller for a
+            # serialized request until prepare_messages() actually sends one.
+            self._compact_window(
+                over_tokens=False,
+                include_audio=self._default_include_audio,
+                strip_older_images=self._default_strip_older_images,
+                append_only=True,
+            )
         return rec
 
     def _record_step_summary(self, turn: TurnRecord, *, scrub: Callable[[str], str] = _redact_secrets) -> None:
@@ -3163,7 +3172,7 @@ class ContextManager:
         self._window_turns = [*retained, current]
 
     def _fits_append_budget(self) -> bool:
-        """Prove that an append needs no rollover without building a throwaway request.
+        """Prove that an append fits the token budget independently of the turn limit.
 
         A UTF-8 code point occupies at most four bytes, so the existing
         ceil(bytes / 3) estimator charges at most two tokens per character,
@@ -3175,8 +3184,7 @@ class ContextManager:
         if len(turns) <= 1:
             return True
         if (
-            len(turns) - 1 >= self.policy.max_turns_before_compact
-            or self._default_include_audio
+            self._default_include_audio
             or self._default_strip_older_images
             or type(self.system_prompt) is not str
             or type(self._window_header) is not str
@@ -3211,12 +3219,23 @@ class ContextManager:
         est = estimate_messages_tokens(msgs)
         if len(self._window_turns) <= 1:
             return msgs, est
-        prior, current = self._window_turns[:-1], self._window_turns[-1]
-        over_turns = check_turns and len(prior) >= self.policy.max_turns_before_compact
+        over_turns = check_turns and len(self._window_turns) - 1 >= self.policy.max_turns_before_compact
         over_tokens = self._effective_tokens(est) >= self.policy.max_est_tokens
         if not (over_turns or over_tokens):
             return msgs, est
+        result = self._compact_window(over_tokens=over_tokens, include_audio=inc_audio, strip_older_images=strip_imgs)
+        assert result is not None
+        return result
 
+    def _compact_window(
+        self,
+        *,
+        over_tokens: bool,
+        include_audio: bool,
+        strip_older_images: bool,
+        append_only: bool = False,
+    ) -> tuple[list[dict[str, Any]], int] | None:
+        prior, current = self._window_turns[:-1], self._window_turns[-1]
         keep = (
             0
             if over_tokens
@@ -3225,16 +3244,21 @@ class ContextManager:
         evicted = prior[:-keep] if keep > 0 else prior
         retained = prior[-keep:] if keep > 0 else []
         self._evict_turns(evicted, retained, current)
-        msgs = self.build_messages(include_audio=inc_audio, strip_older_images=strip_imgs)
-        est = estimate_messages_tokens(msgs)
-        if retained and est >= self.policy.max_est_tokens:
-            self._evict_turns(retained, [], current)
-            msgs = self.build_messages(include_audio=inc_audio, strip_older_images=strip_imgs)
+        # The snapshot can add notes that did not occur in the original
+        # payload. Re-check the new header before keeping any older turns.
+        result = None
+        if not append_only or (retained and not self._fits_append_budget()):
+            msgs = self.build_messages(include_audio=include_audio, strip_older_images=strip_older_images)
             est = estimate_messages_tokens(msgs)
+            if retained and est >= self.policy.max_est_tokens:
+                self._evict_turns(retained, [], current)
+                msgs = self.build_messages(include_audio=include_audio, strip_older_images=strip_older_images)
+                est = estimate_messages_tokens(msgs)
+            result = msgs, est
         self._observed_usage = None
         self._last_prepared_est = None
         self.compactions += 1
-        return msgs, est
+        return result
 
     def _format_snapshot(
         self,

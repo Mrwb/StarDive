@@ -117,3 +117,53 @@ def test_append_decisions_match_full_outbound_payload_over_25_frames(monkeypatch
         finally:
             fast.store.close()
             reference.store.close()
+
+
+def test_turn_limit_does_not_build_requests_that_will_never_be_sent(monkeypatch):
+    ctx = _LiveContext(
+        system_prompt="short", policy=CompactionPolicy(max_turns_before_compact=10, max_est_tokens=32000)
+    )
+    ctx._proxy_snapshot = ()
+    original = ctx.build_messages
+    calls = []
+
+    def build(**kwargs):
+        calls.append(len(ctx._window_turns))
+        return original(**kwargs)
+
+    monkeypatch.setattr(ctx, "build_messages", build)
+    try:
+        for n in range(1, 26):
+            result = ctx.start_turn(user_text=f"第 {n} 步", frame=_frame(n))
+            result.assistant_text = "click 481 512"
+        assert ctx.compactions == 2
+        assert [item.step_id for item in ctx._window_turns] == list(range(17, 26))
+        assert "<<<VFS_DATA>>>" in ctx._window_header
+        assert calls == []
+        assert ctx.prepare_messages() == original()
+        assert calls == [9]
+        assert ctx._last_prepared_est == estimate_messages_tokens(original())
+    finally:
+        ctx.store.close()
+
+
+def test_new_snapshot_can_exceed_the_limit_after_a_short_append(monkeypatch):
+    """A small prompt does not bound the size of notes added by compaction."""
+    policy = CompactionPolicy(max_turns_before_compact=3, max_est_tokens=450, max_hot_images=1)
+    fast, full = (_LiveContext(system_prompt="short", policy=policy) for _ in range(2))
+    monkeypatch.setattr(full, "_fits_append_budget", lambda: False)
+    try:
+        for c in (fast, full):
+            c._proxy_snapshot = ()
+            c._live_notes = "\n" + "额外笔记" * 240
+            for _ in range(4):
+                c.start_turn(user_text="go", frame=None)
+            assert c.compactions == 1
+            assert [r.step_id for r in c._window_turns] == [4]
+            assert "额外笔记" in c._window_header
+        assert fast._window_header == full._window_header
+        assert fast.prepare_messages() == full.prepare_messages()
+        assert fast._last_prepared_est == full._last_prepared_est
+    finally:
+        fast.store.close()
+        full.store.close()
