@@ -494,7 +494,7 @@ public final class ClientSession {
         if config.onDeviceSpeech != nil { c.append("audio.fallback_id") }
         if supportsSingleWindow { c.append("input.single_window") }
         if supportsScreenDirectory { c += ["ax.directory", "ax.directory.local", "ax.directory.window"] }
-        if config.captureEnabled && config.linkedDisplays == nil { c += ["frame.inspect", "vision.tile_grid"] }
+        if config.captureEnabled && config.linkedDisplays == nil { c += ["frame.inspect", "frame.inspect.region", "vision.tile_grid"] }
         if config.seedDirect { c.append("seed.direct") }
         if config.seedJev { c.append("seed.jev") }
         if linkedSelection != nil { c += ["live.shared-displays", "screen.segments.v1"] }
@@ -1777,6 +1777,16 @@ public final class ClientSession {
         if framesHeld != nil { heldFrames(nil, since: 0) }
         guard connection.send(media: MediaFrame(kind: .jpeg, ts: f.ts, seq: f.seq, payload: f.jpeg)) else { return }
         send(EventType.mediaFrameMeta, f.meta)
+        recordFrameIfFullSurface(f)
+    }
+
+    func recordFrameIfFullSurface(_ f: CapturedFrame) {
+        // On-demand native ROI frames carry `cropRegion` and are read-only visual
+        // evidence; never overwrite full-surface input mappings or frame history.
+        if f.cropRegion != nil {
+            lastFrameSeq = max(lastFrameSeq, f.seq)
+            return
+        }
         recordFrame(f)
     }
 
@@ -1946,12 +1956,14 @@ public final class ClientSession {
     /// `CGPreflightScreenCaptureAccess()` says it does not.
     public private(set) var lastScreenFrameAt: Date?
 
-    private var permissionFrames = PermissionFrameEvidence()
+    var permissionFrames = PermissionFrameEvidence()
 
-    private func noteScreenFrame(_ frame: CapturedFrame) {
+    func noteScreenFrame(_ frame: CapturedFrame) {
         let received = Date()
         noteScreenFrame(at: received)
-        permissionFrames.record(seq: frame.seq, captured: frame.captured ?? frame.ts, received: received)
+        if frame.cropRegion == nil {
+            permissionFrames.record(seq: frame.seq, captured: frame.captured ?? frame.ts, received: received)
+        }
     }
 
     /// Only for the permission UI. Task readiness keeps its existing checks.
@@ -1959,7 +1971,7 @@ public final class ClientSession {
         permissionFrames.recent(now: clock.now(), date: Date(), connected: connection.isOpen && brainVerified,
                                 capturing: config.captureEnabled && capturing && capturer?.stopped == false,
                                 stopped: stopped, held: framesHeld != nil, bound: !config.isPrivate || capturer?.bound != nil,
-                                frame: history.latest, seq: lastFrameSeq, display: latest?.display.id,
+                                frame: history.latest, seq: history.latest?.seq ?? lastFrameSeq, display: latest?.display.id,
                                 foreground: config.linkedDisplays?.foreground,
                                 linkedReady: linkedCapture.map { !$0.paused && !$0.stream.stopped } ?? false)
     }
@@ -2221,8 +2233,9 @@ public final class ClientSession {
         case EventType.axQuery:
             if let q = try? env.payload(AXQuery.self) { answerAX(q) }
         case EventType.frameRequest:
-            if !stopped, !closed, framesHeld == nil, let req = try? env.payload(FrameRequest.self) {
-                capturer?.requestInspectSnapshot(maxEdge: req.max_edge)
+            if !stopped, !closed, framesHeld == nil, config.linkedDisplays == nil,
+               let req = try? env.payload(FrameRequest.self) {
+                capturer?.requestInspectSnapshot(maxEdge: req.max_edge, region: req.region)
             }
         case EventType.liveState:
             if let l = try? env.payload(LiveState.self) {
@@ -2354,6 +2367,9 @@ public final class ClientSession {
                         if stardiveSamplingActive { capturer?.noteStarDiveBoundary() }
                     }
                 } else {
+                    if t.final == true, stardiveSamplingActive {
+                        capturer?.endStarDiveVerification()
+                    }
                     overlay?.model.say(t.text)
                 }
                 events.liveTranscript(t)
@@ -2425,6 +2441,7 @@ public final class ClientSession {
                     }
                 }
                 if e.code == "insert" || e.code == "bad_event" { insertPending = false }  // that Insert will not come down
+                capturer?.endStarDiveVerification()
                 // A plain line that fits; the app puts the whole reason in the answer card.
                 if overlay?.model.confirm == nil {
                     overlay?.model.showError(CompanionNotice.error(code: e.code, message: e.message).short)
@@ -2862,6 +2879,15 @@ public final class ClientSession {
         return entries[index].effectiveTs
     }
 
+    private static func liveNoScreenChange(since seq: UInt32, history: FrameHistory) -> Bool {
+        let entries = history.entries
+        guard let first = entries.firstIndex(where: { $0.seq == seq }) else { return false }
+        for index in entries.indices.dropFirst(first + 1) {
+            guard let rect = entries[index].changedRect, rect.isEmpty else { return false }
+        }
+        return true
+    }
+
     private static func liveTargetsUnchanged(_ command: Command, since seq: UInt32,
                                              mapping: Mapping, history: FrameHistory, afterMove: Bool) -> Bool {
         guard let point = command.point else { return false }
@@ -3053,12 +3079,19 @@ public final class ClientSession {
                 }
             }
         } else { windowCheck = nil }
+        let captureAlive = history.latest.map { clock.ms(since: $0.effectiveTs) <= history.staleMs } ?? false
         let needsView = command.isMutating || command.point != nil || command.isShow
         if let selected = config.linkedDisplays, needsView {
             guard let original, let seq = cmd.frame_seq, original == latest, framesHeld == nil,
                   original.display.id == selected.foreground, (cmd.target?.display).map({ $0 == selected.foreground }) ?? true,
                   inventory() == selected.layout, linkedCapture != nil, invalidThrough.map({ seq > $0 }) ?? true,
-                  let verified = verifiedTime(seq), clock.ms(since: verified) <= history.staleMs else {
+                  let verified = verifiedTime(seq),
+                  seedActions
+                      ? clock.ms(since: verified) <= history.staleMs
+                      : (clock.ms(since: verified) <= history.staleMs
+                          || (captureAlive && (command.point != nil
+                              ? Self.liveTargetsUnchanged(command, since: seq, mapping: original, history: history, afterMove: false)
+                              : Self.liveNoScreenChange(since: seq, history: history)))) else {
                 finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
                 return
             }
@@ -3099,28 +3132,43 @@ public final class ClientSession {
             }
             folder = entry
         } else { folder = nil; scoped = nil }
+        let requireSharedSurfaceGuard: Bool
+        let afterClickMaxAgeMs: Double = seedActions ? 5000 : 15_000
         if let prior = cmd.after_click {
             guard case .type = command, seedActions || directReview, backend.mode == .background,
                   prior == reports.command, framesHeld == nil, let original, original.display == latest?.display,
                   let seq = cmd.frame_seq, invalidThrough.map({ seq > $0 }) ?? true,
                   let base = history.entries.first(where: { $0.seq == seq }),
-                  clock.ms(since: base.effectiveTs) <= history.staleMs else {
+                  seedActions
+                      ? clock.ms(since: base.effectiveTs) <= history.staleMs
+                      : (clock.ms(since: base.effectiveTs) <= history.staleMs
+                          || (captureAlive && clock.ms(since: base.effectiveTs) <= afterClickMaxAgeMs)) else {
                 finish(cmd, ExecOutcome(ok: false, error: "focus_unverified", via: "none"))
                 return
             }
-            frameDeadline = base.effectiveTs + history.staleMs / 1000
+            requireSharedSurfaceGuard = true
+            frameDeadline = seedActions ? (base.effectiveTs + history.staleMs / 1000) : nil
         } else if directPixels, let point = command.point {
             guard let seq = cmd.frame_seq, let original, original == latest,
                   framesHeld == nil, invalidThrough.map({ seq > $0 }) ?? true,
                   cmd.target.map({ $0.x == Double(point.x) && $0.y == Double(point.y) &&
                       ($0.display == nil || $0.display == original.display.id) }) ?? true,
-                  let verified = verifiedTime(seq), clock.ms(since: verified) <= history.staleMs else {
+                  let verified = verifiedTime(seq),
+                  seedActions
+                      ? clock.ms(since: verified) <= history.staleMs
+                      : (clock.ms(since: verified) <= history.staleMs
+                          || (captureAlive && Self.liveTargetsUnchanged(command, since: seq, mapping: original, history: history, afterMove: false))) else {
                 finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
                 return
             }
-            frameDeadline = verified + history.staleMs / 1000
+            requireSharedSurfaceGuard = true
+            frameDeadline = seedActions ? (verified + history.staleMs / 1000) : nil
         } else {
+            requireSharedSurfaceGuard = false
             frameDeadline = nil
+        }
+        if command.isMutating && stardiveSamplingActive {
+            capturer?.endStarDiveVerification()
         }
         if command.element != nil {
             runElement(cmd, command, backend: backend, ticket: ticket)
@@ -3369,7 +3417,7 @@ public final class ClientSession {
             )
             // Keep patch freshness enabled after confirmation: cmd.frame_seq is the fresh post-approval
             // frame, so pre-pause caret blinks are unaffected while mouseMove->mouseDown hover hijacks are caught.
-            let validatePatch = checkPatch || (frameDeadline != nil && directPixels)
+            let validatePatch = checkPatch || (requireSharedSurfaceGuard && directPixels)
             var checkedSeq: UInt32?
             func patchIsCurrent(afterMove: Bool = false) -> Bool {
                 guard validatePatch else { return true }
@@ -3453,9 +3501,9 @@ public final class ClientSession {
                self.inventory() != selected.layout || self.surfaceEpoch != surface {
                 self.finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
                 out = ExecOutcome(ok: false, error: "stale_target", via: "none")
-            } else if let frameDeadline, let mapping, cmd.frame_seq != nil,
+            } else if requireSharedSurfaceGuard, let mapping, cmd.frame_seq != nil,
                !self.displayStillShared(mapping.display) ||
-                self.surfaceEpoch != surface || (!wasApproved && self.clock.now() > frameDeadline) {
+                self.surfaceEpoch != surface || (!wasApproved && frameDeadline.map({ self.clock.now() > $0 }) == true) {
                 self.finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
                 out = ExecOutcome(ok: false, error: "stale_target", via: "none")
             } else if !wasApproved, (reviewClick || reviewFocusKey), axOutcome.isFailure, failClosedOnAXFailure {
@@ -3557,6 +3605,7 @@ public final class ClientSession {
                 } else {
                     out = backend.execute(command, mapping: mapping, directPixels: directPixels,
                                       commandID: liveID, afterClick: cmd.after_click,
+                                      afterClickMaxAgeMs: afterClickMaxAgeMs,
                                       folder: folder, reviewedProcess: owner, singleWindow: windowCheck,
                                       frameRecipient: frameRecipient,
                                       preDispatchCheck: preDispatchCheck)
@@ -3669,13 +3718,15 @@ public final class ClientSession {
         if out.ok, out.observed["open"] == "app" {
             publishState(force: true)
         }
-        let realAction = out.ok && out.via != "noop" && out.via != "overlay" && out.via != "none"
+        let posted = out.ok || out.postedAt != nil
+        let realAction = posted && out.via != "noop" && out.via != "overlay" && out.via != "none"
         let needsReplanFrame = !out.ok && out.via == "none"
             && (out.error == "stale_target" || out.error == "stale_context")
         if stardiveSamplingActive {
             let after: Double? = realAction ? (out.postedAt ?? clock.now())
                 : (needsReplanFrame ? clock.now() : nil)
-            capturer?.noteStarDiveBoundary(after: after, allowUnchanged: realAction || needsReplanFrame)
+            capturer?.noteStarDiveBoundary(after: after, allowUnchanged: realAction || needsReplanFrame,
+                                           armVerification: realAction)
         } else if needsDirectReview(cmd), realAction || needsReplanFrame {
             let after = realAction ? (out.postedAt ?? clock.now()) : clock.now()
             capturer?.noteStarDiveBoundary(after: after, allowUnchanged: true, allowOutsideStarDive: true)
@@ -4063,6 +4114,7 @@ public final class ClientSession {
         screenDirectory = nil
         directoryHint = nil
         executor.cancel()
+        capturer?.endStarDiveVerification()
         let released: [String]
         if let releaseHandle {
             // `.killAll` already transferred held state to `emergencyReleaseQueue`,

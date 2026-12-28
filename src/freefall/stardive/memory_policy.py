@@ -12,6 +12,7 @@ from contextlib import suppress
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
+import re
 import sqlite3
 from typing import Any
 
@@ -34,6 +35,13 @@ def _unlink_corrupt_sqlite_files(disk_path: Path) -> None:
         with suppress(OSError):
             if candidate.exists() and not candidate.is_symlink():
                 _while_shared(candidate.unlink)
+
+
+def clear_legacy_store(directory: Path) -> None:
+    """Only on explicit clear, remove the pre-rename database and its sidecars."""
+    legacy = directory / _PRE_STARDIVE_DB_FILENAME
+    if legacy.exists() and not legacy.is_symlink():
+        _unlink_corrupt_sqlite_files(legacy)
 
 
 def open_managed_cold_store(
@@ -228,6 +236,13 @@ def attach_managed_store(
                 disk_max_step = int(new_store.max_logical_step(context._prefix) or 0)
         if disk_max_step > 0:
             context._step_counter += disk_max_step
+            # Keep the current voice task's cutoff and action receipts in the
+            # same step space as the rebased steering notes and failures.
+            if getattr(context, "voice_floor", None) is not None:
+                context.voice_floor += disk_max_step
+            for idx, line in enumerate(context._live_actions):
+                if match := re.match(r"^\[step (\d+)\]", line):
+                    context._live_actions[idx] = f"[step {int(match[1]) + disk_max_step}]" + line[match.end() :]
             if getattr(context, "_header_step", 0) > 0:
                 context._header_step += disk_max_step
             if context._primary_goal is not None:
