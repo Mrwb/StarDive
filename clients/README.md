@@ -45,6 +45,18 @@ does not tell you which actions already ran. Check before repeating a task.
 
 ## Linux client
 
+From the repository root, use Cargo to build the client and print local help.
+Cargo may download dependencies on the first build. The help command exits
+before connecting to the brain or starting screen capture.
+
+```sh
+cargo run --locked --manifest-path clients/Cargo.toml -p freefall-linux --bin stardive-linux -- --help
+```
+
+For Wayland capture, add `--features pipewire` before the `--` separator.
+The [AppImage build](#building-a-linux-appimage) enables this by default.
+The `--fake` flag simulates the desktop. A `--text` task still needs a running brain.
+
 Linux Background mode acts on accessibility elements. If the first
 captured frame has no usable elements, the client says so. The capture
 succeeded, and controls can still appear in later frames.
