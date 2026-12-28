@@ -3,6 +3,11 @@ const {chromium}=require("playwright");
 const fs=require("node:fs"),path=require("node:path"),assert=require("node:assert/strict");
 const evidence=path.resolve(process.argv[2]);
 const assets=path.resolve(__dirname,"../ui");
+const windows=JSON.parse(fs.readFileSync(path.resolve(__dirname,"../src-tauri/tauri.conf.json"),"utf8")).app.windows;
+const main=windows.find(w=>w.label==="main");
+assert.deepEqual([main.title,main.width,main.height],["StarDive",862,622]);
+for(const flag of ["decorations","minimizable","maximizable","closable","resizable"])assert.equal(main[flag],true);
+for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,false);
 (async()=>{
  const browser=await chromium.launch({channel:process.platform==="win32"?"msedge":"chrome",headless:true});
  try {
@@ -63,6 +68,14 @@ const assets=path.resolve(__dirname,"../ui");
       if(req.op==="speaker"){
         if(req.action==="remove")window.savedSpeaker=false;
         return {saved:window.savedSpeaker??true};
+      }
+      if(req.op==="mic_profile"){
+        const profiles=window.profiles??={};
+        const data=profiles[req.micProfile]??={sensitivity_mode:"auto",calibrated:false};
+        if(req.action==="set-mode")data.sensitivity_mode=req.mode;
+        if(req.action==="delete")Object.assign(data,{sensitivity_mode:"auto",calibrated:false});
+        if(req.action==="calibrate")Object.assign(data,{calibrated:true,snr_db:16.4});
+        return {...data};
       }
       if(req.op==="voice_profile"){
         const state=window.owner??={enrolled:false,enabled:false,broken:false,migrated:false};
@@ -359,53 +372,50 @@ const assets=path.resolve(__dirname,"../ui");
   assert.equal(await page.textContent("#accountBannerAction"),"立即登录");
   assert.equal(await page.locator("#balanceRefresh").evaluate(el=>el.hidden),true);
   assert.equal(await page.isVisible("#login"),true);
-  // Local and cloud transcription share the same interaction mode selector.
+  // Official edition hides local ASR, speech mode/language pickers, and local TTS output.
   await page.click("#tabs button:last-child");
+  await page.waitForSelector('#micMode [data-mode="auto"][aria-pressed="true"]');
+  await page.click('#micMode [data-mode="nearfield"]');
+  await page.waitForSelector('#micMode [data-mode="nearfield"][aria-pressed="true"]');
   await page.selectOption("#micDevice","test-a");
+  await page.waitForSelector('#micMode [data-mode="auto"][aria-pressed="true"]');
+  await page.waitForSelector("#micCalibrate:enabled");
+  assert.equal(await page.locator("#micCalibrate").evaluate(b=>getComputedStyle(b).color!==getComputedStyle(b).backgroundColor),true);
+  assert.equal(await page.evaluate(()=>micRequests),0);
   assert.equal(await page.locator("#micDevice option").count(),2);
   assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).micDevice),"test-a");
   await page.selectOption("#micDevice","");
+  await page.waitForSelector('#micMode [data-mode="nearfield"][aria-pressed="true"]');
+  await page.click('#micMode [data-mode="auto"]');
+  await page.waitForSelector('#micMode [data-mode="auto"][aria-pressed="true"]');
   assert.equal(await page.isVisible("#speechService"),false);
-  assert.deepEqual(await page.locator("#speech option").evaluateAll(els=>els.map(e=>e.value)),["raixis"]);
+  assert.equal(await page.isVisible("#speechModeRow"),false);
+  assert.equal(await page.isVisible("#localAsr"),false);
+  assert.equal(await page.isVisible("#languageRow"),false);
+  assert.equal(await page.isVisible("#voiceOutputSection"),false);
+  assert.equal(await page.evaluate(()=>calls.includes("asr_model")),false);
   await snap("voice-official");
-  // A prior choice of on-device transcription must survive the upgrade.
-  await page.evaluate(()=>localStorage.prefs=JSON.stringify({...JSON.parse(localStorage.prefs),speech:"local"}));
-  await page.reload();
-  await page.click('[data-page="1"]');
-  await page.click("#tabs button:last-child");
-  assert.equal(await page.inputValue("#speech"),"local");
-  const speechOptions=await page.locator("#speech option").evaluateAll(els=>els.map(e=>e.value));
-  assert.deepEqual(speechOptions,["local","whisper-local","raixis"]);
-  await page.selectOption("#speech","whisper-local");
-  assert.match(await page.innerText("#speechHint"),/127\.0\.0\.1:8178/);
-  await page.selectOption("#speechLanguage","zh");
-  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).speechLanguage),"zh");
-  assert.equal(await page.isDisabled("#speechMode"),true);
-  await page.selectOption("#speech","local");
-  assert.equal(await page.inputValue("#asrModel"),"sensevoice:small");
-  for(const model of ["qwen3-asr:0.6b","qwen3-asr:1.7b"]){
-    await page.selectOption("#asrModel",model);
-    await page.waitForSelector("#asrInstall:visible");
-    assert.notEqual(await page.evaluate(()=>window.downloaded),model);
-    await page.click("#asrInstall");
-    await page.waitForFunction(()=>document.querySelector("#asrStatus").textContent.includes("已安装"));
-    await page.selectOption("#speechMode","live");
-    assert.equal(await page.isVisible("#gatewayVoice"),true);
-    assert.match(await page.innerText("#liveDisclosure"),/仅将转写文字/);
-    assert.deepEqual(await page.evaluate(()=>{const p=JSON.parse(localStorage.prefs);return [p.provider,p.speech,p.asrModel]}),["raixis","local-live",model]);
-    await snap(model.endsWith("0.6b")?"qwen-small":"qwen-large");
-    await page.selectOption("#speechMode","single");
-    assert.equal(await page.isVisible("#gatewayVoice"),false);
-  }
-  await page.selectOption("#speech","raixis");
-  assert.equal(await page.isVisible("#asrModel"),false);
-  await page.selectOption("#speechMode","live");
-  assert.match(await page.innerText("#speechHint"),/按句/);
+  // Cancelling while access is pending must also release a late microphone track.
+  await page.evaluate(()=>{
+    window.oldMic=navigator.mediaDevices.getUserMedia;
+    navigator.mediaDevices.getUserMedia=()=>new Promise(resolve=>window.resolveCalMic=resolve);
+  });
+  await page.click("#micCalibrate");
+  await page.waitForFunction(()=>!!window.resolveCalMic);
+  await page.click("#micCancel");
+  await page.evaluate(()=>{
+    resolveCalMic({getTracks:()=>[{stop(){window.calStopped=true;}}]});
+    navigator.mediaDevices.getUserMedia=oldMic;
+  });
+  await page.waitForFunction(()=>window.calStopped);
+  assert.equal(await page.isEnabled("#micDevice"),true);
+  assert.equal(await page.isVisible("#micCancel"),false);
+  assert.match(await page.innerText("#liveKind"),/按句/);
   await page.evaluate(()=>window.account={signed:true,name:"示例账号",credits:123,debt:0,realtime:true});
   await page.click("#tabs button:first-child");
   await page.click("#whoami");
   await page.click("#tabs button:last-child");
-  assert.match(await page.innerText("#speechHint"),/实时音视频/);
+  assert.match(await page.innerText("#liveKind"),/实时音视频/);
   assert.match(await page.innerText("#liveDisclosure"),/按时长计费/);
   await snap("voice-hosted");
   await page.evaluate(()=>window.account.qwenRealtime=true);
@@ -439,7 +449,15 @@ const assets=path.resolve(__dirname,"../ui");
   await page.selectOption("#speaker","session");
   assert.match(await page.innerText("#speakerHint"),/通话结束即清除/);
   await snap("speaker-session");
-  // Unified personalVoice is visible in BOTH live and single modes (no duplicate 6s setup).
+  await page.evaluate(()=>{window.modelReady=false;window.finishModel=null;});
+  await page.click("#tabs button:first-child");
+  await page.click("#tabs button:last-child");
+  await page.click("#sessionModel",{timeout:4000});
+  await page.waitForFunction(()=>!!window.finishModel);
+  await page.evaluate(()=>window.finishModel());
+  await page.waitForSelector("#sessionModel",{state:"hidden"});
+  assert.equal(await page.evaluate(()=>owner.enrolled),false);
+  assert.equal(await page.inputValue("#speaker"),"session");
   assert.equal(await page.isVisible("#personalVoice"),true);
   assert.equal(await page.locator("#speakerSetup").count(),0);
   await page.selectOption("#speaker","saved");
@@ -448,23 +466,8 @@ const assets=path.resolve(__dirname,"../ui");
   assert.equal(await page.inputValue("#speaker"),"session");
   assert.equal(await page.locator("#gatewaySpeak").count(),0);
   assert.equal(await page.locator("#realtime").count(),0);
-  assert.deepEqual(await page.evaluate(()=>{const p=JSON.parse(localStorage.prefs);return [p.provider,p.speech]}),["raixis","raixis-live"]);
+  assert.deepEqual(await page.evaluate(()=>{const p=JSON.parse(localStorage.prefs);return [p.provider,p.speech,p.read,p.speechLanguage,p.overlayVisible]}),["raixis","raixis-live",false,"",false]);
   await snap("gateway-voice");
-  assert.equal(await page.isChecked("#read"),false);
-  assert.equal(await page.isDisabled("#previewVoice"),true);
-  assert.deepEqual(await page.locator("#voiceName option").allTextContents(),["系统默认","本机声音 A","本机声音 B"]);
-  await page.check("#read");
-  await page.selectOption("#voiceName","two");
-  await page.locator("#voiceRate").press("ArrowRight");
-  assert.equal(await page.innerText("#rateValue"),"1.1×");
-  await page.click("#previewVoice");
-  await page.keyboard.press("Escape");
-  assert.deepEqual(await page.evaluate(()=>samples),[["two",1.1],"cancel"]);
-  assert.deepEqual(await page.evaluate(()=>{const p=JSON.parse(localStorage.prefs);return [p.read,p.voiceName,p.voiceRate]}),[true,"two",1.1]);
-  await page.locator("#replyHint").scrollIntoViewIfNeeded();
-  await snap("spoken-replies");
-  await page.uncheck("#read");
-  assert.equal(await page.isDisabled("#voiceRate"),true);
   await page.evaluate(()=>{
     window.opened=window.closedCount=0;
     Object.defineProperty(navigator,"mediaDevices",{value:{getUserMedia:async()=>{
@@ -479,9 +482,7 @@ const assets=path.resolve(__dirname,"../ui");
     };
   });
   assert.equal(await page.isVisible("#personalVoice"),true);
-  await page.selectOption("#speech","local");
-  await page.selectOption("#speechMode","single");
-  assert.equal(await page.isVisible("#personalVoice"),true);
+  await page.click("#personalVoice summary");
   await page.click("#voiceRecord");
   await page.waitForSelector("#voiceWizardModal[open]");
   await page.click("#vwStart");
@@ -499,7 +500,7 @@ const assets=path.resolve(__dirname,"../ui");
   await page.click("#vwStart");
   assert.equal(await page.isChecked("#ownerOnly"),true);
   assert.equal(await page.inputValue("#speaker"),"saved");
-  assert.equal(await page.evaluate(()=>Number(sessionStorage.prepareCount)),2,"no new download after the initial failure and retry");
+  assert.equal(await page.evaluate(()=>Number(sessionStorage.prepareCount)),3,"saved enrollment reuses the model downloaded for session lock");
   await snap("voice-profile");
   await page.click("#voiceRecord");
   await page.click("#vwCancel");
@@ -535,13 +536,13 @@ const assets=path.resolve(__dirname,"../ui");
   await page.click("#voiceDelete");
   await page.waitForFunction(()=>!owner.enrolled);
   assert.equal(await page.inputValue("#speaker"),"off");
-  // Legacy prefs (ark / deepseek / seed) auto-migrate cleanly to raixis / raixis-live on reload.
+  // Legacy prefs (ark / local-live / read / overlayVisible / speechLanguage) auto-converge on reload.
   await page.evaluate(()=>{
-    localStorage.prefs=JSON.stringify({...JSON.parse(localStorage.prefs),provider:"ark",speech:"seed"});
+    localStorage.prefs=JSON.stringify({...JSON.parse(localStorage.prefs),provider:"ark",speech:"local-live",read:true,overlayVisible:true,speechLanguage:"zh"});
   });
   await page.reload();
   await page.click('[data-jump="2"]');
-  assert.deepEqual(await page.evaluate(()=>{const p=JSON.parse(localStorage.prefs);return [p.provider,p.speech]}),["raixis","raixis-live"]);
+  assert.deepEqual(await page.evaluate(()=>{const p=JSON.parse(localStorage.prefs);return [p.provider,p.speech,p.read,p.overlayVisible,p.speechLanguage]}),["raixis","raixis-live",false,false,""]);
   assert.equal(await page.isVisible("#raixisPanel"),true);
   await page.click('[data-page="0"]');
   await page.click("#tabs button:last-child");
@@ -601,8 +602,15 @@ const assets=path.resolve(__dirname,"../ui");
   assert.deepEqual(await page.evaluate(()=>window.shortcutCalls),["LeftShift+Z"]);
   assert.equal(await page.innerText("#voiceShortcutCap"),"左 Shift + Z");
   await page.setViewportSize({width:750,height:550});
+  assert.deepEqual(await page.locator("nav button").allTextContents(),["通用与快捷键","账号与语音","隐私与安全","关于"]);
+  await page.click("#sideFeedback");
+  assert.equal(await page.evaluate(()=>document.activeElement.id),"feedbackHeading");
+  assert.equal(await page.isVisible("#officialFeedbackCard"),true);
+  assert.equal(await page.isVisible("#open"),false);
   for(const i of [0,1,2,3]){
     await page.click('[data-page="'+i+'"]');
+    assert.equal(await page.isVisible("#stop"),i===0||i===2);
+    assert.equal(await page.locator('nav [aria-current="page"]').getAttribute("data-page"),String(i));
     const buttons=page.locator("#tabs button");
     for(let j=0;j<Math.max(1,await buttons.count());j++){
       if(await buttons.count())await buttons.nth(j).click();
@@ -610,25 +618,15 @@ const assets=path.resolve(__dirname,"../ui");
     }
   }
   await page.click('[data-page="2"]');
-  assert.equal(await page.isChecked("#overlayVisible"),false);
-  await page.check("#overlayVisible");
-  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).overlayVisible),true);
-  assert.equal(await page.evaluate(()=>window.overlayCalls.at(-1)),true);
-  await page.uncheck("#overlayVisible");
-  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).overlayVisible),false);
-  assert.equal(await page.evaluate(()=>window.overlayCalls.at(-1)),false);
+  assert.equal(await page.isVisible("#overlayVisibleSection"),false);
+  assert.equal(await page.isVisible("#appNotesSection"),false);
+  assert.equal(await page.evaluate(()=>calls.includes("notes")),false);
+  assert.equal(await page.evaluate(()=>window.overlayCalls.every(v=>v===false)),true);
   await page.waitForSelector("#memoryOn:enabled");
   assert.equal(await page.isChecked("#memoryOn"),true);
   await page.uncheck("#memoryOn");
   await page.click('[data-page="0"]');
   await page.click('[data-page="2"]');
-  assert.equal(await page.isChecked("#overlayVisible"),false);
-  await page.check("#overlayVisible");
-  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).overlayVisible),true);
-  assert.equal(await page.evaluate(()=>window.overlayCalls.at(-1)),true);
-  await page.uncheck("#overlayVisible");
-  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).overlayVisible),false);
-  assert.equal(await page.evaluate(()=>window.overlayCalls.at(-1)),false);
   await page.waitForSelector("#memoryOn:enabled");
   assert.equal(await page.isChecked("#memoryOn"),false);
   await page.check("#memoryOn");
@@ -637,9 +635,6 @@ const assets=path.resolve(__dirname,"../ui");
   assert.match(await page.innerText("#memoryList"),/<b>示例<\/b>/);
   assert.equal(await page.locator("#memoryList b").count(),0);
   assert.doesNotMatch(await page.evaluate(()=>JSON.stringify(localStorage)),/测试任务|默认用中文回复/);
-  await page.selectOption("#noteApp","Sample");
-  await page.fill("#noteText","只在这个应用里生效");
-  await page.click("#noteAdd");
   await page.locator("#memoryOn").scrollIntoViewIfNeeded();
   await snap("memory");
   await page.click('#memoryList button[aria-label="编辑这条偏好"]');
@@ -664,20 +659,15 @@ const assets=path.resolve(__dirname,"../ui");
   await page.click("#memoryClear");
   await page.click("#memoryClear");
   assert.match(await page.innerText("#memoryList"),/还没有/);
-  assert.match(await page.innerText("#noteList"),/只在这个应用/);
-  await page.click('#noteList button[aria-label="编辑这条备注"]');
-  await page.fill("#noteList .inlineEdit","只在这个应用里改过一次");
-  await page.press("#noteList .inlineEdit","Enter");
-  assert.match(await page.innerText("#noteList"),/只在这个应用里改过一次/);
-  await page.click('#noteList button[aria-label="删除这条备注"]');
-  await page.click('#noteList button[aria-label="删除这条备注"]');
-  assert.equal(await page.innerText("#noteList"),"");
   await page.uncheck("#memoryOn");
   await page.fill("#memoryText","尚未添加");
   await page.click('[data-page="0"]');
   assert.equal(await page.inputValue("#memoryText"),"");
   await page.click('[data-page="3"]');
   assert.equal(await page.textContent("#appVersion"),"0.0.25");
+  assert.equal(await page.isVisible("#runtimeStackInfo"),false);
+  assert.equal(await page.isVisible("#officialLicenseSection"),true);
+  assert.equal(await page.isVisible("#ossLicenseSection"),false);
   assert.equal(await page.isVisible("#openWeChatQr"),true);
   assert.equal(await page.isVisible("#officialFeedbackCard"),true);
   assert.equal(await page.isVisible("#ossFeedbackCard"),false);
@@ -757,7 +747,61 @@ const assets=path.resolve(__dirname,"../ui");
   await snap("source-local");
   await page.click('[data-page="2"]');
   assert.equal(await page.isVisible("#memoryPanel"),false);
+  assert.equal(await page.isVisible("#overlayVisibleSection"),true);
+  assert.equal(await page.isVisible("#appNotesSection"),true);
+  await page.check("#overlayVisible");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage["prefs-oss"]).overlayVisible),true);
+  await page.uncheck("#overlayVisible");
+  await page.selectOption("#noteApp","Sample");
+  await page.fill("#noteText","只在这个应用里生效");
+  await page.click("#noteAdd");
+  assert.match(await page.innerText("#noteList"),/只在这个应用/);
+  await page.click('#noteList button[aria-label="编辑这条备注"]');
+  await page.fill("#noteList .inlineEdit","只在这个应用里改过一次");
+  await page.press("#noteList .inlineEdit","Enter");
+  assert.match(await page.innerText("#noteList"),/只在这个应用里改过一次/);
+  await page.click('#noteList button[aria-label="删除这条备注"]');
+  await page.click('#noteList button[aria-label="删除这条备注"]');
+  assert.equal(await page.innerText("#noteList"),"");
   await page.click('[data-page="1"]');
+  // Open-source edition retains local ASR, Whisper, speech language, and spoken replies.
+  await page.click("#tabs button:last-child");
+  assert.equal(await page.isVisible("#speechService"),true);
+  assert.equal(await page.isVisible("#voiceOutputSection"),true);
+  assert.equal(await page.inputValue("#micDevice"),"");
+  assert.equal(await page.inputValue("#idlePause"),"5");
+  assert.equal(await page.inputValue("#speechLanguage"),"");
+  assert.equal(await page.isChecked("#voiceLocal"),false);
+  assert.equal(await page.isChecked("#read"),false);
+  assert.equal(await page.inputValue("#voiceName"),"");
+  assert.equal(await page.inputValue("#speech"),"sensevoice:small");
+  assert.equal(await page.isVisible("#gatewayVoice"),false);
+  await page.check("#voiceLocal");
+  assert.match(await page.innerText("#whisperHint"),/优先使用/);
+  await page.selectOption("#speech","");
+  assert.match(await page.innerText("#whisperHint"),/127\.0\.0\.1:8178/);
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage["prefs-oss"]).speech),"whisper-local");
+  await page.selectOption("#speechLanguage","zh");
+  await page.uncheck("#voiceLocal");
+  assert.equal(await page.inputValue("#speech"),"sensevoice:small");
+  await page.locator("#speechModels button").first().click();
+  await page.waitForFunction(()=>document.querySelector("#asrStatus").textContent.includes("已安装"));
+  assert.equal(await page.inputValue("#speech"),"qwen3-asr:0.6b");
+  assert.equal(await page.isDisabled("#speechLanguage"),true);
+  await page.selectOption("#speech","sensevoice:small");
+  await page.locator("article").evaluate(el=>el.scrollTop=0);
+  await snap("voice-oss");
+  const viewport=page.viewportSize();
+  await page.setViewportSize({width:900,height:1800});
+  await page.locator("#voicePreferences").screenshot({path:path.join(evidence,"voice-oss-full.png")});
+  await page.setViewportSize(viewport);
+  await page.check("#read");
+  await page.selectOption("#voiceName","two");
+  await page.click("#previewVoice");
+  await page.keyboard.press("Escape");
+  assert.deepEqual(await page.evaluate(()=>samples),[["two",1],"cancel"]);
+  await page.uncheck("#read");
+  await page.click("#tabs button:first-child");
   // OpenAI-compatible supports keyless verification once Base URL is configured.
   await page.click('[data-provider="openai-compatible"]');
   assert.equal(await page.isDisabled("#keyVerify"),true);
@@ -787,8 +831,8 @@ const assets=path.resolve(__dirname,"../ui");
     await page.fill("#providerKey","unsaved");
     await page.click("#tabs button:last-child");
     assert.equal(await page.inputValue("#providerKey"),"");
-    assert.equal(await page.isDisabled("#speechMode"),true);
-    assert.equal(await page.inputValue("#speech"),"local");
+    assert.equal(await page.isVisible("#gatewayVoice"),false);
+    assert.equal(await page.inputValue("#speech"),"sensevoice:small");
     await page.click("#tabs button:first-child");
   }
   assert.equal(await page.evaluate(()=>document.querySelector("article").scrollWidth<=document.querySelector("article").clientWidth),true);
@@ -805,6 +849,9 @@ const assets=path.resolve(__dirname,"../ui");
   assert.equal(await page.isVisible("#raixisPanel"),true);
   assert.equal(await page.evaluate(()=>calls.includes("whoami")),true);
   await page.click('[data-page="3"]');
+  assert.equal(await page.isVisible("#runtimeStackInfo"),true);
+  assert.equal(await page.isVisible("#officialLicenseSection"),false);
+  assert.equal(await page.isVisible("#ossLicenseSection"),true);
   assert.equal(await page.isVisible("#openWeChatQr"),false);
   assert.equal(await page.isVisible("#officialFeedbackCard"),false);
   assert.equal(await page.isVisible("#ossFeedbackCard"),true);
@@ -817,6 +864,32 @@ const assets=path.resolve(__dirname,"../ui");
   await security();
   assert.equal(await page.isChecked("#confirmRisky"),false);
   assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).confirmRisky),true);
+  await page.click("#sideFeedback");
+  assert.equal(await page.isVisible("#ossFeedbackCard"),true);
+  assert.deepEqual(await page.locator("nav button").allTextContents(),["通用与快捷键","模型与语音","隐私与安全","高级与关于"]);
+  await page.evaluate(()=>localStorage["prefs-oss"]=JSON.stringify({provider:"raixis"}));
+  await page.reload();
+  await page.click('[data-jump="3"]');
+  assert.equal(await page.locator("#speech option:checked").textContent(),"云端");
+  await page.waitForSelector('#micMode [data-mode="auto"][aria-pressed="true"]');
+  await page.setViewportSize({width:900,height:1900});
+  await page.locator("#voicePreferences").screenshot({path:path.join(evidence,"voice-cloud-defaults.png")});
+  await page.setViewportSize(viewport);
+  assert.equal(await page.isChecked("#voiceLocal"),false);
+  await page.evaluate(()=>localStorage["prefs-oss"]=JSON.stringify({provider:"raixis",speech:"local-live",asrModel:"qwen3-asr:1.7b"}));
+  await page.reload();
+  await page.click('[data-jump="3"]');
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage["prefs-oss"]).speech),"local");
+  assert.equal(await page.inputValue("#speech"),"qwen3-asr:1.7b");
+  assert.equal(await page.isDisabled("#useLive"),true);
+  await page.selectOption("#speech","");
+  assert.equal(await page.isEnabled("#useLive"),true);
+  await page.check("#useLive");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage["prefs-oss"]).speech),"raixis-live");
+  await page.check("#voiceLocal");
+  assert.equal(await page.isChecked("#useLive"),false);
+  assert.equal(await page.isDisabled("#useLive"),true);
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage["prefs-oss"]).speech),"whisper-local");
   await page.evaluate(()=>localStorage.edition="official");
   await page.reload();
   await security();
@@ -943,10 +1016,43 @@ const assets=path.resolve(__dirname,"../ui");
   await page.evaluate(()=>{window.account={signed:true,name:"示例账号",credits:123,debt:0,realtime:true,qwenRealtime:true};});
   await page.click('[data-page="1"]');
   await page.click("#whoami");
-  await page.waitForFunction(()=>document.querySelector("#speechHint").textContent.includes("千问"));
+  await page.waitForFunction(()=>document.querySelector("#liveKind").textContent.includes("千问"));
+  await page.setViewportSize({width:main.width,height:main.height});
   for(const [group,tab,name] of [[0,0,"general"],[0,1,"shortcuts"],[1,0,"models"],[1,1,"voice"],[2,0,"privacy"],[2,1,"safety"],[3,0,"about"],[4,0,"history"]]){
-    await page.click('[data-page="'+group+'"]');
+    if(group===4)await page.click("#showHistory");
+    else await page.click('[data-page="'+group+'"]');
     if(tab)await page.click("#tabs button:last-child");
+    if(group===0&&tab)assert.equal(await page.isVisible("#open"),true);
+    if(group===1&&tab){
+      assert.equal((await page.locator("aside").boundingBox()).width,217);
+      assert.equal((await page.locator("#tabs").boundingBox()).width,248);
+      // Mac Theme.Palette's default paper variant, checked after the CSS cascade.
+      const samples=[
+        ["#settings","backgroundColor","#ffffff","#16181d"],
+        ["aside","backgroundColor","#f5f6f8","#1e2128"],
+        ["nav .active","backgroundColor","#ffffff","#2b303b"],
+        ["nav .active svg","color","#0055d4","#6ba6ff"],
+        ["h1","color","#111318","#f5f6fa"],
+        ["#tabs","backgroundColor","#e8ebf1","#12141a"],
+        ["#tabs .active","backgroundColor","#ffffff","#2b303b"],
+        ["#voicePreferences .voiceCard","backgroundColor","#f5f6f8","#1e2128"],
+        ["#voicePreferences .voiceCard","borderTopColor","#e7e9ee","#2a2e38"],
+        ["#micDevice","backgroundColor","#ffffff","#2b303b"],
+        ["#micDevice","borderTopColor","#d2d6df","#3d4352"],
+        ["#micGuide","color","#525866","#b4bac6"],
+        ["#micMode","backgroundColor","#e8ebf1","#12141a"],
+        ["#pace","accentColor","#0066ff","#0d62e6"],
+      ];
+      for(const colorScheme of ["dark","light"]){
+        await page.emulateMedia({colorScheme});
+        const colors=await page.evaluate(rows=>rows.map(([selector,key])=>{
+          const rgb=getComputedStyle(document.querySelector(selector))[key];
+          return "#"+rgb.match(/[0-9]+/g).map(n=>Number(n).toString(16).padStart(2,"0")).join("");
+        }),samples);
+        assert.deepEqual(colors,samples.map(row=>row[colorScheme==="dark"?3:2]),colorScheme+" paper palette");
+        if(colorScheme==="dark")await snap("page-voice-dark");
+      }
+    }
     if(group===2&&!tab)await page.waitForSelector("#memoryOn:enabled");
     if(group===3)await page.waitForSelector("#feedbackQrStatus:not(:empty)");
     if(group===4){
@@ -966,11 +1072,13 @@ const assets=path.resolve(__dirname,"../ui");
     await snap("page-"+name);
     const extra=await page.evaluate(()=>{const a=document.querySelector("article");return a.scrollHeight-a.clientHeight;});
     if(extra>0){
-      await page.setViewportSize({width:900,height:650+extra+12});
+      await page.setViewportSize({width:main.width,height:main.height+extra+12});
       await snap("full-"+name);
-      await page.setViewportSize({width:900,height:650});
+      await page.setViewportSize({width:main.width,height:main.height});
     }
   }
+  await page.click("#historyBack");
+  assert.equal(await page.textContent("h1"),"关于");
   assert.deepEqual(errors,[]);
  }finally{await browser.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});
