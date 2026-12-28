@@ -3793,6 +3793,10 @@ impl<T: Transport> Client<T> {
             .inspect(|_| self.note_posted_buttons(&events))?;
         if matches!(&line, Line::Click { .. } | Line::Double { .. })
             && let Some((sx, sy)) = events.iter().find_map(|e| match e {
+                // Windows targets the pixel containing the mapped point, including on displays left of zero.
+                plan::PlannedEvent::MouseMove { x, y } if self.cfg.platform.as_deref() == Some("windows") => {
+                    Some((x.floor() as i64, y.floor() as i64))
+                }
                 plan::PlannedEvent::MouseMove { x, y } => Some((x.round() as i64, y.round() as i64)),
                 _ => None,
             })

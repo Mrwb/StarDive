@@ -98,6 +98,29 @@ fn button(title: &str, rect: [i64; 4], enabled: bool) -> AxNode {
 }
 
 #[test]
+fn windows_click_receipt_uses_the_pixel_containing_the_mapped_point() {
+    for (line, point, planned) in [
+        ("click 10 20", ["10", "20"], "mouse_move 10.5 20.5"),
+        ("double 1279 799", ["1279", "799"], "mouse_move 1279.5 799.5"),
+    ] {
+        let (mut c, mut brain, h) = platform_session(Mode::Drive, false, Some("windows"));
+        assert!(c.capture_once().unwrap());
+        brain.expect("media");
+        brain.expect(ev::FRAME_META);
+        let results = command(
+            &mut brain,
+            &mut c,
+            json!([{"cmd_id": "c1", "line": line, "frame_seq": 1}]),
+        );
+        assert_eq!(results[0]["ok"], true, "{results:?}");
+        assert_eq!(h.posted.borrow()[0].1.to_string(), planned);
+        let observed = &results[0]["observed"];
+        assert_eq!(observed["screen_x"], point[0]);
+        assert_eq!(observed["screen_y"], point[1]);
+    }
+}
+
+#[test]
 fn frames_say_they_were_captured_after_the_inputs_before_them() {
     // The brain's settle counts a frame captured after a command's `at` as
     // showing that command, even when the frame beats the acknowledgement.
