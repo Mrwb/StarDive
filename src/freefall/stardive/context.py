@@ -2503,10 +2503,6 @@ class ContextManager:
         """Current monotonic state revision for this context scope."""
         return self.store.state_revision(self._prefix)
 
-    def _vfs_scrubber(self) -> Callable[[str], str]:
-        # One snapshot per request, shared by its path, query, content and snippets.
-        return batch_redactor()
-
     def vfs_list(self, *, max_entries: int = 32) -> dict[str, Any]:
         if not self._persistence_enabled or self._hydration_error:
             return {"ok": False, "error": "memory_disabled", "files": []}
@@ -2514,7 +2510,6 @@ class ContextManager:
             prefix=self._prefix,
             max_entries=max_entries,
             max_age_s=self.store.ttl_seconds,
-            scrub=self._vfs_scrubber(),
         )
         return {"ok": True, "files": files, "state_revision": self.store.state_revision(self._prefix)}
 
@@ -2534,7 +2529,6 @@ class ContextManager:
             start_line=start_line,
             max_lines=max_lines,
             max_chars=max_chars,
-            scrub=self._vfs_scrubber(),
         )
 
     def vfs_search(
@@ -2553,7 +2547,6 @@ class ContextManager:
             path=path,
             max_matches=max_matches,
             max_snippet_chars=max_snippet_chars,
-            scrub=self._vfs_scrubber(),
         )
 
     def vfs_patch(
@@ -2575,7 +2568,6 @@ class ContextManager:
             expected_revision=expected_revision,
             create_if_missing=create_if_missing,
             redact=True,
-            scrub=self._vfs_scrubber(),
         )
         if res.get("ok") and not res.get("unchanged"):
             self._durable_rev += 1

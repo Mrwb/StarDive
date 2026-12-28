@@ -571,11 +571,6 @@ class _LiveContext(ContextManager):
         # keys are cached. The disk writer still performs its own fresh pass.
         return batch_redactor(proxy_snapshot=self._proxy_snapshot)
 
-    def _vfs_scrubber(self) -> Callable[[str], str]:
-        if self.store.path == ":memory:":
-            return self._memory_scrubber()
-        return super()._vfs_scrubber()
-
     def _can_write_store(self, generation: int | None) -> bool:
         if generation is not None and generation != self._rev:
             return False
@@ -879,18 +874,21 @@ class _LiveContext(ContextManager):
             if op.fut.done() or not op.allowed():
                 op.resolve_error("memory_disabled")
                 return
-            if self.store.path == ":memory:":
-                # Keep RAM access on the owner loop. Only proxy discovery
-                # needs a background thread. Recheck after that await.
+            ram = self.store.path == ":memory:"
+            if ram and op.is_write:
+                # Keep RAM mutations on the owner loop so migration and
+                # revoke cannot race them. Recheck after proxy discovery.
                 await op.prepare_ram()
                 if op.fut.done() or not op.allowed():
                     op.resolve_error("memory_disabled")
                     return
                 result, notes = op.execute()
-            elif queued:
+            elif queued and not ram:
                 result, notes = await self._submit_disk(op.execute)
             else:
-                # No writer owns an executor before the agent starts.
+                # RAM searches can scan many lines and redact many matches.
+                # They are read-only, with the same generation check below.
+                # Before start there is no private disk worker, either.
                 result, notes = await asyncio.to_thread(op.execute)
             if not op.allowed():
                 op.resolve_error("memory_disabled")
@@ -5907,7 +5905,7 @@ class QwenDirectLiveAgent:
                     expected_revision=cmd.args.get("expected_revision"),
                     create_if_missing=bool(cmd.args.get("create_if_missing", False)),
                     redact=True,
-                    scrub=self.context._vfs_scrubber(),
+                    scrub=self.context._memory_scrubber() if self.context.store.path == ":memory:" else None,
                 )
                 refreshed: str | None = None
                 if patch_res.get("ok") and not patch_res.get("unchanged") and patch_res.get("path") == "vfs/notes.md":

@@ -461,3 +461,60 @@ def test_memory_upgrade_during_proxy_discovery_cannot_patch_the_new_store(tmp_pa
             await agent.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("method", ["list", "read", "search"])
+def test_ram_read_processing_yields_to_input_and_discards_retired_store(tmp_path, method):
+    from freefall.config import Config
+    from freefall.server.session import Session
+    from test_lane_c_readonly_and_memory import _new_hosted_agent, _RecordingWS
+
+    async def run():
+        ws = _RecordingWS()
+        session = ws.session = Session(Config(data_dir=str(tmp_path), stt="none"), ws)
+        session.owner, session.platform = True, "macos"
+        agent = session.live = _new_hosted_agent(session)
+        await agent.start()
+        ctx = agent.context
+        assert ctx.store.path == ":memory:"
+        ctx.store.write_file(ctx._prefix + "vfs/ready.md", "needle")
+        hold, entered, release = blocker()
+        main = threading.current_thread()
+        loop = asyncio.get_running_loop()
+        seen = []
+
+        def fetch():
+            if method == "read":
+                info = ctx.vfs_read("ready.md")
+            elif method == "list":
+                info = ctx.vfs_list()
+            else:
+                info = ctx.vfs_search("needle")
+            assert info["ok"]
+            seen.append(threading.current_thread())
+            if seen[-1] is main:
+                loop.call_soon(entered.set)
+            else:
+                hold()
+            return info
+
+        task = asyncio.create_task(agent._run_vfs_op(fetch, is_write=False, generation=None))
+        try:
+            async with asyncio.timeout(5):
+                await entered.wait()
+                assert len(seen) == 1 and seen[0] is not main
+                assert not task.done()
+                ctx.revoke_all(writer_active=True, disable_disk=True)
+                ctx.enable_persistence()
+                release.set()
+                assert await task == {"ok": False, "error": "memory_disabled"}
+                await ctx.writes.join()
+                assert ctx._disk_executor is None
+                assert not ctx._pending_vfs_futures
+                assert not agent.stats["write_failures"]
+        finally:
+            release.set()
+            await asyncio.gather(task, return_exceptions=True)
+            await agent.close()
+
+    asyncio.run(run())
