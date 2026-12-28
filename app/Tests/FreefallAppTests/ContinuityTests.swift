@@ -103,6 +103,69 @@ struct ContinuityTests {
         #expect(state.draft.isEmpty)
     }
 
+    @Test(arguments: ["shortcut", "explicit", "sameText", "otherProblem", "liveReply", "emptyDraft"])
+    func stopDuringAppChoiceOnlyRetiresTheOriginalPrompt(_ scenario: String) throws {
+        let state = onboardingState()
+        state.quietSessions = true
+        state.onboarded = true
+        state.tasks = []
+        state.captureMode = .app
+        state.privateApp = ""
+        state.status = .connecting
+        let island = IslandSession(state: state)
+        state.showSettings = { _ in island.send(.dismiss) }
+        state.draft = "查看标签"
+        island.submit()
+        try #require(state.awaitingTargetRequest != nil)
+        let prompt = try #require(state.answer)
+        let ticket = state.awaitingTargetTicket
+        #expect(!state.hasActiveTask && !state.canStop)
+
+        state.draft = "稍后处理"
+        if scenario == "emptyDraft" { state.draft = "" }
+        if scenario == "sameText" { state.showProblem(prompt, pane: .privacy) }
+        if scenario == "otherProblem" { state.showProblem("检查设置", pane: .voice) }
+        if scenario == "liveReply" {
+            state.live = true
+            state.showAnswer("新回复")
+        }
+        let latest = state.answer
+        let revision = state.answerRevision
+        if scenario == "explicit" { island.send(.stop) }
+        else { island.stopTaskFromShortcut() }
+        #expect(state.awaitingTargetRequest == nil && state.pendingText.isEmpty)
+        if ["sameText", "otherProblem", "liveReply"].contains(scenario) {
+            #expect(state.answer == latest && state.answerRevision == revision)
+        } else {
+            #expect(state.answer == nil && !state.answerIsProblem)
+        }
+        #expect(state.live == (scenario == "liveReply"))
+        state.live = false
+        state.expireAwaitingTarget(ticket)
+        state.privateApp = "Notes"
+        #expect(state.pendingText.isEmpty && state.draft == (scenario == "emptyDraft" ? "" : "稍后处理"))
+    }
+
+    @Test func closingThePromptKeepsNormalSelectionAndTaskStop() throws {
+        let state = onboardingState()
+        state.quietSessions = true
+        state.onboarded = true
+        state.tasks = []
+        state.captureMode = .app
+        state.privateApp = ""
+        state.status = .connecting
+        state.showSettings = { _ in }
+        let island = IslandSession(state: state)
+        state.draft = "查看标签"
+        island.submit()
+        island.send(.dismiss)
+        try #require(state.awaitingTargetRequest != nil)
+        state.privateApp = "Notes"
+        try #require(state.pendingText.map(\.text) == ["查看标签"])
+        island.stopTaskFromShortcut()
+        #expect(state.pendingText.isEmpty && state.awaitingTargetRequest == nil)
+    }
+
     @Test func switchingToFullScreenRestoresDraftInsteadOfAutoRunning() {
         let state = onboardingState()
         state.quietSessions = true

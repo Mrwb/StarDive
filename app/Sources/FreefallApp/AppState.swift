@@ -1344,6 +1344,7 @@ final class AppState: ObservableObject {
     /// automatically resumed once `privateApp` is chosen (expires after 60 s).
     @Published var awaitingTargetRequest: PendingText?
     private(set) var awaitingTargetTicket = UUID()
+    private var targetNoticeRevision: UInt64?
     /// Most recent failed or unsent user request in the current scope, for one-click retry.
     @Published var lastFailedRequest: String?
     private var userInitiatedStop = false
@@ -1364,10 +1365,19 @@ final class AppState: ObservableObject {
         guard let pending = awaitingTargetRequest else { return false }
         awaitingTargetTicket = UUID()
         awaitingTargetRequest = nil
+        targetNoticeRevision = nil
         defer { editedWhileChoosingTarget = false }
         guard restoreDraft, !editedWhileChoosingTarget, canRestoreDraft, !pending.replay else { return false }
         draft = pending.originalDraft ?? pending.text
         return true
+    }
+
+    // A newer answer or problem can replace the prompt while the picker is open.
+    func cancelTargetRequest() {
+        guard awaitingTargetRequest != nil else { return }
+        let notice = targetNoticeRevision
+        clearAwaitingTarget()
+        if answerIsProblem && notice == answerRevision { dismissProblemNotice() }
     }
 
     func expireAwaitingTarget(_ ticket: UUID) {
@@ -2514,6 +2524,7 @@ final class AppState: ObservableObject {
         configureLiveCapabilities(&cfg)
         cfg.confirmCountdown = confirmationWait
         cfg.pointerTolerance = pointerTolerance
+        cfg.takeoverCooldownSeconds = 0.45
         cfg.drawingsVisible = drawingsVisible
         overlay.drawing.setVisibleToModel(drawingsVisible)
         cfg.speakLive = liveVoice
@@ -3104,6 +3115,7 @@ final class AppState: ObservableObject {
                 tr("请先选择要共享的应用，选定后将自动继续当前指令。", "Choose an app to share first. Your request will continue automatically once selected."),
                 pane: .privacy
             )
+            targetNoticeRevision = answerRevision
             showSettings(.privacy)
             return
         }
@@ -3262,7 +3274,7 @@ final class AppState: ObservableObject {
 
     func stop() {
         userInitiatedStop = true
-        clearAwaitingTarget()
+        cancelTargetRequest()
         lastFailedRequest = nil
         cancelCaptureInput(keepingLive: true)
         if live || session?.hasDrainingLive == true {
@@ -4028,7 +4040,10 @@ final class AppState: ObservableObject {
 
     @MainActor func selectMicrophoneProfile() {
         let device = resolvedMicrophone
-        micCalibration.select(micUid: device?.uid ?? "default", deviceName: device?.name ?? "")
+        let uid = device?.uid ?? "default"
+        let name = device?.name ?? ""
+        micCalibration.select(micUid: uid, deviceName: name)
+        speakerProfile.select(micUid: uid, deviceName: name)
     }
 
     /// The saved microphone when it is connected; nil = system default.

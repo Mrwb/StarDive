@@ -302,6 +302,16 @@ final class IslandSession: ObservableObject {
         refresh()
     }
 
+    func stopTaskFromShortcut() {
+        guard state.onboarded else { return }
+        if state.hasActiveTask || state.listening {
+            send(.stop)
+        } else {
+            // No task was sent. Cancel just the local request, keeping the mic state.
+            state.cancelTargetRequest()
+        }
+    }
+
     func send(_ input: IslandInput) {
         if input == .endSpeech && (!state.onboarded || state.pendingDecision != nil) {
             state.discardListening()

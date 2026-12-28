@@ -98,6 +98,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         try? FileManager.default.createDirectory(at: UpdateController.profile, withIntermediateDirectories: true)
         SecureFieldMask.manualStateFile = UpdateController.profile.appendingPathComponent("manual-accessibility.json")
         SecureFieldMask.restoreAfterCrash()
+        PeriodSubstitutionGuard.shared.recoverIfNeeded()
         let u = UpdateController(state: state)
         u.changed = { [weak self] in self?.refreshUpdateItem() }
         state.openUpdate = { [weak self, weak u] in
@@ -403,11 +404,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var taskNeedsTap = false
         var taskProblem: String?
         let taskAction: () -> Void = { [weak self] in
-            guard let self else { return }
-            guard self.state.onboarded else { return }
-            if self.state.hasActiveTask || self.state.listening {
-                self.island.send(.stop)
-            }
+            self?.island.stopTaskFromShortcut()
         }
         if let task = c.taskToggle {
             let others = legacyOthers + [c.voiceToggle].compactMap { $0 }
