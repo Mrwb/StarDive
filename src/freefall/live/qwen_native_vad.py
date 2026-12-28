@@ -135,6 +135,7 @@ class NativeVoiceTurn:
     idle_abort_event: asyncio.Event = field(default_factory=asyncio.Event)
     tx_task: asyncio.Task[None] | None = None
     session_task: asyncio.Task[None] | None = None
+    frame_reverted: bool = False
 
     def authorized(self) -> bool:
         return self.permit is not None and self.permit.can_dispatch_action(*self.key)
@@ -476,7 +477,9 @@ class QwenNativeVadDuplex:
             return
         if frame.seq <= c.last_frame_seq:
             return
-        if c.raw_frame is not None and frame.jpeg == c.raw_frame.jpeg:
+        # A return to the sent pixels supersedes a pending update, unless the view changes again.
+        c.frame_reverted = c.raw_frame is not None and frame.jpeg == c.raw_frame.jpeg
+        if c.frame_reverted:
             return
         had_pending = c.pending_frame is not None
         c.pending_frame = frame
@@ -1174,7 +1177,7 @@ class QwenNativeVadDuplex:
                         c.pending_frame = None
                         if cand is None or not self._can_upload_turn(c, frame=cand):
                             continue
-                        if cand.seq <= c.last_frame_seq:
+                        if cand.seq <= c.last_frame_seq or c.frame_reverted:
                             continue
                         if c.raw_frame is not None and cand.jpeg == c.raw_frame.jpeg:
                             continue
@@ -1184,7 +1187,12 @@ class QwenNativeVadDuplex:
                         ):
                             continue
                         scaled = await self._encode_frame_for_wire(cand)
-                        if scaled is not None and self._can_upload_turn(c, frame=cand) and cand.seq > c.last_frame_seq:
+                        if (
+                            scaled is not None
+                            and self._can_upload_turn(c, frame=cand)
+                            and cand.seq > c.last_frame_seq
+                            and not c.frame_reverted
+                        ):
                             if await adapter.push_native_vad_image(scaled):
                                 c.raw_frame = cand
                                 c.scaled_frame = scaled
