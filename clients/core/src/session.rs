@@ -1281,6 +1281,7 @@ impl<T: Transport> Client<T> {
             tile_rgb_diff_ratio: tile.as_ref().map(|t| t.rgb_change_ratio),
             diff_tiles: tile.as_ref().map(|t| t.diff_tiles.clone()),
             diff_tile_overflow: tile.as_ref().map(|t| t.diff_tile_overflow),
+            crop_region: None,
         };
         if let Err(err) = self.send_frame_meta(&meta) {
             self.invalidate_private_frames();
