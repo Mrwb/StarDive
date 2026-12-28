@@ -3228,6 +3228,10 @@ class QwenDirectLiveAgent:
         inbox = getattr(self.s, "display_inbox", None)
         if inbox is None or raw_frame.meta.get("display") != inbox.foreground:
             return None, None
+        # Speech may arrive before a transcript identifies any reference
+        # displays. Use the active frame until we have a display request.
+        if display_request is None:
+            return None, None
         refs = [
             f for f in inbox.candidates(self.s.clock.now(), request=display_request) if self.s.frame_hold(f) is None
         ]

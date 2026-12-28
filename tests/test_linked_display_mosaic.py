@@ -174,6 +174,74 @@ class _MosaicFakeWS:
             s.resolve(item["cmd_id"], {"ok": True, "at": 2.0, "observed": {"via": "hid-events"}})
 
 
+def _linked_screen(s):
+    s.platform = "macos"
+    s.capture_mode = "screen"
+    s.capabilities.update({"screen.segments.v1", "live.shared-displays"})
+    s.displays = {
+        1: {"id": 1, "width_pt": 800, "height_pt": 500, "scale": 1, "origin": [0, 0]},
+        2: {"id": 2, "width_pt": 640, "height_pt": 400, "scale": 1, "origin": [800, 0]},
+    }
+    s.display_inbox = DisplayInbox(list(s.displays.values()))
+    _push_segment(s, display=1, seq=1, source_seq=1, priority=2, width=800, height=500)
+    _push_segment(s, display=2, seq=2, source_seq=1, priority=3, width=640, height=400)
+
+
+@pytest.mark.parametrize("source", ["untranscribed", "transcribed", "typed"])
+def test_linked_audio_without_local_text_keeps_only_the_active_frame(source):
+    async def run():
+        holder: list[Session | None] = [None]
+        ws = _MosaicFakeWS(holder)
+        s = Session(Config(stt="none"), ws)
+        holder[0] = s
+        adapter = _MosaicStubAdapter(["done ok\n"])
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, db_path=":memory:")
+        await agent.start()
+        try:
+            _linked_screen(s)
+            raw = s.ring.newest()
+            if source == "typed":
+                await agent._run_utterance(None, "看看细节", text_input=True)
+            else:
+                transcript = "看看细节" if source == "transcribed" else ""
+                await agent._run_utterance(bytes(6400), "", local_transcript=transcript)
+            expected = source != "untranscribed"
+            assert adapter.seen_frames == [(1000 if expected else 800, 500)]
+            assert ("[多屏视图]" in adapter.seen_texts[0]) == expected
+            frame = agent.context._window_turns[-1].frame
+            assert frame is not None and frame.src_width == 800
+            assert (frame.seq, frame.frame_ts) == (raw.seq, raw.t)
+            assert not ws.sent_cmds and agent.stats["hires_requests"] == 0
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_native_vad_inspect_without_a_transcript_reuses_the_same_active_frame(monkeypatch):
+    from test_qwen_native_vad import VOICE, _native_live, _NativeVadPeer, _RecordingClient, _until
+
+    async def run():
+        client = _RecordingClient("frozen")
+        monkeypatch.setattr(client, "frame", lambda _: _linked_screen(client.session))
+        peer = _NativeVadPeer(vad_replies=[{"reply": "inspect\n"}], manual_replies=["done ok\n"])
+        async with _native_live(monkeypatch, [peer], client=client) as (agent, _, mic, dial):
+            raw = client.session.ring.newest()
+            await mic.feed(12, VOICE)
+            await _until(lambda: agent.turn is not None and agent.turn.done())
+            await agent.turn
+            assert not client.commands and dial.call_count == 1
+            assert not any(e["type"] == "frame.request" for e in client.all_events)
+            assert sum(e["type"] == "input_image_buffer.append" for e in peer.sent) == 2
+            assert len(agent.context._window_turns) == 2
+            for turn in agent.context._window_turns:
+                assert turn.frame is not None and turn.frame.src_width == 800
+                assert (turn.frame.seq, turn.frame.frame_ts) == (raw.seq, raw.t)
+                assert "[多屏视图]" not in turn.user_text
+
+    asyncio.run(run())
+
+
 def test_mosaic_halts_subsequent_typing_after_readonly_thumbnail_and_excludes_refs_from_history():
     """P0-1 + P0-3 + Missed #2 + Missed #3: thumbnail hit stops follow-up type/key, history stays active-only."""
 
