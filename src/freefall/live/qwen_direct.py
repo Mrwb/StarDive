@@ -2985,7 +2985,9 @@ class QwenDirectLiveAgent:
             epoch=self._interrupt_seq,
             readonly_mode=True if (effective_readonly or any(dec.wire_readonly_mode for dec in ro_decisions)) else None,
             sensitive_intent=True if (not effective_readonly and is_sensitive_intent(cleaned)) else None,
-            confirm_handoff=True if self.s.direct_live_client else None,
+            confirm_handoff=True
+            if (self.s.direct_live_client or getattr(self.s, "windows_dialogue_confirm_client", False))
+            else None,
         )
         step.target_valid = lambda: (
             self._turn_block_reason(turn_authority) is None and (intent.kind != "open" or self._target_valid())
@@ -3289,9 +3291,10 @@ class QwenDirectLiveAgent:
 
     async def _ask_confirmation(self, summary: str, *, text_input: bool) -> None:
         # Neither the spoken question nor a previous list of choices is authority.
-        # Keep non-Mac clients on their existing presentation contract.
+        # macOS and Windows both use voice-only Dialogue Consent; other clients keep
+        # their fallback presentation contract.
         question = summary.strip()
-        if resolve_platform(getattr(self.s, "platform", None)) == "macos":
+        if resolve_platform(getattr(self.s, "platform", None)) in {"macos", "windows"}:
             if not question.endswith(("?", "？")):
                 question = question.rstrip("。.") + "。确定要继续吗？"
         else:
@@ -3662,8 +3665,8 @@ class QwenDirectLiveAgent:
         norm_ink = "ink.norm1000" in getattr(self.s, "capabilities", ())
         if cmd.verb == "clear":
             self._streaming_ink_active = False
-            cleared = await self.s.emit("ink.draw", shape="clear", params={})
-            return norm_ink or self.s.platform != "windows" or cleared is True
+            await self.s.emit("ink.draw", shape="clear", params={})
+            return True
         if self.s.frame_hold(frame) is not None:
             return False
         args = cmd.args
@@ -3675,37 +3678,26 @@ class QwenDirectLiveAgent:
             return round(x * frame.width / 1000), round(y * frame.height / 1000)
 
         async def emit(shape: str, **params: Any) -> bool:
-            if getattr(self.s, "platform", None) == "windows" and not norm_ink:
-                if explicit_color:
-                    params["color"] = explicit_color
+            color = explicit_color or ("#2563eb" if shape == "text" else "#ef4444")
+            if norm_ink:
+                wire_ts = self._frame_wire_ts(frame, frame.t if frame_ts is None else frame_ts)
+                wire_params = dict(params)
                 if shape == "text" and (preview or self._ink_preview is not None):
-                    # A named drawing replaces just this line's previous preview.
-                    params["id"] = f"live-{self._ink_line}"
-                if not self.s.desktop or not await self.s.desktop.show(self.s, Command(shape, params, ""), frame):
-                    return False
+                    wire_params["id"] = f"live-{self._ink_line}"
+                ink_kwargs: dict[str, Any] = {
+                    "shape": shape,
+                    "params": wire_params,
+                    "frame_seq": frame.seq,
+                    "coord_space": "norm_1000",
+                    "epoch": self._interrupt_seq,
+                    "color": color,
+                    "ttl_ms": 8000,
+                }
+                if wire_ts is not None:
+                    ink_kwargs["frame_ts"] = wire_ts
+                await self.s.emit("ink.draw", **ink_kwargs)
             else:
-                color = explicit_color or ("#2563eb" if shape == "text" else "#ef4444")
-                if norm_ink:
-                    wire_ts = self._frame_wire_ts(frame, frame.t if frame_ts is None else frame_ts)
-                    wire_params = dict(params)
-                    if shape == "text" and (preview or self._ink_preview is not None):
-                        wire_params["id"] = f"live-{self._ink_line}"
-                    ink_kwargs: dict[str, Any] = {
-                        "shape": shape,
-                        "params": wire_params,
-                        "frame_seq": frame.seq,
-                        "coord_space": "norm_1000",
-                        "epoch": self._interrupt_seq,
-                        "color": color,
-                        "ttl_ms": 8000,
-                    }
-                    if wire_ts is not None:
-                        ink_kwargs["frame_ts"] = wire_ts
-                    await self.s.emit("ink.draw", **ink_kwargs)
-                else:
-                    await self.s.emit(
-                        "ink.draw", shape=shape, params=params, frame_seq=frame.seq, color=color, ttl_ms=8000
-                    )
+                await self.s.emit("ink.draw", shape=shape, params=params, frame_seq=frame.seq, color=color, ttl_ms=8000)
             if preview or cmd.verb == "draw_ink":
                 self._streaming_ink_active = True
             self.stats["draws_emitted"] += 1
@@ -7331,7 +7323,14 @@ class QwenDirectLiveAgent:
                 epoch=self._interrupt_seq,
                 readonly_mode=ro_decision.wire_readonly_mode,
                 sensitive_intent=True if sensitive_intent and not readonly else None,
-                confirm_handoff=True if (confirm_token is None and self.s.direct_live_client) else None,
+                confirm_handoff=(
+                    True
+                    if (
+                        confirm_token is None
+                        and (self.s.direct_live_client or getattr(self.s, "windows_dialogue_confirm_client", False))
+                    )
+                    else None
+                ),
                 confirm_token=confirm_token,
             )
             if authority is not None or cmd.verb == "open" or self._opened or mosaic_versions:

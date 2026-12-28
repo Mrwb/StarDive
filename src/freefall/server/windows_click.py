@@ -59,7 +59,7 @@ def windows_private_click_session(session: Session) -> bool:
         session.private_click_negotiated
         and not session.local
         and session.owner
-        and session.desktop
+        and bool(getattr(session, "owner_proof", None))
         and session.platform == "windows"
         and session.mode == "background"
         and session.private_capture
@@ -312,7 +312,7 @@ async def verify_private_click(
     """Verify an unbroken single-window background frame chain without Win32 foreground reads."""
     if not private_click_candidate(session, step, cmd, frame, gate, item):
         return None
-    live, desktop, target_app = session.live, session.desktop, session.target_app
+    live, target_app = session.live, session.target_app
     latest = session.ring.newest()
     if latest is None:
         return None
@@ -320,7 +320,6 @@ async def verify_private_click(
     def authorized() -> bool:
         return (
             session.live is live
-            and session.desktop is desktop
             and session.target_app == target_app
             and private_click_candidate(session, step, cmd, frame, gate, item)
         )
@@ -544,12 +543,11 @@ async def verify_bound_type(session: Session, step: LiveStep, cmd: Command, gate
     if not isinstance(field, WindowsField) or gate is None or cmd.verb != "type":
         return None
     source = step.source
-    live, desktop, target_app = session.live, session.desktop, session.target_app
+    live, target_app = session.live, session.target_app
 
     def ready() -> bool:
         return (
             session.live is live
-            and session.desktop is desktop
             and session.target_app == target_app
             and gate.ordinary_allow is cmd
             and _no_held_input(session, gate)
