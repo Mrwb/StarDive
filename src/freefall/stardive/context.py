@@ -1494,7 +1494,10 @@ class ColdMemoryStore:
         safe_line = redact_memory_text(line, scrub=scrub).strip()
         ts_now = time.time() if now is None else now
         rev_scope = _infer_scope_prefix(path) if scope is None else scope
-        with self._lock, self.db:
+        # Reserve the write before loading the previous ciphertext. A
+        # connection-local lock cannot stop a different writer from clearing
+        # or editing this file between the SELECT and the UPSERT.
+        with self._write_txn():
             row = self.db.execute("SELECT content, updated_at FROM files WHERE path = ?", (path,)).fetchone()
             existing = ""
             if row is not None and not self._is_expired(row[1], ts_now):
