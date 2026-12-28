@@ -5,7 +5,7 @@ import json
 from functools import partial
 from io import BytesIO
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import Mock
 
 from PIL import Image
 import pytest
@@ -14,7 +14,7 @@ from brain_host import as_brain_host
 
 from freefall.config import RAIXIS_STARDIVE, Config
 from freefall.live.qwen_direct import QwenDirectLiveAgent
-from freefall.server import windows_click, windows_ui
+from freefall.server import windows_click
 from freefall.server.dispatch import LiveStep, WireGate
 from freefall.server.session import HEADER, NoModel, Session
 
@@ -44,15 +44,29 @@ def _frame_jpeg(
 
 
 class _FakeSocket:
-    def __init__(self, session_ref, *, auto_ack=True):
+    def __init__(self, session_ref, *, auto_ack=True, auto_confirm=False):
         self._session_ref = session_ref
         self.auto_ack = auto_ack
+        self.auto_confirm = auto_confirm
         self.messages: list[dict] = []
         self.commands: list[dict] = []
+        self.confirm_requests: list[dict] = []
 
     async def send(self, raw: str) -> None:
         msg = json.loads(raw)
         self.messages.append(msg)
+        if msg["type"] == "confirm.request":
+            self.confirm_requests.append(msg["data"])
+            if self.auto_confirm:
+                await self._session_ref().receive(
+                    json.dumps(
+                        {
+                            "type": "confirm.reply",
+                            "data": {"confirm_id": msg["data"]["confirm_id"], "approved": True},
+                        }
+                    )
+                )
+            return
         if msg["type"] != "computer.commands":
             return
         for item in msg["data"]["cmds"]:
@@ -90,8 +104,6 @@ async def _make_session(
     ring_size: int = 8,
 ):
     as_brain_host(monkeypatch, platform or "windows")
-    monkeypatch.setattr(windows_ui, "attach", lambda s: desktop)
-    monkeypatch.setattr(windows_ui, "send", Mock())
     monkeypatch.setattr(
         windows_click,
         "foreground",
@@ -104,6 +116,7 @@ async def _make_session(
     session = Session(cfg, ws)
     session.clock = _FakeClock()
     session.owner = owner
+    session.owner_proof = "a" * 64 if desktop else None
     session.voice_session_id = "offline-voice"
     session.brain = partial(session.brain, model=NoModel())
 
@@ -349,8 +362,7 @@ def test_identical_jpegs_25_to_29_never_fall_back_on_missing_table_confirmation_
     async def run():
         confirmations = refusal != "delete_button_confirmations_off"
         s, ws = await _make_session(monkeypatch, confirmations=confirmations)
-        ask_ui = AsyncMock(return_value=True)
-        monkeypatch.setattr(windows_ui, "ask_ui", ask_ui)
+        ws.auto_confirm = True
         img = _frame_jpeg(badge=(10, 20, 30))
         els = (
             [{"n": 1, "role": "AXButton", "title": "Delete", "x": 90, "y": 75, "w": 140, "h": 40}]
@@ -382,7 +394,7 @@ def test_identical_jpegs_25_to_29_never_fall_back_on_missing_table_confirmation_
         )
         await s.live_act(["click 150 95"], step=step)
         if refusal in ("delete_button_confirmed", "sensitive_intent_icon_confirmed"):
-            ask_ui.assert_awaited_once()
+            assert len(ws.confirm_requests) == 1
         assert step.sent is False
         assert ws.commands == []
 
@@ -1148,7 +1160,7 @@ def test_high_risk_confirmed_or_held_click_is_rejected(monkeypatch, risk_case):
     async def run():
         confirmations = risk_case != "delete_button_confirmations_off"
         s, ws = await _make_session(monkeypatch, confirmations=confirmations)
-        monkeypatch.setattr(windows_ui, "ask_ui", AsyncMock(return_value=True))
+        ws.auto_confirm = True
         if risk_case.startswith("delete_button"):
             els = [{"n": 1, "role": "AXButton", "title": "Delete", "x": 90, "y": 75, "w": 140, "h": 40}]
         else:
@@ -1830,7 +1842,7 @@ def test_fresh_same_frame_and_non_eligible_commands_never_wait_for_rollover(monk
     async def run():
         caps = ["ax.elements"] if case == "legacy_client_at_rollover_age" else None
         s, ws = await _make_session(monkeypatch, capabilities=caps)
-        monkeypatch.setattr(windows_ui, "ask_ui", AsyncMock(return_value=True))
+        ws.auto_confirm = True
         els = (
             [{"n": 1, "role": "AXButton", "title": "Delete", "x": 90, "y": 75, "w": 140, "h": 40}]
             if case == "confirmed_delete_at_rollover_age"
