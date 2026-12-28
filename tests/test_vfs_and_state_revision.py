@@ -408,6 +408,17 @@ def test_vfs_cleanup_preserves_lines_and_applies_limits_after_filtering(raw, exp
         assert sanitize_vfs_untrusted_text(raw, limit=limit) == expected[:limit]
 
 
+def test_vfs_cleanup_keeps_character_checks_for_custom_strings():
+    class WrappedText(str):
+        def replace(self, *args, **kwargs):
+            return WrappedText(super().replace(*args, **kwargs))
+
+        def isprintable(self):
+            raise AssertionError("Only a plain str can use the bulk check")
+
+    assert sanitize_vfs_untrusted_text(WrappedText("one\r\ntwo\t三")) == "one\ntwo\t三"
+
+
 def test_untrusted_vfs_fence_blocks_zero_width_escape_and_wraps_snapshots():
     store = ColdMemoryStore(":memory:", encrypt=False)
     ctx = ContextManager(store=store, scope_key="workspace/fence")
