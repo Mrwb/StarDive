@@ -393,7 +393,8 @@
           "type": "array",
           "minItems": 4,
           "maxItems": 4,
-          "items": {"type": "number", "minimum": 0, "maximum": 1000},
+          "prefixItems": [{"type": "number", "minimum": 0, "exclusiveMaximum": 1000}, {"type": "number", "minimum": 0, "exclusiveMaximum": 1000},
+                          {"type": "number", "exclusiveMinimum": 0, "maximum": 1000}, {"type": "number", "exclusiveMinimum": 0, "maximum": 1000}],
           "description": "Exact [x, y, w, h] sub-region on the 0..1000 normalized grid of the shared display or target app actually captured for an on-demand native ROI frame (frame.inspect.region). Authoritative source of truth for remapping crop-local coordinates back to full-surface coordinates; omitted on full-surface frames."
         }
       },
@@ -764,7 +765,8 @@
           "type": "array",
           "minItems": 4,
           "maxItems": 4,
-          "items": {"type": "integer", "minimum": 0, "maximum": 1000},
+          "prefixItems": [{"type": "integer", "minimum": 0, "exclusiveMaximum": 1000}, {"type": "integer", "minimum": 0, "exclusiveMaximum": 1000},
+                          {"type": "integer", "exclusiveMinimum": 0, "maximum": 1000}, {"type": "integer", "exclusiveMinimum": 0, "maximum": 1000}],
           "description": "Optional [x, y, w, h] sub-region on the 0..1000 normalized grid of the shared display or target app for native physical-pixel ROI capture."
         }
       },

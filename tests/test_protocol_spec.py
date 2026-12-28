@@ -627,6 +627,17 @@ def test_live_transcript_after_reply_and_acting_flags_validate_against_spec():
         assert errors(env), f"expected schema error for {invalid!r}"
 
 
+@pytest.mark.parametrize("empty", [[1000, 0, 1, 1], [0, 1000, 1, 1], [0, 0, 0, 1], [0, 0, 1, 0]])
+def test_native_roi_must_start_inside_the_surface_and_have_area(empty):
+    assert errors(envelope("frame.request", {"max_edge": 1280, "region": empty}))
+    assert errors(envelope("media.frame.meta", {"seq": 1, "crop_region": empty}))
+
+
+def test_native_roi_preserves_last_unit_and_fractional_crop_bounds():
+    assert not errors(envelope("frame.request", {"max_edge": 1280, "region": [999, 999, 1, 1]}))
+    assert not errors(envelope("media.frame.meta", {"seq": 1, "crop_region": [999.5, 999.5, 0.5, 0.5]}))
+
+
 def test_frame_inspect_region_request_and_crop_region_meta_validate():
     assert "frame.inspect.region" in SPEC["x-capabilities"]
 
