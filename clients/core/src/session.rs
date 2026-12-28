@@ -259,7 +259,14 @@ struct PrivateChain {
     table_serial: u32,
 }
 
-type StateWireKey = (Vec<String>, Option<String>, Option<(i64, i64)>, Option<String>);
+type StateWireKey = (
+    Vec<String>,
+    Option<String>,
+    Option<String>,
+    Option<(i64, i64)>,
+    Option<String>,
+    Option<(String, String, Option<String>, Option<String>)>,
+);
 
 struct SentTable {
     name: String,
@@ -305,6 +312,7 @@ struct PendingDialogueConfirm {
     is_click: bool,
     is_focus_key: bool,
     is_return_submit: bool,
+    is_send_chord: bool,
     recipient: Option<TargetBinding>,
     recipient_supported: bool,
     snapshot: Option<ax_guard::AxTargetSnapshot>,
@@ -331,7 +339,7 @@ fn dialogue_verb_tag(line: &Line) -> &'static str {
 }
 
 /// True for non-acting commands (`wait`, `say`/`done`/`note`/`task`/`inspect`/`point`,
-/// `release all`, and overlay `draw`/`clear`/`copy`) that must NOT wipe an issued
+/// `release all`, and overlay draw/clear/copy annotations) that must NOT wipe an issued
 /// Dialogue Consent token (`dialogue_confirm`), matching macOS `ClientSession.pump()`.
 fn preserves_dialogue_confirm(line: &str) -> bool {
     if matches!(lines::parse(line), Ok(Line::Wait { .. } | Line::NoInput { .. }))
@@ -340,11 +348,26 @@ fn preserves_dialogue_confirm(line: &str) -> bool {
         return true;
     }
     let trimmed = line.trim();
-    if trimmed == "clear" {
+    if trimmed.eq_ignore_ascii_case("clear") {
         return true;
     }
-    let first = trimmed.split_whitespace().next().unwrap_or("");
-    matches!(first, "draw" | "copy")
+    let verb = trimmed
+        .split(|c: char| !(c.is_ascii_alphabetic() || c == '_'))
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    verb == "copy" || freefall_lines::draw::is_draw_verb(&freefall_lines::draw::alias(&verb))
+}
+
+fn normalize_focus_role(role: &str) -> String {
+    match role.trim() {
+        "Edit" => "field".into(),
+        "Document" => "document".into(),
+        "ComboBox" => "combobox".into(),
+        "Button" => "button".into(),
+        "Window" => "window".into(),
+        other => other.to_ascii_lowercase(),
+    }
 }
 
 fn points_within_px(a: Option<(f64, f64)>, b: Option<(f64, f64)>, max_px: f64) -> bool {
@@ -449,11 +472,15 @@ pub struct Client<T: Transport> {
     /// Bounded 512-entry per-session deduplication ring for `computer.commands`
     /// (`cmd_id`), matching macOS `SeenCommands.swift`.
     seen_cmd_ids: VecDeque<String>,
-    /// Most recent non-password accessibility focus metadata (5 s TTL, never password).
+    /// Most recent finished command ID (updated only after a command finishes).
+    last_finished_cmd_id: Option<String>,
+    /// `last_finished_cmd_id` at the time `last_ax_focus` was refreshed.
+    last_ax_focus_cmd_id: Option<String>,
+    /// Most recent non-password keyboard focus metadata (5 s TTL, never password).
     last_ax_focus: Option<(crate::protocol::AxFocus, Instant)>,
-    /// Most recent timestamp a high-risk dialog was observed (5 s TTL) so Gate 4
-    /// AX timeouts fail closed even on non-sensitive turns (`LocalAXGuard`).
-    last_high_risk_dialog: Option<Instant>,
+    /// Most recent `(owner, timestamp)` a high-risk dialog was observed (5 s TTL)
+    /// so Gate 4 AX timeouts fail closed on that process even on non-sensitive turns.
+    last_high_risk_dialog: Option<(Option<TargetBinding>, Instant)>,
 }
 
 impl<T: Transport> Client<T> {
@@ -523,6 +550,8 @@ impl<T: Transport> Client<T> {
             last_halt_at: None,
             brain_discard_audio: false,
             seen_cmd_ids: VecDeque::with_capacity(512),
+            last_finished_cmd_id: None,
+            last_ax_focus_cmd_id: None,
             last_ax_focus: None,
             last_high_risk_dialog: None,
         }
@@ -610,16 +639,71 @@ impl<T: Transport> Client<T> {
         let held = self.b.input.held();
         let probe_ptr = self.b.probe.pointer();
         let held_reason = self.frames_held.as_ref().map(|(why, _)| why.clone());
-        let prev_held = self.last_state_wire.as_ref().is_some_and(|k| k.3.is_some());
+        let prev_held = self.last_state_wire.as_ref().is_some_and(|k| k.4.is_some());
+        let frontmost_opt = self.b.probe.frontmost();
+        let frontmost = frontmost_opt.flatten();
+        // Refresh live keyboard focus once after each finished command (never before
+        // dispatch and never spamming UIA on mouse moves).
+        if self.frames_held.is_none()
+            && !self.stopped
+            && self.last_finished_cmd_id.is_some()
+            && self.last_finished_cmd_id != self.last_ax_focus_cmd_id
+        {
+            self.last_ax_focus_cmd_id = self.last_finished_cmd_id.clone();
+            let focus_out = self.b.ax.review_focused(self.binding());
+            if let Some(snap) = focus_out.snapshot() {
+                if ax_guard::is_high_risk_dialog_text(&snap.dialog) {
+                    self.last_high_risk_dialog = Some((self.binding().or(frontmost), Instant::now()));
+                } else if snap.dialog.is_empty() || ax_guard::is_backs_out(snap) {
+                    let owner = self.binding().or(frontmost);
+                    if self.last_high_risk_dialog.as_ref().is_some_and(|(o, _)| *o == owner) {
+                        self.last_high_risk_dialog = None;
+                    }
+                }
+                let focus_title = if !snap.title.is_empty() {
+                    snap.title.clone()
+                } else {
+                    snap.label.clone()
+                };
+                if !snap.role.is_empty() && !focus_title.is_empty() {
+                    self.last_ax_focus = Some((
+                        crate::protocol::AxFocus {
+                            role: normalize_focus_role(&snap.role),
+                            title: focus_title,
+                            context: (!snap.dialog.is_empty()).then(|| snap.dialog.clone()),
+                            after_cmd: self.last_finished_cmd_id.clone(),
+                        },
+                        Instant::now(),
+                    ));
+                } else {
+                    self.last_ax_focus = None;
+                }
+            } else {
+                self.last_ax_focus = None;
+            }
+        }
+        let ax_focus_key = if self.frames_held.is_none() {
+            self.last_ax_focus
+                .as_ref()
+                .filter(|(_, at)| at.elapsed() < Duration::from_secs(5))
+                .map(|(f, _)| (f.role.clone(), f.title.clone(), f.context.clone(), f.after_cmd.clone()))
+        } else {
+            None
+        };
+        let wire_bundle = self.resolve_frontmost_bundle(frontmost);
         if self.binding().is_some() {
-            let frontmost_opt = self.b.probe.frontmost();
-            if frontmost_opt.is_none() && probe_ptr.is_none() && held_reason.is_none() && !prev_held {
+            if frontmost_opt.is_none()
+                && probe_ptr.is_none()
+                && held_reason.is_none()
+                && !prev_held
+                && wire_bundle.is_none()
+                && ax_focus_key.is_none()
+            {
                 return Ok(());
             }
-            let frontmost = frontmost_opt.flatten();
             let wire_front = privacy::frontmost_for_wire(frontmost, &self.cfg.scope);
             let bucket = probe_ptr.map(|p| ((p.x / 50.0).round() as i64 * 50, (p.y / 50.0).round() as i64 * 50));
-            let key = (held.clone(), wire_front, bucket, held_reason);
+            let key = (held.clone(), wire_front, wire_bundle, bucket, held_reason, ax_focus_key);
             if self.last_state_wire.as_ref() == Some(&key) {
                 return Ok(());
             }
@@ -633,16 +717,16 @@ impl<T: Transport> Client<T> {
         }
 
         let Some(ptr) = probe_ptr else {
-            if held_reason.is_none() && !prev_held {
+            if held_reason.is_none() && !prev_held && wire_bundle.is_none() && ax_focus_key.is_none() {
                 return Ok(());
             }
-            let key = (held.clone(), None, None, held_reason);
+            let key = (held.clone(), None, wire_bundle, None, held_reason, ax_focus_key);
             if self.last_state_wire.as_ref() == Some(&key) {
                 return Ok(());
             }
             self.last_state_wire = Some(key);
             self.last_state_sent_at = Some(Instant::now());
-            return self.send_state(held, Point { x: 0.0, y: 0.0 }, None);
+            return self.send_state(held, Point { x: 0.0, y: 0.0 }, frontmost);
         };
         let rounded = Point {
             x: ptr.x.round(),
@@ -651,8 +735,10 @@ impl<T: Transport> Client<T> {
         let key = (
             held.clone(),
             None,
+            wire_bundle,
             Some((rounded.x as i64, rounded.y as i64)),
             held_reason,
+            ax_focus_key,
         );
         let stale = self
             .last_state_sent_at
@@ -662,7 +748,21 @@ impl<T: Transport> Client<T> {
         }
         self.last_state_wire = Some(key);
         self.last_state_sent_at = Some(Instant::now());
-        self.send_state(held, rounded, None)
+        self.send_state(held, rounded, frontmost)
+    }
+
+    fn resolve_frontmost_bundle(&self, frontmost: Option<TargetBinding>) -> Option<String> {
+        let target_allowed = match self.binding() {
+            Some(bound) => frontmost == Some(bound),
+            None => self.cfg.mode == Mode::Drive,
+        };
+        if !target_allowed {
+            return None;
+        }
+        frontmost
+            .and_then(|b| self.b.probe.frontmost_bundle(b))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s.len() <= 255)
     }
 
     fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
@@ -879,6 +979,8 @@ impl<T: Transport> Client<T> {
         self.dialogue_confirm = None;
         self.frames_held = None;
         self.seen_cmd_ids.clear();
+        self.last_finished_cmd_id = None;
+        self.last_ax_focus_cmd_id = None;
         self.last_ax_focus = None;
         self.last_high_risk_dialog = None;
         self.private_click_owner = None;
@@ -1313,6 +1415,7 @@ impl<T: Transport> Client<T> {
         self.review = None;
         self.dialogue_confirm = None;
         self.last_ax_focus = None;
+        self.last_ax_focus_cmd_id = None;
         self.last_high_risk_dialog = None;
         self.clear_pending_inspect();
         self.frames.clear();
@@ -2213,7 +2316,8 @@ impl<T: Transport> Client<T> {
                     .iter()
                     .any(|e| e.dialog.as_deref().is_some_and(ax_guard::is_high_risk_dialog_text))
                 {
-                    self.last_high_risk_dialog = Some(Instant::now());
+                    let owner = binding.or_else(|| self.b.probe.frontmost().flatten());
+                    self.last_high_risk_dialog = Some((owner, Instant::now()));
                 }
                 let app = match &self.cfg.scope {
                     CaptureScope::Private { name, .. } => Some(name.clone()),
@@ -2392,10 +2496,11 @@ impl<T: Transport> Client<T> {
             if self.final_gate.stopped() {
                 return self.send_user_stop();
             }
-            let failed_flush = !result.ok
-                && ((is_direct_review && result.error.as_deref() != Some("stale_context"))
-                    || result.error.as_deref() == Some("effect_unknown")
-                    || is_close_cmd);
+            if !c.cmd_id.is_empty() {
+                self.last_finished_cmd_id = Some(c.cmd_id.clone());
+            }
+            let failed_flush =
+                !result.ok && (is_direct_review || result.error.as_deref() == Some("effect_unknown") || is_close_cmd);
             if !self.queue.is_empty() {
                 self.finished.push(result);
                 self.queue.pop_front();
@@ -3180,8 +3285,30 @@ impl<T: Transport> Client<T> {
         }
         let line = match lines::parse(&c.line) {
             Ok(line) => line,
-            Err(e) => return self.annotation(c, format!("bad_command: {e}")),
+            Err(e) => {
+                if matches!(approved, Some(ApprovedReview::Dialogue(_))) {
+                    self.push_dialogue_diag("dialogue_retry_reject", Some("cmd_mismatch"), None);
+                    self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
+                    return Err("stale_target".into());
+                }
+                return self.annotation(c, format!("bad_command: {e}"));
+            }
         };
+        // Validate Dialogue Consent command binding BEFORE any early return
+        // (`wait`/`say`/`release all`/`open`) so a token minted for `click` can
+        // never execute an unrelated `open "App"` or noop command (Mac parity).
+        if let Some(ApprovedReview::Dialogue(ref d)) = approved {
+            let matches_line = if d.is_click {
+                ax_guard::needs_pointer_review(&line) && dialogue_verb_tag(&line) == d.verb
+            } else {
+                c.line == d.line
+            };
+            if !matches_line {
+                self.push_dialogue_diag("dialogue_retry_reject", Some("cmd_mismatch"), None);
+                self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
+                return Err("stale_target".into());
+            }
+        }
         if line.posts_input() && self.final_gate.in_takeover_cooldown(self.now()) {
             self.final_gate.record_veto(FinalReviewVetoGate::Gate1TemporalEpoch);
             self.lose_bound_text();
@@ -3448,9 +3575,10 @@ impl<T: Transport> Client<T> {
                                     ax_guard::AxReadOutcome::Empty => Some("ax_empty"),
                                     ax_guard::AxReadOutcome::Unavailable(_) => Some("ax_unavail"),
                                 }
-                            } else if current_ax
-                                .snapshot()
-                                .is_some_and(|s| ax_guard::match_risk_keyword(s, d.is_return_submit).is_some())
+                            } else if !d.is_send_chord
+                                && current_ax
+                                    .snapshot()
+                                    .is_some_and(|s| ax_guard::match_risk_keyword(s, d.is_return_submit).is_some())
                             {
                                 Some("ax_unseen_risk")
                             } else {
@@ -3490,30 +3618,22 @@ impl<T: Transport> Client<T> {
                 } else {
                     None
                 };
+                let (_, current_recipient) = self.resolve_review_recipient(point_f, target);
                 if let Some(snap) = outcome.as_ref().and_then(|v| v.snapshot()) {
                     if ax_guard::is_high_risk_dialog_text(&snap.dialog) {
-                        self.last_high_risk_dialog = Some(Instant::now());
-                    }
-                    let focus_title = if !snap.title.is_empty() {
-                        snap.title.clone()
-                    } else {
-                        snap.label.clone()
-                    };
-                    if !snap.role.is_empty() && !focus_title.is_empty() {
-                        self.last_ax_focus = Some((
-                            crate::protocol::AxFocus {
-                                role: snap.role.clone(),
-                                title: focus_title,
-                                context: (!snap.dialog.is_empty()).then(|| snap.dialog.clone()),
-                                after_cmd: Some(c.cmd_id.clone()),
-                            },
-                            Instant::now(),
-                        ));
+                        self.last_high_risk_dialog = Some((current_recipient, Instant::now()));
+                    } else if (snap.dialog.is_empty() || ax_guard::is_backs_out(snap))
+                        && self
+                            .last_high_risk_dialog
+                            .as_ref()
+                            .is_some_and(|(owner, _)| *owner == current_recipient)
+                    {
+                        self.last_high_risk_dialog = None;
                     }
                 }
-                let has_high_risk_dialog = self
-                    .last_high_risk_dialog
-                    .is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+                let has_high_risk_dialog = self.last_high_risk_dialog.as_ref().is_some_and(|(owner, t)| {
+                    t.elapsed() < Duration::from_secs(5) && (*owner == current_recipient || owner.is_none())
+                });
                 let veto: Option<(&'static str, String)> = if let Some(label) = chord {
                     Some((
                         "local_ax_guard_cancelled",
@@ -3578,6 +3698,7 @@ impl<T: Transport> Client<T> {
                             is_click: pointer_review,
                             is_focus_key,
                             is_return_submit,
+                            is_send_chord: send_chord.is_some(),
                             recipient,
                             recipient_supported,
                             snapshot,
@@ -4025,9 +4146,7 @@ impl<T: Transport> Client<T> {
             None => (None, None),
         };
         let frontmost_app = privacy::frontmost_for_wire(frontmost, &self.cfg.scope);
-        let frontmost_bundle = frontmost_app
-            .as_ref()
-            .and_then(|_| frontmost.and_then(|b| self.b.probe.frontmost_bundle(b)));
+        let frontmost_bundle = self.resolve_frontmost_bundle(frontmost);
         let ax_focus = if self.frames_held.is_none() {
             self.last_ax_focus
                 .as_ref()
@@ -6408,20 +6527,26 @@ mod tests {
         // A stale command referencing pre-interrupt frame_ts or older epoch is vetoed with zero delivery.
         drain(&mut peer);
         let posted_before = h.posted.borrow().len();
-        let res = send_cmd(
+        let res_ts = send_cmd(
             &mut c,
             &mut peer,
             json!([
-                {"cmd_id": "stale_ts", "line": "click 10 20", "mode": "drive", "seq": 1, "frame_seq": 1, "frame_ts": (fence_ts - 0.001).max(0.0), "epoch": 4},
+                {"cmd_id": "stale_ts", "line": "click 10 20", "mode": "drive", "seq": 1, "frame_seq": 1, "frame_ts": (fence_ts - 0.001).max(0.0), "epoch": 4}
+            ]),
+        );
+        assert_eq!(res_ts[0]["ok"], false);
+        assert_eq!(res_ts[0]["error"], "stale_context");
+        assert_eq!(res_ts[0]["observed"]["posted"], "0");
+        let res_ep = send_cmd(
+            &mut c,
+            &mut peer,
+            json!([
                 {"cmd_id": "stale_ep", "line": "click 10 20", "mode": "drive", "seq": 1, "frame_seq": 1, "frame_ts": fence_ts + 1.0, "epoch": 3}
             ]),
         );
-        assert_eq!(res[0]["ok"], false);
-        assert_eq!(res[0]["error"], "stale_context");
-        assert_eq!(res[0]["observed"]["posted"], "0");
-        assert_eq!(res[1]["ok"], false);
-        assert_eq!(res[1]["error"], "stale_context");
-        assert_eq!(res[1]["observed"]["posted"], "0");
+        assert_eq!(res_ep[0]["ok"], false);
+        assert_eq!(res_ep[0]["error"], "stale_context");
+        assert_eq!(res_ep[0]["observed"]["posted"], "0");
         assert_eq!(h.posted.borrow().len(), posted_before);
 
         // Capture a fresh post-interrupt frame, then hold ctrl; default cancel_actions (omitted)

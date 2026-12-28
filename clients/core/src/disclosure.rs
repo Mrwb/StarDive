@@ -101,7 +101,7 @@ fn default_host(vendor: &str) -> Option<&'static str> {
 
 fn is_default_host(vendor: &str, h: &str) -> bool {
     let lower = h.to_ascii_lowercase();
-    if matches!(vendor, "bailian" | "dashscope" | "qwen" | "qwen-omni") {
+    if matches!(vendor, "bailian" | "dashscope" | "qwen" | "qwen-omni" | "qwen-direct") {
         return lower == "maas.qianwenaiapi.com"
             || lower == "dashscope.aliyuncs.com"
             || lower.ends_with(".dashscope.aliyuncs.com");
@@ -137,6 +137,9 @@ pub fn recipient(spec: &str, base_url: &dyn Fn(&str) -> Option<String>) -> Optio
     let spec = spec.trim();
     if spec.is_empty() {
         return None;
+    }
+    if spec.eq_ignore_ascii_case("raixis-realtime:qwen3.8-omni-flash-realtime") {
+        return Some("Raixis (Alibaba Cloud Qwen)".into());
     }
     let (vendor, rest) = spec.split_once(':').unwrap_or((spec, ""));
     let vendor = vendor.trim().to_ascii_lowercase();
@@ -197,7 +200,10 @@ pub fn env_base_url(vendor: &str) -> Option<String> {
     let app_allowed = !official && app_urls.split(',').any(|s| s.trim().eq_ignore_ascii_case(&lower));
     let desktop_ui = std::env::var("STARDIVE_DESKTOP_UI").ok().as_deref() == Some("1");
     if !app_allowed {
-        if matches!(lower.as_str(), "bailian" | "dashscope" | "qwen" | "qwen-omni") {
+        if matches!(
+            lower.as_str(),
+            "bailian" | "dashscope" | "qwen" | "qwen-omni" | "qwen-direct"
+        ) {
             return None;
         }
         if lower == "ark" && exit_with_app {

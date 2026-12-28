@@ -19,9 +19,6 @@ impl<T: Transport> Client<T> {
     }
 
     pub(super) fn annotation(&mut self, c: &WireCommand, original: String) -> Result<Value, String> {
-        if self.frames_held.is_some() {
-            return Err("stale_target".into());
-        }
         if !self.b.overlay.as_ref().is_some_and(|o| o.supports_draw())
             || c.confirm_token.is_some()
             || c.open_folder.is_some()
@@ -38,6 +35,9 @@ impl<T: Transport> Client<T> {
         if c.line.trim() == "clear" && c.element.is_none() {
             self.b.overlay.as_mut().unwrap().clear();
             return Ok(json!({"via":"overlay"}));
+        }
+        if self.frames_held.is_some() {
+            return Err("stale_target".into());
         }
         let seq = c.frame_seq.or(c.seq).ok_or_else(|| original.clone())?;
         let Some((_, mapping)) = self.frames.iter().find(|(s, _)| *s == seq) else {

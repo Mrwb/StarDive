@@ -1993,4 +1993,36 @@ fn round1_pr1_batch_flush_dedup_and_send_chord_guards() {
     sc.confirm_handoff = Some(true);
     let res = c_send.execute(&sc);
     assert_eq!(res.error.as_deref(), Some("local_ax_guard_confirm"));
+
+    // Real draw verbs (box, circle, answer, clear, copy) MUST preserve Dialogue Consent.
+    for line in [
+        "box 400 300 80 30 \"删除\"",
+        "circle 500 500 30",
+        "answer \"确认删除？\"",
+        "clear",
+        "copy 10 10 100 100",
+    ] {
+        assert!(
+            preserves_dialogue_confirm(line),
+            "annotation `{line}` must preserve pending dialogue_confirm"
+        );
+    }
+    assert!(!preserves_dialogue_confirm("click 500 500"));
+    assert!(!preserves_dialogue_confirm("open \"Notepad\""));
+
+    // Confirm token minted for `click 500 500` MUST NOT authorize an unrelated `open "App"` or `wait`.
+    let tok = res.observed.unwrap()["confirm_token"].as_str().unwrap().to_string();
+    let mut hijack = cmd("open \"Notepad\"");
+    hijack.cmd_id = "hijack-open".into();
+    hijack.epoch = Some(2);
+    hijack.confirm_token = Some(tok);
+    let hijack_res = c_send.execute(&hijack);
+    assert_eq!(hijack_res.error.as_deref(), Some("stale_target"));
+    assert_eq!(
+        c_send.drain_dialogue_diagnostics(),
+        vec![
+            ("dialogue_confirm_issued", Some("key"), Some(11)),
+            ("dialogue_retry_reject", Some("cmd_mismatch"), None)
+        ]
+    );
 }

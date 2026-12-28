@@ -826,7 +826,7 @@ pub fn should_exempt_drive_key_with_mods_at(
 
     let until = triggered_until.load(Ordering::Acquire);
     if until != 0 {
-        if now_ms <= until && (is_mod || is_trig) {
+        if now_ms <= until && ((!is_down && (is_mod || is_trig)) || (is_down && is_mod)) {
             if !is_down && is_mod {
                 // Only clear post-trigger suppression once every required modifier
                 // of the active exempt shortcuts is released (matching Mac `effective == 0`).
@@ -840,6 +840,14 @@ pub fn should_exempt_drive_key_with_mods_at(
                     _ => {}
                 }
                 if !remaining.any_required_held(voice, task) {
+                    triggered_until.store(0, Ordering::Release);
+                }
+            } else if !is_down && is_trig {
+                let is_modless =
+                    |b: ShortcutBinding| b.vk == vk && !b.ctrl && !b.alt && !b.win && !b.shift && !b.left_shift_only;
+                if (voice.is_some_and(is_modless) || task.is_some_and(is_modless))
+                    && !live_mods.any_required_held(voice, task)
+                {
                     triggered_until.store(0, Ordering::Release);
                 }
             }
@@ -863,8 +871,10 @@ pub fn should_exempt_drive_key_with_mods_at(
         }
     }
 
-    // Any non-modifier key cancels prefix grace so typing normal shifted letters takes over.
+    // Any non-modifier key cancels prefix grace and any stale post-trigger window
+    // so typing normal keys takes over immediately.
     prefix_since.store(0, Ordering::Release);
+    triggered_until.store(0, Ordering::Release);
     false
 }
 
@@ -1193,5 +1203,49 @@ mod tests {
             VK_LMENU, false, alt_only, 4100, multi, None, &p3, &t3
         ));
         assert_eq!(t3.load(Ordering::Acquire), 0);
+
+        // Modifier-less shortcut (F8) + LeftShift+X: releasing F8 clears triggered_until,
+        // and plain 'X' key-down without LeftShift is NOT exempted.
+        let f8 = ShortcutBinding::parse("F8").unwrap();
+        let p4 = AtomicU64::new(0);
+        let t4 = AtomicU64::new(0);
+        let no_mods = LiveModifiers::default();
+        assert!(should_exempt_drive_key_with_mods_at(
+            VK_F1 + 7,
+            true,
+            no_mods,
+            5000,
+            f8,
+            task,
+            &p4,
+            &t4
+        ));
+        assert!(t4.load(Ordering::Acquire) > 5000);
+        // Unmatched plain 'X' down while F8 still held must NOT be exempted.
+        assert!(!should_exempt_drive_key_with_mods_at(
+            'X' as u32, true, no_mods, 5020, f8, task, &p4, &t4
+        ));
+        // Re-trigger F8 and release F8 -> clears triggered_until immediately.
+        assert!(should_exempt_drive_key_with_mods_at(
+            VK_F1 + 7,
+            true,
+            no_mods,
+            5100,
+            f8,
+            task,
+            &p4,
+            &t4
+        ));
+        assert!(should_exempt_drive_key_with_mods_at(
+            VK_F1 + 7,
+            false,
+            no_mods,
+            5150,
+            f8,
+            task,
+            &p4,
+            &t4
+        ));
+        assert_eq!(t4.load(Ordering::Acquire), 0);
     }
 }

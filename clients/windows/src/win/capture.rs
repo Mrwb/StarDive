@@ -550,7 +550,7 @@ impl Stream {
                         self.last = Some(CachedFrame::new(
                             img?,
                             captured_at,
-                            redacted.is_empty().then(|| summary.clone()),
+                            Some((redacted.to_vec(), summary.clone())),
                         ));
                         self.dirty = next_dirty;
                     }
@@ -699,7 +699,7 @@ impl Stream {
                 self.last = Some(CachedFrame::new(
                     img?,
                     captured_at,
-                    gpu_summary.clone().filter(|_| redacted.is_empty()),
+                    gpu_summary.clone().map(|s| (redacted.to_vec(), s)),
                 ));
                 received_fresh = true;
             }
@@ -1127,18 +1127,11 @@ impl WinCapture {
             return Err("capture: monitor frame and desktop bounds disagree".into());
         }
         if let Some(summary) = gpu_summary {
-            self.last_tile = Some(summary.clone());
+            self.last_tile = Some(summary);
             self.gpu_tile_fresh = true;
-            if full_monitor {
-                let mut img = frame::crop(&cached.image, [m.rect[0] as f64, m.rect[1] as f64], plan_region)?;
-                if !redacted_global.is_empty() {
-                    frame::redact_bgra_rects(&mut img, [plan_region[0], plan_region[1]], redacted_global);
-                }
-                return Ok((img, Arc::new(summary), captured_at, received_fresh, pending));
-            }
         } else if !received_fresh
             && full_monitor
-            && mon_redacted.is_empty()
+            && cached.has_grid_for(&mon_redacted)
             && !self.gpu_tile_fresh
             && self.gate.has_baseline()
             && let Some(prev) = self.last_tile.as_ref()
@@ -1147,7 +1140,7 @@ impl WinCapture {
             // consumed a newer image, so this is not the grid for the JPEG.
             self.last_tile = Some(prev.as_unchanged());
             self.gpu_tile_fresh = true;
-        } else if !mon_redacted.is_empty() {
+        } else if !cached.has_grid_for(&mon_redacted) {
             self.gpu_tile_fresh = false;
         }
         let (img, tiles) = cached.monitor_view(
