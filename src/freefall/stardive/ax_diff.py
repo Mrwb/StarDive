@@ -454,7 +454,7 @@ class AXDiffTracker:
         return keyed
 
     def _changed(self, old: PrunedNode, new: PrunedNode) -> bool:
-        if old.value != new.value or old.enabled != new.enabled or old.layer != new.layer:
+        if old.name != new.name or old.value != new.value or old.enabled != new.enabled or old.layer != new.layer:
             return True
         return abs(old.x - new.x) > self.move_threshold_norm or abs(old.y - new.y) > self.move_threshold_norm
 

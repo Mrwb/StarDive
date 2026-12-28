@@ -21,6 +21,26 @@ from freefall.stardive.context import CompactionPolicy
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "ax_diff_parity.json"
 
 
+def test_flat_ax_case_change_waits_for_successful_delivery():
+    from freefall.elements import parse_table
+
+    tracker = AXDiffTracker()
+
+    def plan(title, seq):
+        row = {"n": 1, "role": "AXButton", "title": title, "x": 10, "y": 10, "w": 80, "h": 34}
+        table = parse_table({"table": f"t{seq}", "frame_seq": seq, "frame": [1000, 1000], "elements": [row]})
+        nodes = prune_element_table(table.elements, frame_width=table.width, frame_height=table.height)
+        return tracker.plan_prompt_block(nodes)
+
+    tracker.commit_plan(plan("图层 A", 1))
+    failed = plan("图层 a", 2)
+    assert failed.text == '[AX diff (0..1000)]\n~c1 button "图层 a" @50,27'
+    retry = plan("图层 a", 3)
+    assert retry.text == failed.text
+    tracker.commit_plan(retry)
+    assert plan("图层 a", 4).text == "[AX: unchanged]"
+
+
 def test_ax_diff_matches_cross_platform_golden_fixture():
     data = json.loads(FIXTURE.read_text(encoding="utf-8"))
     fw, fh = data["frame"]
