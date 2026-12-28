@@ -262,15 +262,15 @@ def workspace_scope_key(workspace_id: str) -> str:
     return f"workspace/{digest}/"
 
 
-def _path_has_explicit_secret(canonical: str, parts: Sequence[str]) -> bool:
-    if _redact_secrets(canonical) != canonical:
+def _path_has_explicit_secret(canonical: str, parts: Sequence[str], scrub: Callable[[str], str]) -> bool:
+    if scrub(canonical) != canonical:
         return True
     if _SECRET_PREFIXES.search(canonical) or _BEARER_PATTERN.search(canonical) or _SENSITIVE_KV_RE.search(canonical):
         return True
     return any(_SECRET_PREFIXES.match(seg) for seg in parts)
 
 
-def normalize_vfs_path(path: str) -> str:
+def normalize_vfs_path(path: str, *, scrub: Callable[[str], str] = _redact_secrets) -> str:
     """Validate and canonicalize a session VFS path under `vfs/`.
 
     Rejects path traversal (`..`), absolute paths, backslashes, non-printable
@@ -295,7 +295,7 @@ def normalize_vfs_path(path: str) -> str:
         if seg in (".", "..") or seg.startswith(".") or not _VFS_SEGMENT_RE.fullmatch(seg):
             raise ValueError("invalid_path")
     canonical = "vfs/" + "/".join(parts)
-    if len(canonical) > VFS_MAX_PATH_CHARS or _path_has_explicit_secret(canonical, parts):
+    if len(canonical) > VFS_MAX_PATH_CHARS or _path_has_explicit_secret(canonical, parts, scrub):
         raise ValueError("invalid_path")
     return canonical
 
@@ -1521,8 +1521,11 @@ class ColdMemoryStore:
         max_entries: int = 32,
         max_age_s: float | None = None,
         now: float | None = None,
+        scrub: Callable[[str], str] | None = None,
     ) -> list[dict[str, Any]]:
         """List non-internal, non-expired VFS files for `prefix` with bounded metadata."""
+        if scrub is None:
+            scrub = batch_redactor()
         cap = max(1, min(int(max_entries), VFS_MAX_FILES_PER_SCOPE))
         ts_now = time.time() if now is None else now
         ttl = self.ttl_seconds if max_age_s is None else max_age_s
@@ -1537,6 +1540,9 @@ class ColdMemoryStore:
             if not rel.startswith("vfs/") or _is_hidden_vfs_rel(rel):
                 continue
             if ttl is not None and ttl > 0 and updated_at and (ts_now - float(updated_at)) > ttl:
+                continue
+            # A previously valid path can contain a newly configured credential.
+            if _path_has_explicit_secret(rel, rel.split("/"), scrub):
                 continue
             try:
                 text = self._open_text(raw_content)
@@ -1563,10 +1569,13 @@ class ColdMemoryStore:
         max_lines: int = VFS_DEFAULT_READ_LINES,
         max_chars: int = VFS_MAX_READ_CHARS,
         now: float | None = None,
+        scrub: Callable[[str], str] | None = None,
     ) -> dict[str, Any]:
         """Read a bounded, redacted line window from a session VFS file."""
+        if scrub is None:
+            scrub = batch_redactor()
         try:
-            rel = normalize_vfs_path(path)
+            rel = normalize_vfs_path(path, scrub=scrub)
         except ValueError:
             return {"ok": False, "error": "invalid_path"}
         if type(start_line) is not int or start_line < 1 or type(max_lines) is not int or type(max_chars) is not int:
@@ -1585,7 +1594,7 @@ class ColdMemoryStore:
             opened = self._open_text(row[0])
         except ValueError:
             return {"ok": False, "error": "store_error", "path": rel}
-        text = redact_memory_text(opened)
+        text = redact_memory_text(opened, scrub=scrub)
         all_lines = text.splitlines()
         total_lines = len(all_lines)
         start_idx = start_line - 1
@@ -1637,8 +1646,11 @@ class ColdMemoryStore:
         max_matches: int = VFS_MAX_SEARCH_MATCHES,
         max_snippet_chars: int = VFS_MAX_SNIPPET_CHARS,
         now: float | None = None,
+        scrub: Callable[[str], str] | None = None,
     ) -> dict[str, Any]:
         """Literal case-insensitive substring search across non-internal VFS files (zero regex/ReDoS)."""
+        if scrub is None:
+            scrub = batch_redactor()
         if not isinstance(query, str):
             return {"ok": False, "error": "invalid_query"}
         needle_raw = query.strip()
@@ -1649,13 +1661,13 @@ class ColdMemoryStore:
         target_rel: str | None = None
         if path is not None:
             try:
-                target_rel = normalize_vfs_path(path)
+                target_rel = normalize_vfs_path(path, scrub=scrub)
             except ValueError:
                 return {"ok": False, "error": "invalid_path"}
         cap = max(1, min(max_matches, VFS_MAX_SEARCH_MATCHES))
         snip_cap = max(32, min(max_snippet_chars, VFS_MAX_SNIPPET_CHARS))
         needle = needle_raw.casefold()
-        safe_query = redact_memory_text(needle_raw, limit=VFS_MAX_SEARCH_QUERY_CHARS)
+        safe_query = redact_memory_text(needle_raw, limit=VFS_MAX_SEARCH_QUERY_CHARS, scrub=scrub)
         ts_now = time.time() if now is None else now
         with self._lock:
             if target_rel is not None:
@@ -1675,11 +1687,14 @@ class ColdMemoryStore:
             rel = full_path.removeprefix(prefix)
             if not rel.startswith("vfs/") or _is_hidden_vfs_rel(rel) or self._is_expired(updated_at, ts_now):
                 continue
+            # A previously valid path can contain a newly configured credential.
+            if _path_has_explicit_secret(rel, rel.split("/"), scrub):
+                continue
             try:
                 opened = self._open_text(raw_content)
             except ValueError:
                 continue
-            text = redact_memory_text(opened)
+            text = redact_memory_text(opened, scrub=scrub)
             for line_no, line in enumerate(text.splitlines(), start=1):
                 folded = line.casefold()
                 pos = folded.find(needle)
@@ -1702,7 +1717,7 @@ class ColdMemoryStore:
                         "path": rel,
                         "revision": int(rev or 1),
                         "line": line_no,
-                        "snippet": redact_memory_text(snippet, limit=snip_cap),
+                        "snippet": redact_memory_text(snippet, limit=snip_cap, scrub=scrub),
                     }
                 )
             if truncated:
@@ -1725,10 +1740,13 @@ class ColdMemoryStore:
         create_if_missing: bool = False,
         redact: bool = True,
         now: float | None = None,
+        scrub: Callable[[str], str] | None = None,
     ) -> dict[str, Any]:
         """Atomically patch one unique literal occurrence in a VFS file with revision fencing & redaction."""
+        if scrub is None:
+            scrub = batch_redactor()
         try:
-            rel = normalize_vfs_path(path)
+            rel = normalize_vfs_path(path, scrub=scrub)
         except ValueError:
             return {"ok": False, "error": "invalid_path"}
         if rel in _VFS_RESERVED_WRITE_PATHS:
@@ -1771,7 +1789,7 @@ class ColdMemoryStore:
                 )
                 if live_count >= VFS_MAX_FILES_PER_SCOPE:
                     return {"ok": False, "error": "vfs_quota_exceeded", "path": rel}
-                updated = redact_memory_text(new, preserve_newlines=True) if redact else new
+                updated = redact_memory_text(new, preserve_newlines=True, scrub=scrub) if redact else new
                 if len(updated) > MAX_VFS_NOTE_CHARS:
                     return {"ok": False, "error": "file_too_large", "path": rel}
                 if expired_row:
@@ -1830,7 +1848,7 @@ class ColdMemoryStore:
                         }
                     candidate = current[:first] + new + current[first + len(old) :]
                 # Redact full document while preserving newlines so split secrets cannot be assembled.
-                updated = redact_memory_text(candidate, preserve_newlines=True) if redact else candidate
+                updated = redact_memory_text(candidate, preserve_newlines=True, scrub=scrub) if redact else candidate
                 if len(updated) > MAX_VFS_NOTE_CHARS:
                     return {"ok": False, "error": "file_too_large", "path": rel}
                 if updated == current:
@@ -2474,11 +2492,18 @@ class ContextManager:
         """Current monotonic state revision for this context scope."""
         return self.store.state_revision(self._prefix)
 
+    def _vfs_scrubber(self) -> Callable[[str], str]:
+        # One snapshot per request, shared by its path, query, content and snippets.
+        return batch_redactor()
+
     def vfs_list(self, *, max_entries: int = 32) -> dict[str, Any]:
         if not self._persistence_enabled or self._hydration_error:
             return {"ok": False, "error": "memory_disabled", "files": []}
         files = self.store.list_vfs_paths(
-            prefix=self._prefix, max_entries=max_entries, max_age_s=self.store.ttl_seconds
+            prefix=self._prefix,
+            max_entries=max_entries,
+            max_age_s=self.store.ttl_seconds,
+            scrub=self._vfs_scrubber(),
         )
         return {"ok": True, "files": files, "state_revision": self.store.state_revision(self._prefix)}
 
@@ -2498,6 +2523,7 @@ class ContextManager:
             start_line=start_line,
             max_lines=max_lines,
             max_chars=max_chars,
+            scrub=self._vfs_scrubber(),
         )
 
     def vfs_search(
@@ -2516,6 +2542,7 @@ class ContextManager:
             path=path,
             max_matches=max_matches,
             max_snippet_chars=max_snippet_chars,
+            scrub=self._vfs_scrubber(),
         )
 
     def vfs_patch(
@@ -2537,6 +2564,7 @@ class ContextManager:
             expected_revision=expected_revision,
             create_if_missing=create_if_missing,
             redact=True,
+            scrub=self._vfs_scrubber(),
         )
         if res.get("ok") and not res.get("unchanged"):
             self._durable_rev += 1

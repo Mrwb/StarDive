@@ -12,7 +12,7 @@ import sys
 import time
 import uuid
 from collections import OrderedDict, deque
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing, suppress
 from contextvars import copy_context
@@ -230,6 +230,7 @@ class _VfsOp:
     is_write: bool
     fut: asyncio.Future[_VfsResult]
     allowed: Callable[[], bool]
+    prepare_ram: Callable[[], Awaitable[None]]
     later_notes: str = ""
     cancelled_before_start: bool = False
 
@@ -570,6 +571,11 @@ class _LiveContext(ContextManager):
         # keys are cached. The disk writer still performs its own fresh pass.
         return batch_redactor(proxy_snapshot=self._proxy_snapshot)
 
+    def _vfs_scrubber(self) -> Callable[[str], str]:
+        if self.store.path == ":memory:":
+            return self._memory_scrubber()
+        return super()._vfs_scrubber()
+
     def _can_write_store(self, generation: int | None) -> bool:
         if generation is not None and generation != self._rev:
             return False
@@ -874,6 +880,12 @@ class _LiveContext(ContextManager):
                 op.resolve_error("memory_disabled")
                 return
             if self.store.path == ":memory:":
+                # Keep RAM access on the owner loop. Only proxy discovery
+                # needs a background thread. Recheck after that await.
+                await op.prepare_ram()
+                if op.fut.done() or not op.allowed():
+                    op.resolve_error("memory_disabled")
+                    return
                 result, notes = op.execute()
             elif queued:
                 result, notes = await self._submit_disk(op.execute)
@@ -1489,7 +1501,7 @@ class QwenDirectLiveAgent:
         if not allowed():
             return {"ok": False, "error": "memory_disabled"}
         fut: asyncio.Future[_VfsResult] = asyncio.get_running_loop().create_future()
-        op = _VfsOp(fn, is_write, fut, allowed)
+        op = _VfsOp(fn, is_write, fut, allowed, self._prepare_memory_redaction)
         ctx._pending_vfs_futures.add(fut)
         if is_write:
             ctx._pending_edits.add(op)
@@ -5895,6 +5907,7 @@ class QwenDirectLiveAgent:
                     expected_revision=cmd.args.get("expected_revision"),
                     create_if_missing=bool(cmd.args.get("create_if_missing", False)),
                     redact=True,
+                    scrub=self.context._vfs_scrubber(),
                 )
                 refreshed: str | None = None
                 if patch_res.get("ok") and not patch_res.get("unchanged") and patch_res.get("path") == "vfs/notes.md":

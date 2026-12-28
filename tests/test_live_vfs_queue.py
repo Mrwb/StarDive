@@ -312,3 +312,152 @@ def test_overlapping_notes_patches_keep_only_their_own_later_notes(tmp_path):
             assert not ctx._pending_edits and not ctx._pending_vfs_futures
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("memory_only", [True, False])
+def test_live_vfs_does_not_block_the_loop_on_system_proxy_discovery(tmp_path, monkeypatch, memory_only):
+    import urllib.request
+
+    from freefall.config import Config
+    from freefall.server.session import Session
+    from freefall.stardive.dsl import parse_dsl_line
+    from test_lane_c_readonly_and_memory import _frame, _new_hosted_agent, _RecordingWS
+
+    main = threading.get_ident()
+    calls = []
+    password = "offline-proxy-password"
+
+    def discover():
+        calls.append(threading.get_ident())
+        return {"https": f"http://example:{password}@localhost"}
+
+    async def run():
+        nonlocal password
+        ws = _RecordingWS()
+        session = ws.session = Session(Config(data_dir=str(tmp_path), stt="none"), ws)
+        session.owner, session.platform = True, "macos"
+        if not memory_only:
+            session.memory = "offline"
+        agent = session.live = _new_hosted_agent(session)
+        monkeypatch.setattr(urllib.request, "getproxies", discover)
+        await agent.start()
+        ctx = agent.context
+        frame = _frame()
+        try:
+            assert (ctx.store.path == ":memory:") is memory_only
+            # A query must notice a rotation after session creation.
+            password = "rotated-proxy-password"
+            calls.clear()
+            for action in [
+                'vfs_patch {"path":"readme.md","old":"","new":"needle rotated-proxy-password","create":true}',
+                "vfs_read readme.md",
+                'vfs_search "needle"',
+                "vfs_list",
+            ]:
+                receipt, _ = await agent._dispatch_dsl(parse_dsl_line(action), frame, frame.t)
+                assert not receipt.startswith("vfs_error"), receipt
+                assert password not in agent._last_vfs_hint
+            assert password not in ctx.store.read_file(ctx._prefix + "vfs/readme.md")
+            assert main not in calls
+            assert 1 <= len(calls) <= 4
+            if memory_only:
+                assert ctx._disk_executor is None
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+def test_search_uses_one_fresh_proxy_snapshot_per_operation(monkeypatch):
+    import urllib.request
+
+    from freefall.stardive.context import ColdMemoryStore
+
+    calls = []
+    password = "fixture-first-value"
+
+    def settings():
+        calls.append(True)
+        return {"http": f"http://test:{password}@localhost"}
+
+    monkeypatch.setattr(urllib.request, "getproxies", settings)
+    store = ColdMemoryStore()
+    try:
+        for index in range(25):
+            store.write_file(f"vfs/row-{index}.md", "needle fixture-first-value fixture-second-value", redact=False)
+        for password in ("fixture-first-value", "fixture-second-value"):
+            calls.clear()
+            result = store.search_files("needle", max_matches=20)
+            assert len(result["matches"]) == 20
+            assert result["truncated"] and password not in str(result)
+            assert len(calls) == 1
+    finally:
+        store.close()
+
+
+def test_credential_rotation_does_not_expose_existing_file_names(monkeypatch):
+    from freefall.stardive.context import ColdMemoryStore
+
+    store = ColdMemoryStore()
+    try:
+        for name in ("ordinary", "rotated-value"):
+            store.write_file(f"vfs/{name}.md", "needle")
+        monkeypatch.setenv("TEMPORARY_ROOM_TOKEN", "rotated-value")
+        assert [v["path"] for v in store.list_vfs_paths()] == ["vfs/ordinary.md"]
+        results = store.search_files("needle")
+        assert [v["path"] for v in results["matches"]] == ["vfs/ordinary.md"]
+        assert store.read_vfs_file("rotated-value.md")["error"] == "invalid_path"
+        monkeypatch.delenv("TEMPORARY_ROOM_TOKEN")
+        assert len(store.list_vfs_paths()) == 2
+    finally:
+        store.close()
+
+
+def test_memory_upgrade_during_proxy_discovery_cannot_patch_the_new_store(tmp_path, monkeypatch):
+    import urllib.request
+
+    from freefall.config import Config
+    from freefall.server.session import Session
+    from freefall.stardive.memory_policy import MANAGED_DB_FILENAME, upgrade_context_to_managed_disk
+    from test_lane_c_readonly_and_memory import _new_hosted_agent, _RecordingWS
+
+    async def run():
+        ws = _RecordingWS()
+        session = ws.session = Session(Config(data_dir=str(tmp_path), stt="none"), ws)
+        session.owner, session.platform = True, "macos"
+        agent = session.live = _new_hosted_agent(session)
+        await agent.start()
+        ctx = agent.context
+        assert ctx.store.path == ":memory:"
+        hold, entered, release = blocker()
+
+        def discover():
+            hold()
+            return {}
+
+        calls = []
+
+        def stale():
+            calls.append(True)
+            return {"ok": True}, None
+
+        try:
+            monkeypatch.setattr(urllib.request, "getproxies", discover)
+            pending = asyncio.create_task(agent._run_vfs_op(stale, is_write=True, generation=None))
+            async with asyncio.timeout(4):
+                await entered.wait()
+                old_store, _ = upgrade_context_to_managed_disk(
+                    ctx, disk_path=tmp_path / MANAGED_DB_FILENAME, scope_key="workspace/new/"
+                )
+                assert ctx.store is not old_store
+                old_store.close()
+                release.set()
+                assert await pending == {"ok": False, "error": "memory_disabled"}
+                await ctx.writes.join()
+                assert not calls and not ctx._pending_edits
+                assert ctx.state_revision() == 0
+        finally:
+            release.set()
+            await agent.close()
+
+    asyncio.run(run())
