@@ -108,9 +108,11 @@ from ..stardive.fast_lane import match_fast_lane, plan_fast_lane
 from ..stardive.flywheel import FlywheelRecorder
 from ..stardive.intent import is_readonly_intent
 from ..stardive.memory_policy import (
+    RetireRAM,
     clear_managed_workspace,
     open_managed_cold_store,
     purge_before_hydration,
+    replacing_pending_writes,
     resolve_managed_memory_policy,
     upgrade_context_to_managed_disk,
 )
@@ -512,17 +514,10 @@ def dsl_to_stardive_line(
     return None
 
 
-@dataclass(frozen=True)
-class _RetireRAM:
-    """The old RAM connection must outlive its last reader, even across a clear."""
-
-    store: ColdMemoryStore
-
-
 # Archives return a row id. Scope purges return per-table counts. Other
 # successful writes may return None, so success is tracked separately.
 _WriteResult = int | dict[str, int] | None
-_LiveWrite = Callable[[], _WriteResult] | _VfsOp | _RetireRAM
+_LiveWrite = Callable[[], _WriteResult] | _VfsOp | RetireRAM
 
 
 class _LiveContext(ContextManager):
@@ -768,26 +763,13 @@ class _LiveContext(ContextManager):
         self._voice_goal = ""
         self._pending.clear()
         self._fail_pending_vfs_futures("memory_disabled")
-        shutdown_pending = False
-        retirements = []
-        while not self.writes.empty():
-            item = self.writes.get_nowait()
-            self.writes.task_done()
-            if item is None:
-                shutdown_pending = True
-            elif isinstance(item[2], _RetireRAM):
-                retirements.append(item[2])
-        # Revoke data, not resource cleanup. Never close a connection under
-        # an in-flight read or carry a retired write into the new generation.
-        for retirement in retirements:
-            self.writes.put_nowait((self._rev, None, retirement))
-        archive_ids = tuple(self._archive_ids.values())
-        self.clear_all(purge_store=False)
-        target_prefix = "" if purge_entire_db else self._prefix
-        self._purge_write = None
-        if disable_disk:
-            self._persistence_enabled = False
-        try:
+        with replacing_pending_writes(self.writes):
+            archive_ids = tuple(self._archive_ids.values())
+            self.clear_all(purge_store=False)
+            target_prefix = "" if purge_entire_db else self._prefix
+            self._purge_write = None
+            if disable_disk:
+                self._persistence_enabled = False
             if not writer_active or self.store.path == ":memory:":
                 self._purge_on_exit_prefix = target_prefix
                 if purge_entire_db and self.store._managed_clear_marker is not None:
@@ -797,9 +779,6 @@ class _LiveContext(ContextManager):
                 self._purge_on_exit_prefix = None
             else:
                 self.queue_purge(target_prefix, vacuum=purge_entire_db, archive_ids=archive_ids)
-        finally:
-            if shutdown_pending:
-                self.writes.put_nowait(None)
 
     def _compact_header(self, summary: str) -> str:
         # Mirror compaction summaries directly into `_compacted_summary` while sharing
@@ -933,7 +912,7 @@ class _LiveContext(ContextManager):
 
     async def persist(self, rev: int, step: int | None, write: _LiveWrite) -> bool:
         """Report a completed write only after the operation actually ran."""
-        if isinstance(write, _RetireRAM):
+        if isinstance(write, RetireRAM):
             write.store.close()
             return False
         if isinstance(write, _VfsOp):
@@ -1468,12 +1447,14 @@ class QwenDirectLiveAgent:
             return
         disk_path = mem_policy.db_path
         scope = self._explicit_scope_key or self._compute_scope_key(disk_path)
+        retire_on_writer = self._write_worker is not None and not self._write_worker.done() and not self._closed
         try:
             old_store, _ = upgrade_context_to_managed_disk(
                 self.context,
                 disk_path=disk_path,
                 scope_key=scope,
                 session=self.s,
+                retire_on_writer=retire_on_writer,
             )
         except KeychainUnavailableError as exc:
             _log.warning(
@@ -1484,11 +1465,7 @@ class QwenDirectLiveAgent:
         if old_store is self.context.store:
             _log.warning("fastbrain_memory_upgrade_skipped reason=clear_pending")
             return
-        writer_active = self._write_worker is not None and not self._write_worker.done()
-        if writer_active and not self._closed:
-            # Close the old store on the single writer after any in-flight write completes.
-            self.context.writes.put_nowait((self.context._rev, None, _RetireRAM(old_store)))
-        else:
+        if not retire_on_writer:
             with suppress(Exception):
                 old_store.close()
         self._managed_disk_db = True

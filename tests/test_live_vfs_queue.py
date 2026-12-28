@@ -748,3 +748,48 @@ def test_committed_patch_survives_interruption_without_publishing_the_old_hint(t
             assert not agent.stats["write_failures"]
 
     asyncio.run(run())
+
+
+def test_inflight_ram_reader_finishes_before_retirement_across_upgrade_and_clear(tmp_path):
+    from freefall.config import Config
+    from freefall.server.session import Session
+    from test_lane_c_readonly_and_memory import _new_hosted_agent, _RecordingWS
+
+    async def run():
+        ws = _RecordingWS()
+        session = ws.session = Session(Config(data_dir=str(tmp_path), stt="none"), ws)
+        session.owner, session.platform = True, "macos"
+        agent = session.live = _new_hosted_agent(session)
+        await agent.start()
+        ctx = agent.context
+        ram = ctx.store
+        assert ram.path == ":memory:"
+        path = ctx._prefix + "vfs/ready.md"
+        ram.write_file(path, "retired text")
+        hold, entered, release = blocker()
+        finished = []
+
+        def read():
+            hold()
+            finished.append(ram.read_file(path))
+            return {"ok": True, "content": finished[-1]}
+
+        task = asyncio.create_task(agent._run_vfs_op(read, is_write=False, generation=None))
+        try:
+            async with asyncio.timeout(6):
+                await entered.wait()
+                session.set_memory("enabled")
+                assert ram is not ctx.store
+                session.set_memory("", enabled=False, clear=True)
+                assert await task == {"ok": False, "error": "memory_disabled"}
+                assert not finished
+                release.set()
+                await ctx.writes.join()
+                assert finished == ["retired text"]
+                assert not ctx.store.read_file(ctx._prefix + "vfs/ready.md")
+                assert not agent.stats["write_failures"]
+        finally:
+            release.set()
+            await agent.close()
+
+    asyncio.run(run())

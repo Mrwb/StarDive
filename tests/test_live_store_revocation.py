@@ -802,3 +802,61 @@ def test_ram_retirement_survives_clear_and_does_not_count_as_a_write(tmp_path, m
             ram.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("migrate", [False, True])
+def test_existing_join_waits_for_replacement_writes(tmp_path, monkeypatch, migrate):
+    """A waiting join must not observe a transient empty queue during a clear or migration."""
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
+
+    async def run():
+        ws = _RecordingWS()
+        session = ws.session = Session(Config(data_dir=str(tmp_path), stt="none"), ws)
+        session.owner, session.platform = True, "macos"
+        session.memory = "" if migrate else "enabled"
+        agent = session.live = _new_hosted_agent(session)
+        await agent.start()
+        ctx = agent.context
+        entered, release = asyncio.Event(), asyncio.Event()
+        submit = ctx._submit_disk
+
+        async def pause(fn):
+            entered.set()
+            await release.wait()
+            return await submit(fn)
+
+        async def replace():
+            if migrate:
+                session.set_memory("enabled")
+            else:
+                session.set_memory("", enabled=False, clear=True)
+
+        try:
+            async with asyncio.timeout(6):
+                assert (ctx.store.path == ":memory:") is migrate
+                await ctx.writes.join()
+                await asyncio.sleep(0)  # The writer is waiting for the next item.
+                monkeypatch.setattr(ctx, "_submit_disk", pause)
+                # Schedule join and replacement before the queued work wakes the writer.
+                waiter = asyncio.create_task(ctx.writes.join())
+                swap = asyncio.create_task(replace())
+                ctx.queue_note("pending")
+                assert not ctx.writes.empty()
+                await swap
+                await entered.wait()
+                await asyncio.sleep(0)
+                assert not waiter.done()
+                release.set()
+                await waiter
+                assert ctx.writes.empty()
+                assert not agent.stats["write_failures"]
+                note = ctx.store.read_file(ctx._prefix + "vfs/notes.md")
+                if migrate:
+                    assert note and "pending" in note
+                else:
+                    assert note is None
+        finally:
+            release.set()
+            await agent.close()
+
+    asyncio.run(run())

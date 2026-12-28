@@ -8,7 +8,9 @@ async write thread isolation.
 
 from __future__ import annotations
 
-from contextlib import suppress
+import asyncio
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from functools import partial
 import hmac
@@ -209,6 +211,39 @@ def resolve_managed_memory_policy(
     )
 
 
+@dataclass(frozen=True)
+class RetireRAM:
+    """Retire a previous RAM connection only after its last queued reader."""
+
+    store: ColdMemoryStore
+
+
+@contextmanager
+def replacing_pending_writes(writes: asyncio.Queue[Any]) -> Iterator[None]:
+    """Replace queued data without waking joiners in the middle of the swap.
+
+    Only the owner loop may enter this section. Do not await inside it.
+    A clear cannot discard connection cleanup or move the stop sentinel
+    ahead of the replacement writes.
+    """
+    shutdown_pending = False
+    removed = 0
+    try:
+        for _ in range(writes.qsize()):
+            item = writes.get_nowait()
+            removed += 1
+            if item is None:
+                shutdown_pending = True
+            elif isinstance(item[2], RetireRAM):
+                writes.put_nowait(item)
+        yield
+    finally:
+        if shutdown_pending:
+            writes.put_nowait(None)
+        for _ in range(removed):
+            writes.task_done()
+
+
 def upgrade_context_to_managed_disk(
     context: Any,
     *,
@@ -216,6 +251,7 @@ def upgrade_context_to_managed_disk(
     scope_key: str,
     pending_purge: bool = False,
     session: Any = None,
+    retire_on_writer: bool = False,
 ) -> tuple[ColdMemoryStore, bool]:
     """Safely upgrade a live `:memory:` context onto the encrypted managed SQLite store.
 
@@ -224,7 +260,8 @@ def upgrade_context_to_managed_disk(
     durable state (if RAM is fresh) or enqueues current RAM goal/notes/turns
     onto the new disk store so restart resume is 100% symmetric with startup-on.
 
-    Returns `(old_store, purged_pending)`.
+    Returns `(old_store, purged_pending)`. With `retire_on_writer`, the
+    writer owns cleanup of a successfully replaced connection.
     """
     old_store: ColdMemoryStore = context.store
     old_prefix: str = getattr(context, "_prefix", "")
@@ -242,16 +279,16 @@ def upgrade_context_to_managed_disk(
             if rel_path.startswith("vfs/") and rel_path not in ("vfs/notes.md", "vfs/compacted.md"):
                 extra_vfs_files[rel_path] = content
 
-    # Drain any pending writes that captured `old_store` (`:memory:` writes run
-    # synchronously on the event loop, never in a worker thread, so draining
-    # them here eliminates any race before closing `old_store`).
-    shutdown_pending = False
-    while not context.writes.empty():
-        item = context.writes.get_nowait()
-        context.writes.task_done()
-        if item is None:
-            shutdown_pending = True
+    with replacing_pending_writes(context.writes):
+        _install_disk_store(context, new_store, scope_key, extra_vfs_files)
+        if retire_on_writer:
+            context.writes.put_nowait((context._rev, None, RetireRAM(old_store)))
+    return old_store, pending_purge or new_store._managed_clear_recorded
 
+
+def _install_disk_store(
+    context: Any, new_store: ColdMemoryStore, scope_key: str, extra_vfs_files: dict[str, str]
+) -> None:
     # Bump generation so any in-flight closure referencing `old_store` becomes a no-op,
     # and resolve any pending VFS write futures so callers never hang.
     context._rev += 1
@@ -365,8 +402,3 @@ def upgrade_context_to_managed_disk(
                 generation=gen,
             )
         context._queue_checkpoint(generation=gen)
-
-    if shutdown_pending:
-        context.writes.put_nowait(None)
-
-    return old_store, pending_purge or new_store._managed_clear_recorded
