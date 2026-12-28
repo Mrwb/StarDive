@@ -125,7 +125,7 @@ const sleep=ms=>new Promise(done=>setTimeout(done,ms));
       assert.equal(await settings.isEnabled("#keyVerify"),true);
       assert.equal(await settings.inputValue("#providerKey"),"");
       assert.equal(await settings.evaluate(key=>JSON.stringify(localStorage).includes(key),fixture),false);
-      const file=path.join(profile,"StarDiveIslandTest007","Service",".stardive","ark_key.bin");
+      const file=path.join(profile,"StarDive","Service",".stardive","ark_key.bin");
       const encrypted=fs.readFileSync(file);
       assert.ok(!encrypted.includes(fixture));
       const provider=()=>island.evaluate(()=>JSON.parse(localStorage["prefs-oss"]).provider);
