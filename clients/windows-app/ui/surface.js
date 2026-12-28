@@ -467,7 +467,7 @@
         if (item.cb) onAction(item.cb);
       }
       syncTickTimer();
-      if (dirty) onTick();
+      if (dirty && opts?.shouldRenderTick?.() !== false) onTick();
     }
 
     function dispose(){

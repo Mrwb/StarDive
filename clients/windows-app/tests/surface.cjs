@@ -107,6 +107,37 @@ assert.equal(Surface.parseSurface({
   store.dispose();
 }
 
+// The reading window can paint its own ticks. Finishing must still fire once.
+{
+  let now = 10, visible = false, paints = 0;
+  const actions = [];
+  const store = Surface.createStore({
+    now: () => now,
+    shouldRenderTick: () => visible,
+    onTick: () => { paints += 1; },
+    onAction: m => actions.push(m.action),
+  });
+  assert.equal(store.apply({
+    surface_id: "clock", op: "upsert", placement: "island", lifecycle: "ephemeral", fallback_text: "计时",
+    components: [{ id: "root", type: "Countdown", duration_ms: 10000, sound_on_end: false, on_finish: { name: "elapsed" } }],
+  }), true);
+  now += 2;
+  store.tickNow();
+  assert.equal(paints, 0);
+  assert.equal(store.ephemeral.countdowns.root.remaining, 8);
+  visible = true;
+  now += 1;
+  store.tickNow();
+  assert.equal(paints, 1);
+  visible = false;
+  now += 7;
+  store.tickNow();
+  store.tickNow();
+  assert.equal(paints, 1);
+  assert.deepEqual(actions, ["elapsed"]);
+  store.dispose();
+}
+
 // 4. Phase 2: Stopwatch, Checklist local toggle, KeyValue copy/insert, ChoiceList action dispatch.
 {
   let now = 50.0;

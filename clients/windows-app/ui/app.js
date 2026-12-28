@@ -2438,7 +2438,7 @@ function island(){
     }
     return true;
   }
-  function dismissOutput(restoreSurface=true){
+  function dismissOutput(restoreSurface=false){
     if(!corner||corner.kind==="approval")return;
     if(corner.kind==="surface")islandSurfaceStore.dismiss(corner.entry.surface.surfaceId);
     else if(restoreSurface&&corner.question&&islandSurfaceStore?.ephemeral)renderIslandSurface(true);
@@ -2446,6 +2446,7 @@ function island(){
   }
   listen("answer_action",({payload:m})=>{
     if(!corner||m.id!==corner.id||activeConfirmId)return;
+    if(m.action==="dismiss"&&corner.question)return dismissOutput(true);
     if(m.action==="dismiss")dismissOutput();
     if(m.action==="visible"&&corner.kind!=="surface")stamp(corner.kind==="problem"?"failure_visible":"answer_visible",journalId,++paint);
     if(m.action==="settings"&&corner.kind==="problem")panel(/权限|共享范围|共享应用|录屏/.test(corner.text)?"privacy-settings":"settings");
@@ -2457,7 +2458,7 @@ function island(){
       if(control&&!control.disabled)control.onclick?.();
     }
   });
-  listen("answer_escape",()=>{view?.hideMenu();dismissOutput();});
+  listen("answer_escape",()=>{view?.hideMenu();dismissOutput(true);});
   addEventListener("pagehide",()=>{if(corner)present(null);});
   const say=(title,note,stage="",question=false)=>{
     if(activeConfirmId)return; // Keep task progress from replacing the confirmation heading.
@@ -2539,6 +2540,8 @@ function island(){
   }
   const surfaceSlot=$("surfaceSlot");
   const islandSurfaceStore=globalThis.StarDiveSurface?globalThis.StarDiveSurface.createStore({
+    // The reading window paints from the same deadlines. A tick is not a new card.
+    shouldRenderTick:()=>!cornerEnabled||!surfaceSlot?.hidden,
     onAction(payload){
       Promise.resolve(invoke("ui_action",{
         surfaceId:payload.surface_id,
@@ -2556,8 +2559,6 @@ function island(){
         invoke("answer_copy_value",{id:corner.id,text}).catch(()=>{});
       }else navigator.clipboard?.writeText(text).catch(()=>{});
     },
-    // The reading window paints from the same deadlines. A tick is not a new card.
-    onTick(){if(!cornerEnabled||!surfaceSlot?.hidden)renderIslandSurface();},
     onChange(){renderIslandSurface();},
   }):null;
   function renderIslandSurface(reveal=false){
@@ -3287,7 +3288,7 @@ function island(){
   });
   listen("ui_surface",({payload:m})=>{islandSurfaceStore?.apply(m);});
   listen("ui_surface_close",({payload:m})=>{islandSurfaceStore?.close(m);});
-  listen("ui_surface_escape",()=>{dismissOutput(false);islandSurfaceStore?.handleEscapeStop();});
+  listen("ui_surface_escape",()=>{dismissOutput();islandSurfaceStore?.handleEscapeStop();});
   listen("cancel",event=>{
     resetEscape();cancelledGeneration=++generation;clearOutput();clearChoices();clearConfirm();islandSurfaceStore?.handleEscapeStop();stopSpeech();
     clearTimeout(collapse);delete pill.dataset.reply;
@@ -3320,7 +3321,7 @@ function island(){
       save({...prefs(),mode});
       if(editing)edit(true);else ready();
     },
-    close:()=>{if(!busy&&!recording&&!activeConfirmId){edit(false);dismissOutput();view.collapse();}}
+    close:()=>{if(!busy&&!recording&&!activeConfirmId){edit(false);dismissOutput(true);view.collapse();}}
   });
   addEventListener("storage",e=>{if(e.key?.startsWith(prefKey()+"-"))view?.render();});
   input.addEventListener?.("input",()=>input.setCustomValidity(""));
