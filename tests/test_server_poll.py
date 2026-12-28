@@ -393,3 +393,69 @@ def test_bursts_and_registration_changes_match_the_standard_selector():
         ready = snapshot(poll)
         assert len(ready) == len(pairs)
         assert ready == snapshot(reference)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS kqueue scheduling")
+def test_failed_probe_recovers_after_the_problem_descriptor_is_retired(monkeypatch):
+    from freefall.server.event_loop import _ServerKqueue
+
+    with _ServerKqueue() as poll:
+        source, peer = socket.socketpair()
+        extra, remote = socket.socketpair()
+        with source, peer, extra, remote:
+            original = select.select
+            attempts = []
+
+            def checked(reads, writes, errors, timeout):
+                attempts.append(tuple(reads))
+                if extra.fileno() in reads:
+                    raise ValueError("descriptor outside select range")
+                return original(reads, writes, errors, timeout)
+
+            monkeypatch.setattr(select, "select", checked)
+            key = poll.register(source, selectors.EVENT_READ)
+            poll.register(extra, selectors.EVENT_READ)
+            peer.sendall(b"!")
+            for _ in range(2):
+                assert poll.select(0) == [(key, selectors.EVENT_READ)]
+            assert source.recv(1) == b"!"
+            assert len(attempts) == 1
+            poll.unregister(extra)
+            assert poll.select(0) == []
+            assert attempts[-1] == (source.fileno(),)
+            assert len(attempts) == 2
+            peer.sendall(b"?")
+            assert poll.select(0) == [(key, selectors.EVENT_READ)]
+            assert source.recv(1) == b"?"
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS kqueue scheduling")
+def test_unchanged_subscriptions_are_reused_but_readiness_is_always_fresh(monkeypatch):
+    from freefall.server.event_loop import _ServerKqueue
+
+    with _ServerKqueue() as poll:
+        source, peer = socket.socketpair()
+        with source, peer:
+            key = poll.register(source, selectors.EVENT_READ)
+            snapshots = 0
+            original = poll.get_map
+
+            def interests():
+                nonlocal snapshots
+                snapshots += 1
+                return original()
+
+            monkeypatch.setattr(poll, "get_map", interests)
+            for i in range(25):
+                assert poll.select(0) == []
+                peer.sendall(bytes([i]))
+                assert poll.select(0) == [(key, selectors.EVENT_READ)]
+                assert source.recv(1) == bytes([i])
+            assert snapshots <= 1
+            key = poll.modify(source, selectors.EVENT_WRITE, "next")
+            assert poll.select(0) == [(key, selectors.EVENT_WRITE)]
+            key = poll.modify(source, selectors.EVENT_READ, "again")
+            assert not poll.select(0)
+            peer.shutdown(socket.SHUT_WR)
+            assert poll.select(0) == [(key, selectors.EVENT_READ)]
+            assert source.recv(1) == b""
