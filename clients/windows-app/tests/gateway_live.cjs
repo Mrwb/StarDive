@@ -4,18 +4,20 @@ const path=require("node:path"),assert=require("node:assert/strict");
 (async()=>{
  const browser=await chromium.launch({channel:process.platform==="win32"?"msedge":"chrome",headless:true});
  try{
-  for(const [provider,speech] of [["raixis","seed"],["ark","raixis-live"],
-      ["raixis","raixis-live"],["ark","seed"],["raixis","local-live"]]){
+  for(const [isOfficial,provider,speech] of [[true,"raixis","seed"],[true,"ark","raixis-live"],
+      [true,"raixis","raixis-live"],[true,"ark","seed"],[false,"raixis","raixis-live"]]){
    const page=await browser.newPage({viewport:{width:540,height:82},reducedMotion:"no-preference"});
    const errors=[];
    page.on("pageerror",e=>errors.push(e.message));
    await page.route("**/*",route=>{
     const u=new URL(route.request().url());
-    if(u.hostname!=="island.invalid"||!["/island.html","/app.js","/style.css","/mark.png"].includes(u.pathname))return route.abort();
+    if(u.hostname!=="island.invalid"||!["/island.html","/surface.js","/app.js","/style.css","/mark.png"].includes(u.pathname))return route.abort();
     return route.fulfill({path:path.resolve(__dirname,"../ui",u.pathname.slice(1))});
    });
-   await page.addInitScript(({provider,speech})=>{
-    localStorage.prefs=JSON.stringify({provider,speech,asrModel:"qwen3-asr:1.7b",mode:"drive",micDevice:"mock-mic",speechLanguage:"zh"});
+   await page.addInitScript(({isOfficial,provider,speech})=>{
+    localStorage.state="处理中";
+    const key=isOfficial?"prefs":"prefs-oss";
+    localStorage[key]=JSON.stringify({provider,speech,asrModel:"qwen3-asr:1.7b",mode:"drive",micDevice:"mock-mic",speechLanguage:"zh"});
     window.captures=0;window.liveRequests=0;window.handlers={};window.panels=[];
     window.lines=[];window.stops=0;
     window.SpeechSynthesisUtterance=class{constructor(text){this.text=text;}};
@@ -34,17 +36,21 @@ const path=require("node:path"),assert=require("node:assert/strict");
      return stream;
     };
     window.__TAURI__={event:{listen(name,fn){handlers[name]=fn;return ()=>{};}},core:{invoke:async(name,args)=>{
-     if(name==="official_build"||name==="confirmation_default")return true;
+     if(name==="island_activity")return window.islandActive=args.active;
+     if(name==="official_build")return isOfficial;
+     if(name==="confirmation_default")return true;
      if(name==="set_overlay_visible"){(window.overlayCalls??=[]).push(Boolean(args.visible));return Boolean(args.visible);}
      if(name==="set_voice_shortcut"){(window.shortcutCalls??=[]).push(String(args.spec??""));return String(args.spec??"");}
      if(name==="island_shape"){window.bounds=args.bounds;window.radius=args.radius;}
      if(name==="panel")panels.push(args.action);
+     if(name==="native_mic_start"&&window.enableNativeMic)return {ok:true};
+     if(name==="native_mic_stop"||name==="native_mic_gate")return null;
      if(name==="request"&&args.req.op==="live"){
       window.liveRequests++;window.req=args.req;
       return new Promise(resolve=>window.finishLive=resolve);
      }
     }}};
-   },{provider,speech});
+   },{isOfficial,provider,speech});
    await page.goto("https://island.invalid/island.html");
    const pill=page.locator(".pill");
    await page.locator("#mic").waitFor({state:"hidden"});
@@ -54,6 +60,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
        Math.abs(v*(i%2?innerHeight:innerWidth)-expected[i])<0.05),expected);
    };
    await checkShape([186,5,354,41]);
+   assert.deepEqual(await page.evaluate(()=>[islandActive,localStorage.state]),[false,"待命"]);
    assert.equal(await page.evaluate(()=>Math.round(radius*innerHeight)),11);
    const surface=()=>page.locator("#islandSurface").evaluate(canvas=>{
      const ctx=canvas.getContext("2d"),y=Math.round(canvas.height*23/82);
@@ -71,7 +78,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
    await page.waitForFunction(()=>document.querySelector(".pill").offsetHeight===70);
    await checkShape([5,5,535,75]);
    assert.equal(await page.evaluate(()=>Math.round(radius*innerHeight)),16);
-   if(speech==="local-live"){
+   if(!isOfficial){
     await page.evaluate(()=>window.holdMic=true);
     await page.click("#mic",{timeout:4000});
     await page.waitForFunction(()=>!!window.grantMic);
@@ -80,7 +87,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
     assert.equal(await page.isEnabled("#mic"),true);
     assert.equal(await page.evaluate(()=>localStorage.state),"待命");
    }
-   if(provider==="raixis"&&speech==="raixis-live"){
+   if(isOfficial&&provider==="raixis"&&speech==="raixis-live"){
     await page.evaluate(()=>{window.missingMic=true;window.req=null;});
     await page.click("#mic",{timeout:4000});
     await page.waitForFunction(()=>document.querySelector("#caption").title.includes("系统默认"));
@@ -96,17 +103,17 @@ const path=require("node:path"),assert=require("node:assert/strict");
    await page.click("#mic",{timeout:4000});
     await page.waitForFunction(()=>window.req,null,{timeout:4000});
     assert.equal(await page.evaluate(()=>window.audioSource),"mock-mic");
+    assert.equal(await page.evaluate(()=>islandActive),true);
     assert.equal(await page.evaluate(()=>"micDevice" in req),false);
-    assert.equal(await page.evaluate(()=>req.speechLanguage),"zh");
-    assert.deepEqual(await page.evaluate(()=>[req.provider,req.speech,captures]),["raixis",speech==="local-live"?speech:"raixis-live",1]);
-    if(speech==="local-live")assert.equal(await page.evaluate(()=>req.asrModel),"qwen3-asr:1.7b");
+    assert.equal(await page.evaluate(()=>req.speechLanguage),isOfficial?"":"zh");
+    assert.deepEqual(await page.evaluate(()=>[req.provider,req.speech,captures]),["raixis","raixis-live",1]);
     assert.deepEqual(await signal(),['""',"none"]);
     await page.mouse.move(0,0);
     await page.waitForFunction(()=>document.querySelector(".pill").offsetHeight===36);
     await page.waitForFunction(first=>getComputedStyle(document.querySelector(".orbit"),"::before").transform!==first,
       await angle(),{timeout:1500});
     await page.evaluate(()=>handlers.live({payload:{stream:req.stream,kind:"state",on:true}}));
-    if(speech==="local-live"){
+    if(!isOfficial){
      // Grant the cancelled permission while its replacement is listening.
      await page.evaluate(()=>{
       const late=new AudioContext().createMediaStreamDestination().stream;
@@ -151,21 +158,21 @@ const path=require("node:path"),assert=require("node:assert/strict");
      });
      assert.match(await page.innerText("#caption"),/蓝色/);
      assert.deepEqual(await page.evaluate(()=>lines),[]);
-     await page.evaluate(()=>{
+     await page.evaluate((key)=>{
       window.output=options=>{
-       const oldValue=localStorage.prefs;
-       localStorage.prefs=JSON.stringify({...JSON.parse(oldValue),...options});
-       dispatchEvent(new StorageEvent("storage",{key:"prefs",oldValue,newValue:localStorage.prefs}));
+       const oldValue=localStorage[key];
+       localStorage[key]=JSON.stringify({...JSON.parse(oldValue),...options});
+       dispatchEvent(new StorageEvent("storage",{key,oldValue,newValue:localStorage[key]}));
       };
       window.report=(kind,data)=>handlers.live({payload:{stream:req.stream,kind,...data}});
       output({read:true,voiceName:"local",voiceRate:1.3});
       report("transcript",{role:"agent",final:false,text:"未确认"});
       report("turn",{state:"done"});
       report("transcript",{role:"agent",final:true,text:"已完成"});
-     });
+     },isOfficial?"prefs":"prefs-oss");
      assert.deepEqual(await page.evaluate(()=>lines),[]);
      await page.evaluate(()=>{report("turn",{state:"done"});report("turn",{state:"done"});});
-     assert.deepEqual(await page.evaluate(()=>lines),[["已完成","local",1.3]]);
+     assert.deepEqual(await page.evaluate(()=>lines),isOfficial?[]:[["已完成","local",1.3]]);
      await page.evaluate(()=>{
       report("interrupted");
       report("transcript",{role:"agent",final:true,text:"过期回复"});
@@ -180,7 +187,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
      });
      assert.match(await page.innerText("#caption"),/只显示文字/);
      assert.deepEqual(await page.evaluate(()=>[lines,stops,panels.includes("stop")]),
-       [[["已完成","local",1.3],["请补充","local",.8]],2,false]);
+       [isOfficial?[]:[["已完成","local",1.3],["请补充","local",.8]],isOfficial?0:2,false]);
      await page.evaluate(()=>{
       for(const m of [{kind:"transcript",role:"user",final:true,text:"下一句"},{kind:"turn",state:"done"}])
        handlers.live({payload:{stream:req.stream,...m}});
@@ -218,13 +225,30 @@ const path=require("node:path"),assert=require("node:assert/strict");
    assert.equal(await page.locator("#caption small").isVisible(),false);
    assert.equal(await page.locator("#stop").isVisible(),false);
    assert.deepEqual(await signal(),["none","block"]);
-   await page.evaluate(()=>handlers.cancel());
+   // Stop with an outstanding approval. Neither a delayed confirmation
+   // nor a progress callback may replace the stopped state.
+   await page.evaluate(()=>{
+     window.oldJournal=req.journalId;
+     window.oldCard={journalId:oldJournal,confirmId:"42",summary:"模拟确认",scope:"测试窗口",
+       remainingMs:30000,expiresAtMs:Date.now()+30000};
+     handlers.confirm_request({payload:oldCard});
+   });
+   assert.equal(await page.locator("#confirmBar").evaluate(el=>el.hidden),false);
+   await page.evaluate(()=>{
+     handlers.cancel();
+     handlers.confirm_request({payload:oldCard});
+     handlers.progress({payload:{event:"answer",text:"过期回调"}});
+     handlers.live({payload:{stream:req.stream,kind:"state",on:true}});
+   });
+   assert.equal(await page.locator("#confirmBar").evaluate(el=>el.hidden&&el.childElementCount===0),true);
+   assert.match(await page.innerText("#caption"),/已停止/);
    assert.equal(await page.evaluate(()=>track.readyState),"ended");
    assert.deepEqual(await signal(),["none","none"]);
    assert.equal(await page.isDisabled("#mic"),true,"A submitted call still owns the native session");
    await page.evaluate(()=>finishLive());
    await page.waitForFunction(()=>!document.querySelector("#mic").disabled);
    assert.equal(await page.evaluate(()=>localStorage.state),"待命");
+   assert.equal(await page.evaluate(()=>islandActive),false);
    // The native bridge can wake a click-through window without a DOM mousemove.
    await page.evaluate(()=>handlers["island-hover"]({payload:true}));
    await checkShape([5,5,535,75]);
@@ -240,18 +264,88 @@ const path=require("node:path"),assert=require("node:assert/strict");
    });
    await page.waitForFunction(()=>window.req,null,{timeout:4000});
    await page.evaluate(()=>{
-     const oldValue=localStorage.prefs;
-     localStorage.prefs=JSON.stringify({...JSON.parse(oldValue),overlayVisible:true,voiceShortcut:"Ctrl+Alt+V"});
-     dispatchEvent(new StorageEvent("storage",{key:"prefs",oldValue,newValue:localStorage.prefs}));
+     if(!oldJournal||req.journalId===oldJournal||Date.now()>=oldCard.expiresAtMs)throw Error("invalid stale-card fixture");
+     handlers.confirm_request({payload:oldCard});
    });
-   await page.waitForFunction(()=>window.overlayCalls.at(-1)===true&&window.shortcutCalls.at(-1)==="Ctrl+Alt+V");
+   assert.equal(await page.locator("#confirmBar").evaluate(el=>el.hidden),true);
+   await page.evaluate((key)=>{
+     const oldValue=localStorage[key];
+     localStorage[key]=JSON.stringify({...JSON.parse(oldValue),overlayVisible:true,voiceShortcut:"Ctrl+Alt+V"});
+     dispatchEvent(new StorageEvent("storage",{key,oldValue,newValue:localStorage[key]}));
+   },isOfficial?"prefs":"prefs-oss");
+   await page.waitForFunction(expectOverlay=>window.overlayCalls.at(-1)===expectOverlay&&window.shortcutCalls.at(-1)==="Ctrl+Alt+V",!isOfficial);
    assert.equal(await page.evaluate(()=>panels.includes("stop")),false,"overlayVisible and voiceShortcut must not stop an active live call");
    await page.evaluate(()=>handlers["voice-toggle"]());
    assert.equal(await page.evaluate(()=>panels.includes("stop")),true,"second voice-toggle must stop active live call");
    await page.evaluate(()=>{handlers.cancel();finishLive();});
    await page.waitForFunction(()=>!document.querySelector("#mic").disabled);
+  // A double Escape consumes both presses. A cancellation also clears
+  // a lone first press so a fresh call cannot be stopped by one Escape.
+  const sequence=await page.evaluate(()=>{
+    const start=panels.length;
+    const press=()=>dispatchEvent(new KeyboardEvent("keydown",{key:"Escape"}));
+    press();press();press();
+    handlers.cancel();
+    press();press();
+    return panels.slice(start).filter(x=>x==="stop"||x==="dismiss-ink");
+  });
+  assert.deepEqual(sequence,["dismiss-ink","stop","dismiss-ink","dismiss-ink","stop"]);
    assert.deepEqual(errors,[]);
-   console.log("PASS",provider,speech,"->",speech==="local-live"?speech:"raixis-live");
+   console.log("PASS",provider,speech,"->","raixis-live");
+   await page.close();
+  }
+  // [C-7] Dedicated native-mic regression: ambient rms=0.02 noise must NOT infinitely extend
+  // the idle pause deadline, whereas sustained loud speech (rms>=0.08) and backend events DO.
+  {
+   const page=await browser.newPage({viewport:{width:540,height:82},reducedMotion:"no-preference"});
+   const errors=[];
+   page.on("pageerror",e=>errors.push(e.message));
+   await page.route("**/*",route=>{
+    const u=new URL(route.request().url());
+    if(u.hostname!=="island.invalid"||!["/island.html","/surface.js","/app.js","/style.css","/mark.png"].includes(u.pathname))return route.abort();
+    return route.fulfill({path:path.resolve(__dirname,"../ui",u.pathname.slice(1))});
+   });
+   await page.addInitScript(()=>{
+    localStorage.prefs=JSON.stringify({provider:"raixis",speech:"raixis-live",mode:"drive",speechLanguage:"zh"});
+    window.handlers={};
+    window.__TAURI__={event:{listen(name,fn){handlers[name]=fn;return ()=>{};}},core:{invoke:async(name,args)=>{
+     if(name==="official_build"||name==="confirmation_default")return true;
+     if(name==="native_mic_start")return {ok:true};
+     if(name==="native_mic_stop"||name==="native_mic_gate"||name==="island_activity"||name==="island_shape"||name==="set_overlay_visible"||name==="set_voice_shortcut")return null;
+     if(name==="request"&&args.req.op==="live"){window.req=args.req;return new Promise(resolve=>window.finishLive=resolve);}
+    }}};
+   });
+   await page.goto("https://island.invalid/island.html");
+   await page.locator(".pill").hover();
+   await page.waitForFunction(()=>document.querySelector(".pill").offsetHeight===70);
+   await page.click("#mic",{timeout:4000});
+   await page.waitForFunction(()=>window.req&&typeof handlers["native-mic"]==="function",null,{timeout:4000});
+   await page.evaluate(()=>handlers.live({payload:{stream:req.stream,kind:"state",on:true}}));
+   const timers=await page.evaluate(()=>{
+    const realSetTimeout=window.setTimeout.bind(window);
+    const scheduled=[];
+    window.setTimeout=(fn,ms,...rest)=>{
+     if(ms>=50000)scheduled.push(ms);
+     return realSetTimeout(fn,ms,...rest);
+    };
+    try{
+     for(let i=0;i<20;i++)handlers["native-mic"]({payload:{stream:req.stream,kind:"level",rms:0.02}});
+     const afterNoise=scheduled.length;
+     for(let i=0;i<5;i++)handlers["native-mic"]({payload:{stream:req.stream,kind:"level",rms:0.12}});
+     const afterLoud=scheduled.length;
+     handlers.live({payload:{stream:req.stream,kind:"transcript",role:"user",final:false,text:"你好"}});
+     const afterBackend=scheduled.length;
+     return {afterNoise,afterLoud,afterBackend};
+    }finally{
+     window.setTimeout=realSetTimeout;
+    }
+   });
+   assert.equal(timers.afterNoise,0,"ambient rms=0.02 noise must not infinitely extend idle pause timeout");
+   assert.ok(timers.afterLoud>=1,"sustained high-RMS speech should reset idle pause timer");
+   assert.ok(timers.afterBackend>timers.afterLoud,"backend transcript activity should reset idle pause timer");
+   await page.evaluate(()=>{handlers.cancel();finishLive();});
+   assert.deepEqual(errors,[]);
+   console.log("PASS idle pause resists ambient noise and resets on sustained speech or backend events");
    await page.close();
   }
  }finally{await browser.close();}

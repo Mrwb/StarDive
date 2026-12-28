@@ -47,7 +47,8 @@ const SUBTYPE_IEEE_FLOAT: GUID = GUID::from_u128(0x0000_0003_0000_0010_8000_00aa
 
 use crate::audio::{
     AudioDeviceInfo, HighPassFilter, LinearResampler, LocalAec, Pcm20msPacketizer, PcmPacketizer, SampleFormat,
-    StreamFormat, TARGET_SAMPLE_RATE, match_device, mix_to_mono_f32, pcm16_mono_to_f32, write_mono_f32_to_output,
+    StreamFormat, TARGET_SAMPLE_RATE, match_device, max_render_pending_samples, mix_to_mono_f32, pcm16_mono_to_f32,
+    pop_playback_batch, push_render_pending, write_mono_f32_to_output,
 };
 
 /// Callback invoked for each legacy 24 kHz mono PCM16 wire packet (2732-char base64)
@@ -785,29 +786,41 @@ impl NativeAudioService {
 
     /// Stop any running session (or only the matching `stream_id` if provided).
     pub fn stop(&self, stream_id: Option<&str>) {
-        let prev = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            let matches_active = match (&st.active, stream_id) {
-                (Some(s), Some(target)) => s.stream_id == target,
-                (Some(_), None) => true,
-                (None, _) => false,
-            };
-            let matches_pending = match (&st.pending_stream_id, stream_id) {
-                (Some(p), Some(target)) => p == target,
-                (_, None) => true,
-                (None, _) => false,
-            };
-            if stream_id.is_none() || matches_active || matches_pending {
-                st.generation = st.generation.wrapping_add(1);
-            }
-            if matches_pending {
-                st.pending_stream_id = None;
-            }
-            if matches_active { st.active.take() } else { None }
-        };
-        if let Some(session) = prev {
+        if let Some(session) = self.take_session(stream_id) {
             session.shutdown();
         }
+    }
+
+    /// Invalidate pending starts and signal WASAPI synchronously. Only the
+    /// detached, old session can be joined by the reaper.
+    pub fn interrupt(&self) {
+        if let Some(session) = self.take_session(None) {
+            session.stop_flag.store(true, Ordering::Release);
+            session.stop_event.signal();
+            session.ring.clear();
+            thread::spawn(move || session.shutdown());
+        }
+    }
+
+    fn take_session(&self, stream_id: Option<&str>) -> Option<ActiveSession> {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let matches_active = match (&st.active, stream_id) {
+            (Some(s), Some(target)) => s.stream_id == target,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        let matches_pending = match (&st.pending_stream_id, stream_id) {
+            (Some(p), Some(target)) => p == target,
+            (_, None) => true,
+            (None, _) => false,
+        };
+        if stream_id.is_none() || matches_active || matches_pending {
+            st.generation = st.generation.wrapping_add(1);
+        }
+        if matches_pending {
+            st.pending_stream_id = None;
+        }
+        if matches_active { st.active.take() } else { None }
     }
 
     fn clear_pending_if_current(&self, my_gen: u64) {
@@ -827,7 +840,7 @@ impl NativeAudioService {
         on_packet: PacketCallback,
         on_status: Option<StatusCallback>,
     ) -> Result<StartInfo, String> {
-        self.start_inner(config, PacketSink::Base64(on_packet), on_status)
+        self.start_inner(config, PacketSink::Base64(on_packet), on_status, None)
     }
 
     /// Start native WASAPI mic capture (and optional loopback + local AEC), emitting
@@ -839,7 +852,21 @@ impl NativeAudioService {
         on_pcm: RawPcmCallback,
         on_status: Option<StatusCallback>,
     ) -> Result<StartInfo, String> {
-        self.start_inner(config, PacketSink::Raw20ms(on_pcm), on_status)
+        self.start_inner(config, PacketSink::Raw20ms(on_pcm), on_status, None)
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).generation
+    }
+
+    pub fn start_current(
+        &self,
+        generation: u64,
+        config: CaptureConfig,
+        on_pcm: RawPcmCallback,
+        on_status: Option<StatusCallback>,
+    ) -> Result<StartInfo, String> {
+        self.start_inner(config, PacketSink::Raw20ms(on_pcm), on_status, Some(generation))
     }
 
     fn start_inner(
@@ -847,9 +874,13 @@ impl NativeAudioService {
         config: CaptureConfig,
         sink: PacketSink,
         on_status: Option<StatusCallback>,
+        expected: Option<u64>,
     ) -> Result<StartInfo, String> {
         let (my_gen, prev) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if expected.is_some_and(|g| g != st.generation) {
+                return Err("capture cancelled".into());
+            }
             st.generation = st.generation.wrapping_add(1);
             let next_gen = st.generation;
             st.pending_stream_id = Some(config.stream_id.clone());
@@ -1299,7 +1330,7 @@ struct OpenedRender {
 unsafe fn open_render_stream(enumerator: &IMMDeviceEnumerator, ready_event: HANDLE) -> Result<OpenedRender, String> {
     let dev = unsafe { enumerator.GetDefaultAudioEndpoint(eRender, eConsole) }
         .map_err(|e| format!("wasapi: no default render device: {e}"))?;
-    let client: IAudioClient =
+    let mut client: IAudioClient =
         unsafe { dev.Activate(CLSCTX_ALL, None) }.map_err(|e| format!("wasapi: activate render IAudioClient: {e}"))?;
     let mix_ptr = unsafe { client.GetMixFormat() }.map_err(|e| format!("wasapi: render GetMixFormat: {e}"))?;
     let format = unsafe { parse_wave_format(mix_ptr) };
@@ -1324,6 +1355,11 @@ unsafe fn open_render_stream(enumerator: &IMMDeviceEnumerator, ready_event: HAND
             return Ok(());
         }
         event_driven = false;
+        // Re-activate a fresh IAudioClient before polling fallback so a partial
+        // event-driven initialization (Initialize OK, SetEventHandle failed)
+        // never fails with AUDCLNT_E_ALREADY_INITIALIZED.
+        client = unsafe { dev.Activate(CLSCTX_ALL, None) }
+            .map_err(|e| format!("wasapi: re-activate render IAudioClient: {e}"))?;
         unsafe { client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 500_000, 0, mix_ptr, None) }
             .map_err(|e| format!("wasapi: render Initialize: {e}"))
     })();
@@ -1352,6 +1388,24 @@ unsafe fn open_render_stream(enumerator: &IMMDeviceEnumerator, ready_event: HAND
 const MAX_PLAYBACK_QUEUE_SAMPLES: usize = TARGET_SAMPLE_RATE as usize * 8;
 /// Release idle WASAPI render endpoint after 2 seconds of silence.
 const RENDER_IDLE_CLOSE: Duration = Duration::from_secs(2);
+
+#[cfg(test)]
+#[test]
+fn emergency_invalidates_pending_mic_start_without_opening_devices() {
+    let service = NativeAudioService::new();
+    let generation = service.generation();
+    service.interrupt();
+    let cfg = CaptureConfig {
+        stream_id: "old".into(),
+        device_id: None,
+        device_label: None,
+        echo_cancel: false,
+        process_loopback: None,
+    };
+    let result = service.start_current(generation, cfg, Arc::new(|_, _, _| unreachable!()), None);
+    assert_eq!(result.unwrap_err(), "capture cancelled");
+    assert!(service.state.lock().unwrap().active.is_none());
+}
 
 struct PlaybackState {
     queue: VecDeque<f32>,
@@ -1419,7 +1473,7 @@ impl NativeVoicePlayer {
         }
         let (lock, cv) = &*self.state;
         if let Ok(mut guard) = lock.lock() {
-            if guard.stopped {
+            if guard.stopped || super::interrupt::check().is_err() {
                 return;
             }
             for s in mono {
@@ -1549,6 +1603,10 @@ fn run_render_worker(
     };
 
     loop {
+        let pending_out_cap = current.as_ref().map_or(MAX_PLAYBACK_QUEUE_SAMPLES, |s| {
+            max_render_pending_samples(s.format.sample_rate)
+        });
+
         // 1. Check stop / flush / drain incoming 24 kHz samples.
         let (stopped, flushed, has_more) = {
             let (lock, cv) = &*state;
@@ -1557,24 +1615,25 @@ fn run_render_worker(
                 Err(_) => break,
             };
             // Sleep cheaply when no render stream is open and nothing is queued.
-            if current.is_none() && guard.queue.is_empty() && !guard.stopped {
+            if current.is_none() && guard.queue.is_empty() && guard.flush_epoch == seen_flush && !guard.stopped {
                 guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
             }
             if guard.stopped {
                 (true, false, false)
             } else {
-                let flushed = guard.flush_epoch != seen_flush;
-                if flushed {
-                    seen_flush = guard.flush_epoch;
-                }
-                in_scratch.clear();
-                let take = guard.queue.len().min(4096);
-                for _ in 0..take {
-                    if let Some(s) = guard.queue.pop_front() {
-                        in_scratch.push(s);
-                    }
-                }
-                (false, flushed, !guard.queue.is_empty())
+                // `pop_playback_batch` leaves post-flush samples intact in `guard.queue`
+                // and pauses draining when `pending_out` reaches its 8 s hardware cap.
+                let st = &mut *guard;
+                let flushed = pop_playback_batch(
+                    &mut st.queue,
+                    st.flush_epoch,
+                    &mut seen_flush,
+                    pending_out.len(),
+                    pending_out_cap,
+                    4096,
+                    &mut in_scratch,
+                );
+                (false, flushed, !st.queue.is_empty())
             }
         };
 
@@ -1583,6 +1642,8 @@ fn run_render_worker(
         }
 
         if flushed {
+            // Only clear stale resampled output and the hardware buffer; never discard
+            // post-flush samples already sitting in `guard.queue`.
             pending_out.clear();
             in_scratch.clear();
             if let Some(ref stream) = current {
@@ -1593,7 +1654,7 @@ fn run_render_worker(
                     let _ = stream.client.Start();
                 }
             }
-            idle_since = Some(std::time::Instant::now());
+            idle_since = (!has_more).then(std::time::Instant::now);
             continue;
         }
 
@@ -1629,7 +1690,10 @@ fn run_render_worker(
             idle_since = None;
             resampled.clear();
             resampler.process(&in_scratch, &mut resampled);
-            pending_out.extend(resampled.iter().copied());
+            let cap = current.as_ref().map_or(MAX_PLAYBACK_QUEUE_SAMPLES, |s| {
+                max_render_pending_samples(s.format.sample_rate)
+            });
+            push_render_pending(&mut pending_out, &resampled, cap);
         }
 
         let Some(ref stream) = current else {

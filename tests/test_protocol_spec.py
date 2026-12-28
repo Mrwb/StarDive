@@ -424,7 +424,11 @@ def test_every_frame_of_a_fake_session_validates(brain_os, monkeypatch):
         await drive(s, ws, sent, lambda ev: ev["type"] == "task.updated" and ev["data"]["state"] in ("done", "stopped"))
         # A gated action in background mode for a target-bound client: confirm.request, then denial.
         # (Deleting asks; holding keys no longer does.)
-        s.mode, s.modes, s.target_app = ExecutionMode.BACKGROUND, {ExecutionMode.DRIVE, ExecutionMode.BACKGROUND}, "FixtureApp"
+        s.mode, s.modes, s.target_app = (
+            ExecutionMode.BACKGROUND,
+            {ExecutionMode.DRIVE, ExecutionMode.BACKGROUND},
+            "FixtureApp",
+        )
         used.append(confirmed_combo(s))
         work = asyncio.create_task(s.call("act", lines=[used[-1]]))
         await drive(s, ws, sent, lambda ev: ev["type"] == "confirm.request")
@@ -579,6 +583,15 @@ def test_swift_codable_fields_agree_with_the_spec():
         if schema["x-direction"] == C2B:
             always = {f for f, (_, opt) in fields.items() if not opt}
             assert required <= always, f"{swift_name} may omit required {sorted(required - always)}"
+
+
+def test_recording_transcript_is_separate_from_voice_approval():
+    recording = dict(role="user", text="允许本次", final=True, acting=False, recording_seq=42)
+    assert not errors(envelope("live.transcript", recording))
+    for extra in (dict(acting=True), dict(final=False), dict(confirm_id="c", audio_seq=42)):
+        assert errors(envelope("live.transcript", recording | extra))
+    for extra in (dict(discard=True), dict(pointer=dict(x=0, y=0))):
+        assert errors(envelope("input.audio.end", dict(transcribe_only="raixis") | extra))
 
 
 def test_live_transcript_after_reply_and_acting_flags_validate_against_spec():

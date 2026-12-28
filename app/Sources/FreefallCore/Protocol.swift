@@ -25,6 +25,8 @@ public enum EventType {
     public static let answerInsert = "answer.insert"
     /// The user cleared, dismissed or paused drawings, or one moved (docs/draw.md).
     public static let drawEvent = "draw.event"
+    /// User interaction or timer callback emitted from an active micro-surface.
+    public static let uiAction = "ui.action"
     // brain -> client
     public static let liveState = "live.state"
     public static let liveTranscript = "live.transcript"
@@ -42,6 +44,8 @@ public enum EventType {
     public static let taskUpdated = "task.updated"
     public static let clockReport = "clock.report"
     public static let error = "error"
+    public static let uiSurface = "ui.surface"
+    public static let uiSurfaceClose = "ui.surface.close"
 }
 
 /// `{"type", "id", "session", "ts", "data"}`.
@@ -165,13 +169,13 @@ public struct SessionCreate: Codable, Equatable, Sendable {
 /// the offline fake stay reachable from `stardive-client` for development only.
 public enum LiveProviders {
     public static let appDefault = "gemini-live:gemini-live-1"
-    static let skydiveModel = "qwen3.8-omni-flash-realtime"
-    public static let qwenDirect = "qwen-direct:\(skydiveModel)"
-    public static let raixisSkydive = "raixis-realtime:\(skydiveModel)"
+    static let stardiveModel = "qwen3.8-omni-flash-realtime"
+    public static let qwenDirect = "qwen-direct:\(stardiveModel)"
+    public static let raixisStarDive = "raixis-realtime:\(stardiveModel)"
 
-    public static func isSkydive(_ spec: String?) -> Bool {
+    public static func isStarDive(_ spec: String?) -> Bool {
         guard let spec else { return false }
-        return spec == qwenDirect || spec == raixisSkydive || spec.hasPrefix("qwen-direct:")
+        return spec == qwenDirect || spec == raixisStarDive || spec.hasPrefix("qwen-direct:")
     }
 
     public static let appVendors: Set<String> = ["gemini-live", "gemini", "gemini-duplex", "openai-realtime", "realtime", "openai", "qwen-direct"]
@@ -318,6 +322,7 @@ public struct LiveTranscript: Codable, Equatable, Sendable {
     public var final: Bool?
     public var confirm_id: String?
     public var audio_seq: UInt32?
+    public var recording_seq: UInt32?
     public var kind: String?
     public var options: [String]?
     public var after_reply: Bool?
@@ -944,8 +949,60 @@ public struct ErrorEvent: Codable, Equatable, Sendable {
     }
 }
 
+public struct UIAction: Codable, Equatable, Sendable {
+    public var surface_id: String
+    public var action: String
+    public var epoch: Int?
+    public var context: JSONValue?
+
+    public init(surfaceID: String, action: String, epoch: Int? = nil, context: JSONValue? = nil) {
+        self.surface_id = surfaceID
+        self.action = action
+        self.epoch = epoch
+        self.context = context
+    }
+}
+
+public struct UISurface: Codable, Equatable, Sendable {
+    public var surface_id: String
+    public var op: String          // upsert | patch_data
+    public var placement: String   // island | corner_pill
+    public var lifecycle: String   // ephemeral | pinned
+    public var epoch: Int?
+    public var ttl_ms: Int?
+    public var fallback_text: String
+    public var components: [JSONValue]?
+    public var data: JSONValue?
+
+    public init(surfaceID: String, op: String = "upsert", placement: String, lifecycle: String,
+                epoch: Int? = nil, ttlMs: Int? = nil, fallbackText: String,
+                components: [JSONValue]? = nil, data: JSONValue? = nil) {
+        self.surface_id = surfaceID
+        self.op = op
+        self.placement = placement
+        self.lifecycle = lifecycle
+        self.epoch = epoch
+        self.ttl_ms = ttlMs
+        self.fallback_text = fallbackText
+        self.components = components
+        self.data = data
+    }
+}
+
+public struct UISurfaceClose: Codable, Equatable, Sendable {
+    public var surface_id: String
+    public var include_pinned: Bool?
+    public var reason: String?
+
+    public init(surfaceID: String, includePinned: Bool? = nil, reason: String? = nil) {
+        self.surface_id = surfaceID
+        self.include_pinned = includePinned
+        self.reason = reason
+    }
+}
+
 public enum StarDive {
-    public static let version = "0.0.25"
+    public static let version = "0.0.29"
     public static let clientName = "StarDive.app/0.0"
     /// Value put in kCGEventSourceUserData on every event StarDive posts, so the
     /// listen-only tap can tell agent input from user input. Same as the Python core.

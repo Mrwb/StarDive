@@ -43,6 +43,10 @@ const sleep=ms=>new Promise(done=>setTimeout(done,ms));
       await p.waitForSelector("#stop");
     }
     await settings.waitForSelector("#modes button");
+    if(await settings.isVisible("#onboardingModal")){
+      await settings.screenshot({path:path.join(evidence,"setup.png")});
+      await settings.click("#obClose");
+    }
     await settings.screenshot({path:path.join(evidence,"settings.png")});
     await island.screenshot({path:path.join(evidence,"island.png"),omitBackground:true});
     const click=(p,s)=>p.locator(s).evaluate(b=>b.click());
@@ -89,7 +93,7 @@ const sleep=ms=>new Promise(done=>setTimeout(done,ms));
       await settings.fill("#providerKey","discard-this-draft");
       await click(settings,'#tabs button:last-child');
       assert.equal(await settings.inputValue("#providerKey"),"");
-      assert.equal(await settings.isDisabled("#speechMode"),true);
+      assert.equal(await settings.isVisible("#gatewayVoice"),false);
       await settings.screenshot({path:path.join(evidence,"speech.png")});
       await click(settings,'#tabs button:first-child');
       await click(settings,'[data-provider="deepseek"]');

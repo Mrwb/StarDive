@@ -10,7 +10,7 @@ Covers:
 6. `Brain.run` early A->B->A oscillation circuit breaker when `max_turns` is configured high (e.g. 40).
 7. Fast-brain (`QwenDirectLiveAgent`) typed-text & live-voice handoff of `"帮我玩到2048"` to `merge_2048`
    (strictly preserving ADR 0001 text-only Raixis confirmation and `single_window=True` local execution).
-8. `SkydiveRuntime` opt-in `stall_limit` early halt.
+8. `StarDiveRuntime` opt-in `stall_limit` early halt.
 """
 
 from __future__ import annotations
@@ -18,7 +18,6 @@ from __future__ import annotations
 import asyncio
 import json
 from io import BytesIO
-from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -26,26 +25,24 @@ from PIL import Image, ImageDraw
 
 import brain_host
 from freefall.brain.prompt import build_context
-from freefall.config import LIVE_DEFAULT_MAX_STEPS, RAIXIS_SKYDIVE, Config
+from freefall.config import LIVE_DEFAULT_MAX_STEPS, Config
 from freefall.decide.fake import FakeDecider
 from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.providers.raixis import RaixisProvider
 from freefall.server import strategy
 from freefall.server.session import HEADER, Session
-from freefall.skydive.adapters import qwen_realtime
-from freefall.skydive.adapters.base import ModelSessionAdapter, TurnTelemetry
-from freefall.skydive.dsl import ActionCommand
-from freefall.skydive.progress import TaskProgress
-from freefall.skydive.runtime import ExecReceipt, SkydiveRuntime
-from freefall.skydive.vision import ScaledFrame, rgb_grid_to_luma
+from freefall.stardive.adapters import qwen_realtime
+from freefall.stardive.adapters.base import ModelSessionAdapter, TurnTelemetry
+from freefall.stardive.dsl import ActionCommand
+from freefall.stardive.progress import TaskProgress
+from freefall.stardive.runtime import ExecReceipt, StarDiveRuntime
+from freefall.stardive.vision import ScaledFrame
 from freefall.strategies.merge import MERGE
 from freefall.types import Frame
 from test_brain import _live
 from test_merge_board import sample as sample_2048
-from test_qwen_direct_session import _jpeg
-from test_qwen_live_control import Client
 from test_routines import App
-from test_skydive_wire_observer import CREATED, UPDATED, Socket
+from test_stardive_wire_observer import CREATED, UPDATED, Socket
 
 
 def _distinct_jpeg(page_idx: int, w: int = 640, h: int = 400) -> bytes:
@@ -125,7 +122,10 @@ class _SteppingWS:
                 self.commands.append(item["line"])
                 await self.session.receive(
                     json.dumps(
-                        {"type": "computer.command.results", "data": {"results": [{"cmd_id": item["cmd_id"], "ok": True}]}}
+                        {
+                            "type": "computer.command.results",
+                            "data": {"results": [{"cmd_id": item["cmd_id"], "ok": True}]},
+                        }
                     )
                 )
                 self._step += 1
@@ -230,9 +230,7 @@ def test_long_horizon_24_step_research_workflow_completes_with_milestones(monkey
             assert all("最后一步" not in txt for txt in adapter.seen_texts)
             # Soft milestone notice emitted as non-final live.transcript
             milestones = [
-                m["data"]
-                for m in ws.messages
-                if m.get("type") == "live.transcript" and m["data"].get("final") is False
+                m["data"] for m in ws.messages if m.get("type") == "live.transcript" and m["data"].get("final") is False
             ]
             assert len(milestones) >= 1 and "进展同步" in milestones[0]["text"]
             say_msgs = [m["data"]["text"] for m in ws.messages if m.get("type") == "say"]
@@ -298,8 +296,8 @@ def test_empty_ab_oscillation_keeps_watchdog_full_screen_then_halts_early(monkey
             assert agent.stats["watchdog_fires"] >= 1
             assert agent.stats["stall_halts"] == 1
             assert any("[Watchdog]" in txt and "震荡" in txt for txt in adapter.seen_texts)
-            assert adapter.seen_tiers[2] == "cruise"
-            assert agent.stats["auto_inspect_steps"] == 0
+            assert adapter.seen_tiers[2] == "inspect"
+            assert agent.stats["auto_inspect_steps"] == 1
             say_msgs = [m["data"] for m in ws.messages if m.get("type") == "say"]
             assert len(say_msgs) == 1
             assert "停滞" in say_msgs[0]["text"] and "循环" in say_msgs[0]["text"]
@@ -327,8 +325,9 @@ def test_anti_pseudo_progress_monotonic_scroll_decay_halts_infinite_feed(monkeyp
         await agent.start()
         try:
             await agent._run_utterance(None, "往下找目标条目", text_input=True)
-            # 6 productive scrolls allowed, then 5 decay steps -> halts at 11 steps (not 25 or 64!)
-            assert 10 <= len(adapter.seen_texts) <= 12
+            # 12 productive scrolls plus 5 stalled steps. The watchdog gets a full view before pausing.
+            assert len(adapter.seen_texts) == 17
+            assert adapter.seen_tiers[15] == "inspect"
             assert agent.stats["stall_halts"] == 1
             assert any("[Watchdog]" in t and "连续滚动" in t for t in adapter.seen_texts)
             say_msgs = [m["data"]["text"] for m in ws.messages if m.get("type") == "say"]
@@ -356,7 +355,7 @@ def test_anti_pseudo_progress_duplicate_and_pure_internal_note_loop_halts():
     assert v3.progressed is False and v3.stall_score == pytest.approx(3.0)
     assert "[Watchdog]" in v3.watchdog_hint and "笔记" in v3.watchdog_hint
 
-    v4 = progress.evaluate_step(verbs=["note"], novel_note_written=False)
+    progress.evaluate_step(verbs=["note"], novel_note_written=False)
     v5 = progress.evaluate_step(verbs=["note"], novel_note_written=False)
     assert v5.should_halt is True and v5.halt_reason == "internal_loop"
 
@@ -376,7 +375,9 @@ def test_anti_pseudo_progress_slow_cycle_page_revisit_and_observe_separation(mon
     # Return to f0 -> caught as cycle/oscillation immediately (+2.0)!
     v_cyc = p.evaluate_step(verbs=["click"], before_jpeg=f2, after_jpeg=f0, page_key=("Chrome", "SearchHub"))
     assert v_cyc.is_cycle is True and v_cyc.stall_score == pytest.approx(2.0)
-    assert p.evaluate_step(verbs=["click"], before_jpeg=f0, after_jpeg=f3, page_key=("Chrome", "Doc3")).progressed is True
+    assert (
+        p.evaluate_step(verbs=["click"], before_jpeg=f0, after_jpeg=f3, page_key=("Chrome", "Doc3")).progressed is True
+    )
 
     # B. Pure observe steps (`inspect`, `load_history`) do NOT consume action budget,
     #    but >2 consecutive observe steps penalize stall_score!
@@ -691,11 +692,11 @@ def test_fastbrain_2048_non_raixis_provider_does_not_bypass_adr_boundary(tmp_pat
 
 
 # ---------------------------------------------------------------------------
-# 8. SkydiveRuntime opt-in stall_limit halts loop early
+# 8. StarDiveRuntime opt-in stall_limit halts loop early
 # ---------------------------------------------------------------------------
 
 
-def test_skydive_runtime_opt_in_stall_limit_halts_empty_loop():
+def test_stardive_runtime_opt_in_stall_limit_halts_empty_loop():
     static_jpg = _distinct_jpeg(0)
 
     class _StaticEnv:
@@ -726,7 +727,7 @@ def test_skydive_runtime_opt_in_stall_limit_halts_empty_loop():
 
     async def run():
         adapter = _ScriptedAdapter(["wait 0\n"] * 20)
-        rt = SkydiveRuntime(adapter, _StaticEnv(), max_steps=20, stall_limit=4.0, settle_delay_s=0.0)
+        rt = StarDiveRuntime(adapter, _StaticEnv(), max_steps=20, stall_limit=4.0, settle_delay_s=0.0)
         ep = await rt.run_episode(user_text="等待加载完成")
         assert ep.final_status == "stuck"
         assert len(ep.steps) == 4

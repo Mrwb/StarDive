@@ -26,13 +26,13 @@ from PIL import Image, ImageDraw
 from freefall.config import Config
 from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.server.session import Session
-from freefall.skydive.adapters.base import ModelSessionAdapter, TurnTelemetry
-from freefall.skydive.roi_guard import (
+from freefall.stardive.adapters.base import ModelSessionAdapter, TurnTelemetry
+from freefall.stardive.roi_guard import (
     ROIGuardResult,
     check_frame_roi_mutation,
     check_tile_grid_roi_mutation,
 )
-from freefall.skydive.vision import (
+from freefall.stardive.vision import (
     TILE_GRID_COLS,
     TILE_GRID_ROWS,
     TileDiffDetector,
@@ -403,7 +403,7 @@ def test_qwen_direct_pre_click_roi_guard_uses_zero_decode_grid_and_blocks_20x20_
         s.ring.push(newer_frame)
         agent = s.live = QwenDirectLiveAgent(s, adapter=_NoopAdapter())
 
-        from freefall.skydive.dsl import ActionCommand
+        from freefall.stardive.dsl import ActionCommand
 
         def _forbid_decode(*args, **kwargs):
             raise AssertionError("pre-click ROI guard must not decode JPEGs when tile_grid_rgb is present")
@@ -418,11 +418,20 @@ def test_qwen_direct_pre_click_roi_guard_uses_zero_decode_grid_and_blocks_20x20_
         assert not [m for m in sent_msgs if m.get("type") == "computer.commands"]
         # Receipt must never leak physical pixel dimensions
         assert not PIXEL_DIM_RE.search(receipt)
-        # After 2 re-observations on mutated frames, the 3rd consecutive mutation fails closed.
-        _, ctrl2 = await agent._dispatch_dsl(cmd, raw_frame, frame_ts=time.monotonic())
-        _, ctrl3 = await agent._dispatch_dsl(cmd, raw_frame, frame_ts=time.monotonic())
-        assert ctrl2 == "observe" and ctrl3 == "failed"
-        assert not [m for m in sent_msgs if m.get("type") == "computer.commands"]
+        # Replan on the previously seen swap. A further change goes to the native gate.
+        delivered = []
+
+        async def accept(lines, *, step):
+            delivered.extend(lines)
+            step.sent = True
+            step.acknowledged_at = s.clock.now()
+
+        monkeypatch.setattr(s, "live_act", accept)
+        agent.heartbeat_s = 0
+        s.ring.push(_make_frame(before, seq=3, t=10.4, with_grid=True))
+        receipt, control = await agent._dispatch_dsl(cmd, newer_frame, time.monotonic())
+        assert control == "observe" and receipt.startswith("dispatched_")
+        assert delivered == [f"click {bx} {by}"]
         await agent.close()
 
     asyncio.run(run())

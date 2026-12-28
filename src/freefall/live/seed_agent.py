@@ -12,6 +12,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
+from . import spoken_decision
 from .. import __version__, draw
 from ..audio.utterance import is_stop
 from ..audio.voice import INTENT_COMPLETE
@@ -20,6 +21,7 @@ from ..config import RAIXIS_REALTIME
 from ..commands import GRID, Command, parse_line, quote
 from ..decide import base as dq
 from ..types import Frame, ToolSpec
+from freefall.ui_surface import CAP_UI_SURFACE, UI_TOOL
 from .agent import (
     ACT_LINE_LIMIT,
     NOT_PLAYING,
@@ -442,6 +444,7 @@ class SeedRealtimeAgent(LiveAgent):
         self._feedback = _ActionFeedback()
         self._encoder = ViewEncoder()
         self._pending_bytes = 0
+        self.windows_filter = None
         self._wake = WakeBuffer() if self.backend.name == RAIXIS_REALTIME else None
         self.hosted = HostedTasks(self) if self._wake else None
         self.confirmation = None
@@ -519,6 +522,14 @@ class SeedRealtimeAgent(LiveAgent):
                 "仅在切换界面、输入或提交等需要核实结果的批次填写 description 描述预期画面，简单单击可留空。"
                 "effect=unknown 时看新画面，needs_replan=true 时根据新状态重新规划。严禁自动重发。"
             )
+        if not self.hosted and CAP_UI_SURFACE in getattr(self.s, "capabilities", ()):
+            tools.append(UI_TOOL)
+            instructions += (
+                "\n需要展示本地倒计时、秒表、可勾选待办便签、结构化复制/填入信息卡或富信息多候选列表时调用 ui 工具"
+                '（倒计时 preset="countdown" 传 duration_s 与 label；便签 preset="checklist"；'
+                '键值提取 preset="keyvalue"；多候选 preset="choices"；关闭 op="close"）。'
+                "严禁用 ui 替代高危确认或系统授权。"
+            )
         if self.hosted:
             tools = [SUBMIT]
         live_context = getattr(self.s, "live_context", None)
@@ -570,7 +581,7 @@ class SeedRealtimeAgent(LiveAgent):
             not self.hosted
             or self.confirmation
             or not s.owner
-            or "ax.controls" not in s.capabilities
+            or ("ax.controls" not in s.capabilities and not key.startswith("local-"))
             or s.current not in s.user_tasks
             or s.live is not self
             or self.closed
@@ -595,10 +606,11 @@ class SeedRealtimeAgent(LiveAgent):
         self._approval_mic = None
         self.hosted.clear()
         self._answered_control = True
-        if text.strip().rstrip("。.!！").lower() in {"拒绝", "取消", "不允许", "reject"}:
+        if spoken_decision.declined(text):
             s.resolve(key, False)
             return
-        if not start or not (match := re.fullmatch(r"(允许本次|allow once)[。.!！]?", text.strip().lower())):
+        phrase = spoken_decision.affirmative(text)
+        if not start or not phrase:
             return
         item, seq = start
         if (
@@ -618,7 +630,7 @@ class SeedRealtimeAgent(LiveAgent):
             return
         # Never approve on the brain. The client still needs this exact visible
         # card and a post-settle live microphone packet, and makes the decision.
-        await s.emit("live.transcript", role="user", final=True, text=match[1], confirm_id=key, audio_seq=seq)
+        await s.emit("live.transcript", role="user", final=True, text=phrase, confirm_id=key, audio_seq=seq)
 
     def _observe(self, kind: str) -> None:
         self.timing.observe(kind)
@@ -645,6 +657,9 @@ class SeedRealtimeAgent(LiveAgent):
     def pause_audio(self) -> bool:
         if not super().pause_audio():
             return False
+        if self.windows_filter is not None:
+            self._generation += 1
+            self._wake.reset()
         self._pending_bytes = 0
         discard = getattr(self.backend, "discard_input_audio", None)
         if callable(discard):
@@ -655,6 +670,8 @@ class SeedRealtimeAgent(LiveAgent):
         return True
 
     async def close(self, *, keep_task: bool = False) -> None:
+        if self.windows_filter is not None:
+            self.windows_filter.speaker.end_call()
         if self.hosted:
             self.hosted.clear()
         try:
@@ -824,7 +841,14 @@ class SeedRealtimeAgent(LiveAgent):
                 active = False
             if generation != self._generation:
                 partial.clear()
+                if self.windows_filter is not None:
+                    self.windows_filter.reset()
                 generation = self._generation
+            if self.windows_filter is not None:
+                chunk = await self.windows_filter.feed(chunk)
+                if self.closed or self._audio_paused or generation != self._generation:
+                    self.windows_filter.reset()
+                    continue
             partial.extend(chunk)
             while len(partial) >= PACKET:
                 packet = bytes(partial[:PACKET])
@@ -1259,7 +1283,11 @@ class SeedRealtimeAgent(LiveAgent):
         if ev.kind == "tool_call":
             timeline_mark(
                 "seed_tool_"
-                + (ev.name if ev.name in ("act", "run_code", "inspect", "draw", "say", "submit_task") else "other")
+                + (
+                    ev.name
+                    if ev.name in ("act", "run_code", "inspect", "draw", "say", "ui", "submit_task")
+                    else "other"
+                )
             )
             with self.probe.tool(ev.call_id, ev.name):
                 await self._handle_event(ev)
@@ -1290,6 +1318,12 @@ class SeedRealtimeAgent(LiveAgent):
             self._feedback.suppressed = True
             return {"ok": False, "error": "action_result_unconfirmed"}
         return await super().tool_say(text)
+
+    async def tool_ui(self, **kwargs) -> dict:
+        if self._feedback.withhold:
+            self._feedback.suppressed = True
+            return {"ok": False, "error": "action_result_unconfirmed"}
+        return await super().tool_ui(**kwargs)
 
     async def _handle_event(self, ev: LiveEvent) -> None:
         if self.hosted:
