@@ -1541,10 +1541,19 @@ const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 
 #[derive(Default)]
 struct PendingFrame {
+    animating: bool,
     acks: Vec<(Option<u64>, mpsc::SyncSender<bool>)>,
 }
 
 impl PendingFrame {
+    // A stroke or fade can finish between ticks, including when Reduce Motion is enabled.
+    // Paint its final state once before letting the overlay go idle.
+    fn animation_tick(&mut self, board: &DrawBoard, now_s: f64, reduce_motion: bool) -> bool {
+        let was_animating = self.animating;
+        self.animating = board.any_animating(now_s, reduce_motion);
+        self.animating || (was_animating && !board.items.is_empty())
+    }
+
     fn draw(
         &mut self,
         board: &mut DrawBoard,
@@ -1621,7 +1630,10 @@ fn run_overlay_service(rx: mpsc::Receiver<OverlayMsg>, mut exclude_capture: bool
         }
         let now_s = t0.elapsed().as_secs_f64();
         let cooling_down = overlay.is_none() && !backoff.can_attempt(now_inst);
-        let active = !cooling_down && (board.any_animating(now_s, reduce_motion) || pointer.is_active());
+        let active = !cooling_down
+            && ((pending.animating && !board.items.is_empty())
+                || board.any_animating(now_s, reduce_motion)
+                || pointer.is_active());
         let timeout = if cooling_down {
             backoff
                 .next_retry_wait(now_inst)
@@ -1728,6 +1740,7 @@ fn run_overlay_service(rx: mpsc::Receiver<OverlayMsg>, mut exclude_capture: bool
             dirty = true;
         }
 
+        dirty |= pending.animation_tick(&board, t_now, reduce_motion);
         let has_content = !board.items.is_empty() || pointer_frame.is_some();
         if !has_content {
             if let Some(ref ov) = overlay {
@@ -1792,7 +1805,7 @@ fn run_overlay_service(rx: mpsc::Receiver<OverlayMsg>, mut exclude_capture: bool
                 dirty = true;
             }
             ov.pump_messages();
-            if dirty || board.any_animating(t_now, reduce_motion) || pointer_frame.is_some() {
+            if dirty {
                 let matching_pointer = pointer_frame
                     .as_ref()
                     .filter(|_| pointer.region().is_none_or(|r| r == active_region));
@@ -1956,6 +1969,36 @@ mod tests {
             assert!(!ack.try_recv().unwrap());
             assert!(board.items.is_empty());
         }
+    }
+
+    #[test]
+    fn ink_paints_once_more_when_motion_stops_or_the_last_tick_arrives_late() {
+        let mut board = DrawBoard::default();
+        let ev = crate::draw::RawDrawEvent::from_value(&serde_json::json!({
+            "shape": "arrow", "args": {"x1": 10, "y1": 20, "x2": 150, "y2": 20, "keep": true}
+        }))
+        .unwrap();
+        board.apply_at(&ev, 1.0);
+        // Reduced motion skips the stroke, but the 150 ms fade still needs to finish.
+        assert!(board.items[0].progress(1.16, false) < 0.8);
+        assert!(board.items[0].opacity(1.016) < 0.2);
+        for (t, reduced, next, next_reduced) in [
+            (1.16, false, 1.18, true),
+            (1.016, true, 1.18, true),
+            (1.38, false, 1.50, false),
+        ] {
+            let mut frame = PendingFrame::default();
+            assert!(frame.animation_tick(&board, t, reduced));
+            assert!(!board.any_animating(next, next_reduced));
+            assert!(frame.animation_tick(&board, next, next_reduced));
+            assert!(!frame.animation_tick(&board, next + 0.016, next_reduced));
+        }
+
+        let mut frame = PendingFrame::default();
+        assert!(frame.animation_tick(&board, 1.16, false));
+        board.items.clear();
+        assert!(!frame.animation_tick(&board, 1.18, true));
+        assert!(!frame.animating);
     }
 
     #[test]
