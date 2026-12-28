@@ -2260,6 +2260,91 @@ def test_downscaled_cruise_click_triggers_pre_click_native_roi_confirm_before_di
     assert len(ws_to.executed_lines) == 1
 
 
+@pytest.mark.parametrize(
+    "point, initial, commands, expected",
+    [
+        (False, "inspect 20 30", ["wait 20"], [None, None]),
+        (True, "inspect 250 250", ["wait 20"], [None, None]),
+        (True, "inspect 20 30", ["wait 20"], [[20, 30], [20, 30]]),
+        (True, "click 20 30", ["wait 20"], [[20, 30], [20, 30]]),
+        (True, "inspect 20 30", ["inspect 40 60", "inspect"], [[20, 30], [20, 30], [20, 30]]),
+        (True, "inspect 20 30", ["inspect"], [[20, 30], None]),
+        (True, "inspect 20 30", ["click 20 30"], [[20, 30]]),
+        (True, "inspect 120 100", ["click 120 100"] * 3, [[120, 100]] * 3),
+    ],
+)
+def test_native_inspect_binds_the_displaced_point_to_its_own_region(monkeypatch, point, initial, commands, expected):
+    async def run():
+        ws = AsyncMock(request=None)
+        session = Session(Config(provider="fake:scripted", stt="none"), ws)
+        session.mode = "drive"
+        session.modes.add("drive")
+        session.capabilities.update({"frame.inspect", "frame.inspect.region"})
+        if point:
+            session.capabilities.add("frame.inspect.region.focus")
+        session.displays = {1: {"id": 1, "width_pt": 3840, "height_pt": 2160, "scale": 1, "origin": [-3840, 0]}}
+        replies = [cmd + "\n" for cmd in [initial, *commands, "done ok"]]
+        adapter = _RecordingRealtimeAdapter(monkeypatch, replies)
+        agent = session.live = QwenDirectLiveAgent(session, adapter=adapter, db_path=":memory:")
+        requests = []
+        image = _jpeg_bytes(Image.new("RGB", (1280, 720), "blue"))
+
+        async def show(seq, region=None):
+            data = {"width": 1280, "height": 720, "display": 1, "seq": seq, "scale": 1}
+            if region is not None:
+                data["crop_region"] = region
+            await session.receive(HEADER.pack(1, float(seq), seq) + image)
+            await session.receive(
+                json.dumps(
+                    {"id": f"m{seq}", "session": session.id, "type": "media.frame.meta", "ts": seq, "data": data}
+                )
+            )
+
+        async def send(raw):
+            msg = json.loads(raw)
+            if msg["type"] == "frame.request":
+                req = msg["data"]
+                requests.append(req)
+                region = req.get("region")
+                # Without the point the same edge request frames the neighbouring window.
+                if region == [0, 0, 500, 500] and "focus" not in req:
+                    region = [111, 112, 277, 277]
+                await show(len(requests) + 1, region)
+
+        ws.send.side_effect = send
+        await agent.start()
+        try:
+            await show(1)
+            await agent._run_utterance(None, "查看左上角图标", text_input=True)
+            assert requests[0]["region"] == [0, 0, 500, 500]
+            assert [r.get("focus") for r in requests] == expected
+            assert all("focus" not in r for r, f in zip(requests, expected) if f is None)
+            assert adapter.frames[1].crop_region == ((0, 0, 500, 500) if expected[0] else (111, 112, 277, 277))
+            assert not any(json.loads(c.args[0])["type"] == "computer.commands" for c in ws.send.await_args_list)
+            if commands[-1] == "inspect" and len(commands) == 1:
+                assert "region" not in requests[-1]
+            if commands[-1].startswith("click "):
+                assert agent.stats["last_error"] == "roi_coord_frame_mismatch"
+        finally:
+            await session.close()
+
+    asyncio.run(run())
+
+
+def test_edge_echo_preserves_true_fixed_points_and_rounded_local_coordinates():
+    from freefall.live.qwen_direct import _is_roi_fullscreen_coord_echo
+
+    def echo(point, local, rect=(0.0, 0.0, 500.0, 500.0)):
+        cmd = ActionCommand("click", {"x": local[0], "y": local[1]})
+        return _is_roi_fullscreen_coord_echo(cmd, point, rect, sent_focus=point)
+
+    assert echo((20, 30), (20, 30))
+    assert not echo((20, 30), (40, 60))
+    assert not echo((2, 2), (3, 3))
+    assert not echo((0, 0), (0, 0))
+    assert not echo((1000, 1000), (1000, 1000), (500.0, 500.0, 500.0, 500.0))
+
+
 def test_funnel_geometry_helpers_l1_window_discovery_and_l2_strict_narrowing():
     from freefall.stardive.vision import (
         clamp_funnel_subbbox_region_norm,
