@@ -8,6 +8,7 @@ names, URLs, paths, screen pixels/text, or free-form model replies.
 
 from __future__ import annotations
 
+import math
 import re
 import sys
 from datetime import datetime, timezone
@@ -22,7 +23,7 @@ DEFAULT_LOG_LIMIT = 300
 DEFAULT_LINE_LIMIT = 400
 
 AGENTS = frozenset({"stardive", "planner", "seed"})
-EVENTS = frozenset({"session_start", "step", "tool", "turn_end", "session_end", "speaker_rejected"})
+EVENTS = frozenset({"session_start", "step", "timing", "tool", "turn_end", "session_end", "speaker_rejected"})
 SPEAKER_REASONS = frozenset(
     {
         "too_short",
@@ -142,6 +143,7 @@ RECEIPTS = frozenset(
         "no_frame",
         "cancelled",
         "authority_blocked",
+        "post_permission_denied",
         "denied",
         "error",
         "none",
@@ -238,7 +240,16 @@ _KEY_ORDER: tuple[str, ...] = (
     "barge",
     "ws_roll",
     "compactions",
+    "fseq",
+    "cap_send_ms",
+    "frame_age_ms",
+    "prep_ms",
+    "submit_tok_ms",
     "ttft_ms",
+    "tok_ready_ms",
+    "disp_ack_ms",
+    "send_inj_ms",
+    "cap_inj_ms",
     "dur_ms",
     "in_tok",
     "out_tok",
@@ -269,7 +280,16 @@ _INT_KEYS = frozenset(
         "barge",
         "ws_roll",
         "compactions",
+        "fseq",
+        "cap_send_ms",
+        "frame_age_ms",
+        "prep_ms",
+        "submit_tok_ms",
         "ttft_ms",
+        "tok_ready_ms",
+        "disp_ack_ms",
+        "send_inj_ms",
+        "cap_inj_ms",
         "dur_ms",
         "in_tok",
         "out_tok",
@@ -450,7 +470,11 @@ def _sanitize_field(key: str, value: object) -> str | None:
         if isinstance(value, bool):
             return None
         if isinstance(value, (int, float)):
+            if not math.isfinite(value):
+                return None
             n = int(round(value))
+            if key == "fseq":
+                return str(n) if 0 <= n <= 0xFFFF_FFFF else None
             return str(max(0, min(n, 999_999_999)))
         return None
     if key in ("src", "sent"):
