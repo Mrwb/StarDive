@@ -54,6 +54,25 @@ VFS_MAX_SEARCH_MATCHES = 20
 VFS_MAX_SNIPPET_CHARS = 160
 CHECKPOINT_VFS_PATH = "vfs/.checkpoint.json"
 _GLOBAL_REV_SCOPE = "__global__"
+# Both lookups must see the same SQLite snapshot. Parameter 1 is the workspace
+# scope and parameter 2 is the revision floor left by a global clear.
+_READ_REVISION_SQL = """
+    SELECT MAX(
+        COALESCE((SELECT revision FROM state_revisions WHERE scope = ?1), 0),
+        COALESCE((SELECT revision FROM state_revisions WHERE scope = ?2), 0)
+    ) AS current_rev
+"""
+# Let the NOT NULL constraint roll the transaction back on a bad counter or
+# integer overflow. SQLite would otherwise silently promote max_int + 1 to REAL.
+_BUMP_REVISION_SQL = f"""
+    INSERT INTO state_revisions (scope, revision)
+    VALUES (?1, (
+        SELECT CASE WHEN typeof(current_rev) = 'integer' AND current_rev < 9223372036854775807
+                    THEN current_rev + 1 END
+        FROM ({_READ_REVISION_SQL})
+    ))
+    ON CONFLICT(scope) DO UPDATE SET revision = excluded.revision
+"""
 _VFS_RESERVED_WRITE_PATHS = frozenset({"vfs/compacted.md"})
 _VFS_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _VFS_FENCE_RUN_RE = re.compile(r"<{3,}|>{3,}")
@@ -1256,33 +1275,16 @@ class ColdMemoryStore:
                     self.db.rollback()
                 raise
 
-    def _bump_revision_locked(self, scope: str = "") -> int:
-        row = self.db.execute("SELECT revision FROM state_revisions WHERE scope = ?", (scope,)).fetchone()
-        cur = int(row[0] or 0) if row else 0
-        grow = self.db.execute("SELECT revision FROM state_revisions WHERE scope = ?", (_GLOBAL_REV_SCOPE,)).fetchone()
-        if grow:
-            cur = max(cur, int(grow[0] or 0))
-        nxt = cur + 1
-        self.db.execute(
-            """
-            INSERT INTO state_revisions (scope, revision) VALUES (?, ?)
-            ON CONFLICT(scope) DO UPDATE SET revision = excluded.revision
-            """,
-            (scope, nxt),
-        )
-        return nxt
+    def _bump_revision_locked(self, scope: str = "") -> None:
+        # Appends need no receipt. Do the read/modify/write in one VM call
+        # instead of releasing and reacquiring the GIL for each lookup.
+        self.db.execute(_BUMP_REVISION_SQL, (scope, _GLOBAL_REV_SCOPE))
 
     def state_revision(self, prefix: str = "") -> int:
         """Return the current monotonic state revision for `prefix` (0 if untouched)."""
         with self._lock:
-            row = self.db.execute("SELECT revision FROM state_revisions WHERE scope = ?", (prefix,)).fetchone()
-            cur = int(row[0] or 0) if row else 0
-            grow = self.db.execute(
-                "SELECT revision FROM state_revisions WHERE scope = ?", (_GLOBAL_REV_SCOPE,)
-            ).fetchone()
-            if grow:
-                cur = max(cur, int(grow[0] or 0))
-            return cur
+            row = self.db.execute(_READ_REVISION_SQL, (prefix, _GLOBAL_REV_SCOPE)).fetchone()
+            return int(row[0])
 
     def _is_expired(self, updated_at: float | None, now: float) -> bool:
         return bool(self.ttl_seconds > 0 and updated_at and (now - float(updated_at)) > self.ttl_seconds)
@@ -1821,7 +1823,8 @@ class ColdMemoryStore:
                     )
                 except sqlite3.IntegrityError:
                     return {"ok": False, "error": "revision_mismatch", "path": rel}
-                state_rev = self._bump_revision_locked(prefix)
+                self._bump_revision_locked(prefix)
+                state_rev = self.state_revision(prefix)
                 result: dict[str, Any] = {
                     "ok": True,
                     "path": rel,
@@ -1891,7 +1894,8 @@ class ColdMemoryStore:
                 )
                 if (cur.rowcount or 0) != 1:
                     return {"ok": False, "error": "revision_mismatch", "path": rel}
-                state_rev = self._bump_revision_locked(prefix)
+                self._bump_revision_locked(prefix)
+                state_rev = self.state_revision(prefix)
                 result = {
                     "ok": True,
                     "path": rel,
