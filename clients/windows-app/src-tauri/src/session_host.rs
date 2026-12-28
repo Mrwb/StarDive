@@ -33,7 +33,7 @@ use freefall_client_core::backpressure::{BackpressureConfig, PrioritizedSender, 
 use freefall_client_core::disclosure;
 use freefall_client_core::final_gate::RunInterrupt;
 use freefall_client_core::pacing::{Decision as PaceDecision, FramePacer, LOCAL_SAMPLE_INTERVAL};
-use freefall_client_core::privacy::{CaptureScope, TargetBinding};
+use freefall_client_core::privacy::{CaptureScope, TargetBinding, private_display};
 use freefall_client_core::protocol::brain::Speaker;
 use freefall_client_core::protocol::{BrainEvent, Mode, SessionCreated};
 use freefall_client_core::safety::PointerTolerance;
@@ -1651,7 +1651,17 @@ fn ensure_connected_session<'a>(
 
         let mut cfg = ClientConfig::new(freefall_windows::CLIENT_NAME);
         cfg.mode = mode;
-        cfg.scope = scope.capture_scope(backends.capture.selected_display())?;
+        // Select the bound app's display once. A reused session keeps its original display.
+        let display = if let Some((binding, _)) = &scope.private {
+            match backends.capture.displays().as_slice() {
+                [] => None,
+                [only] => Some(only.id),
+                displays => private_display(*binding, displays, &backends.capture.bound_capture_windows()),
+            }
+        } else {
+            backends.capture.selected_display()
+        };
+        cfg.scope = scope.capture_scope(display)?;
         confirmation::configure(&mut cfg, confirm_risky);
         cfg.advertise_live = true;
         cfg.advertise_ui_surface = true;
@@ -3102,7 +3112,7 @@ impl ResolvedScope {
     fn capture_scope(&self, selected_display: Option<u32>) -> Result<CaptureScope, String> {
         if let Some((binding, name)) = &self.private {
             return Ok(CaptureScope::Private {
-                display: 1,
+                display: selected_display.ok_or("无法确定所选应用所在的显示器，请恢复窗口后重试。")?,
                 binding: *binding,
                 name: name.clone(),
             });
@@ -4061,6 +4071,25 @@ mod tests {
         bridge.send_20ms("current", &[0x55; freefall_windows::audio::LIVE_PACKET_BYTES]);
         checks.recv_timeout(Duration::from_secs(2)).unwrap();
         assert!(peer.recv(Duration::from_millis(50)).unwrap().is_none());
+    }
+
+    #[test]
+    fn private_scope_requires_a_resolved_display_and_keeps_the_binding() {
+        let binding = TargetBinding { pid: 42, start_time: 7 };
+        let scope = ResolvedScope {
+            private: Some((binding, "fixture".into())),
+            description: String::new(),
+            scope_tag: "app:42,7".into(),
+        };
+        assert_eq!(
+            scope.capture_scope(Some(2)),
+            Ok(CaptureScope::Private {
+                display: 2,
+                binding,
+                name: "fixture".into(),
+            })
+        );
+        assert!(scope.capture_scope(None).is_err());
     }
 
     #[test]
