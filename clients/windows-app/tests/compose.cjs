@@ -574,6 +574,25 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     events.progress({payload:{event:"step",verb:"click"}});
     assert.equal(ids.caption.firstElementChild.textContent,"执行中");
     assert.equal(ids.caption.firstElementChild.children?.[0]?.textContent || " · 麦克风已关"," · 麦克风已关");
+
+    // A paused microphone can still have a task. Ending the call retires its choices
+    // even while request("live") is waiting for the final host acknowledgement.
+    const offer=()=>events.live({payload:{stream:liveStream,kind:"transcript",role:"agent",final:true,
+      text:"查看哪天？",question:true,options:["周六","周日"]}});
+    const taskCount=tasks.length,liveCount=liveTexts.length;
+    offer();
+    await ids.choices.children[1].onclick({isTrusted:true});
+    assert.equal(liveTexts.length,liveCount+1);
+    assert.equal(liveTexts.at(-1).stream,liveStream);
+    assert.equal(liveTexts.at(-1).text,"周日");
+    offer();
+    const stale=ids.choices.children[0];
+    events.live({payload:{stream:liveStream,kind:"state",on:false}});
+    void stale.onclick({isTrusted:true});
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(tasks.length,taskCount,"a late pick must not become a new task");
+    assert.equal(liveTexts.length,liveCount+1);
+    assert.equal(ids.choices.hidden,true);
   }
   // Native WASAPI path: mute calls native_mic_stop without panel("stop"), unmute re-starts native mic & gate.
   for(const pending of ["profile","listener","permission","reply","reopen"]){

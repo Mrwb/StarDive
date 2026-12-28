@@ -212,6 +212,73 @@ const {chromium}=require("playwright");
     await shape(132,34);
     await send("input");
     assert.equal(await island.isVisible("#prompt"),true);
+    const startCall=async hosted=>{
+      await island.goto("https://island.invalid/island.html");
+      await island.click("#mic");
+      await island.waitForFunction(()=>window.stream);
+      await voice({kind:"state",on:true});
+      await voice({kind:"route",hosted});
+    };
+    const finishMuted=async text=>{
+      await island.evaluate(text=>finishLive({muted:true,text}),text);
+      await island.waitForFunction(()=>localStorage.state==="待命");
+    };
+    // A choice survives audio pause but not the end of the call.
+    await startCall(true);
+    await voice({kind:"task",state:"active"});
+    {
+      const question={kind:"transcript",role:"agent",text:"查看哪天？",final:true,question:true,options:["周六","周日"]};
+      const posts=()=>island.evaluate(()=>calls.filter(c=>c.name==="request"||c.name==="live_text").length);
+      const visible=()=>island.evaluate(()=>calls.filter(c=>c.name==="journal_ui"&&c.args.stage==="answer_visible").length);
+      await voice(question);
+      await voice({kind:"audio_paused",paused:true});
+      const active=await display("reply"),before=await posts();
+      await send("answer_action",{id:active.id,action:"choose",data:1});
+      assert.equal(await posts(),before+1);
+      assert.equal(await island.evaluate(()=>calls.findLast(c=>c.name==="live_text").args.text),"周日");
+      await voice({kind:"task",state:"done"});
+      await voice({kind:"audio_paused",paused:false});
+      await voice(question);
+      const choice=await display("reply"),seen=await visible();
+      await send("answer_action",{id:choice.id,action:"visible"});
+      await voice({kind:"state",on:false});
+      const ended=await display("reply");
+      assert.equal(ended.text,question.text);
+      assert.equal(ended.question,false);
+      assert.deepEqual(ended.options,[]);
+      assert.equal(await answer.isVisible("#waiting"),false);
+      assert.equal(await answer.locator("#actions button").count(),0);
+      await send("answer_action",{id:ended.id,action:"visible"});
+      assert.equal(await visible(),seen+1);
+      const late={id:choice.id,action:"choose",data:0};
+      await send("answer_action",late);
+      assert.equal(await posts(),before+1);
+      await finishMuted(question.text);
+      await send("answer_action",late);
+      assert.equal(await posts(),before+1);
+      assert.equal(await island.evaluate(()=>card?.id),ended.id);
+    }
+    // A transcription error can arrive before the next user_turn.
+    for(const action of ["keep","dismiss","later"]){
+      await startCall(false);
+      const reply=text=>voice({kind:"transcript",role:"agent",text,final:true});
+      await reply("早先的答复");
+      await voice({kind:"turn_error",text:"语音过长，请缩短后重试。"});
+      const problem=await display("problem");
+      if(action==="dismiss")await send("answer_action",{id:problem.id,action:"dismiss"});
+      if(action==="later")await reply("后来的答复");
+      const expected=await island.evaluate(()=>card);
+      if(action==="later")assert.equal(expected.text,"后来的答复");
+      await island.evaluate(()=>{
+        const pause=handlers["voice-toggle"]();
+        handlers.live({payload:{stream,kind:"state",on:false}});
+        return pause;
+      });
+      await finishMuted("早先的答复");
+      assert.deepEqual(await island.evaluate(()=>card),expected);
+      assert.equal(await island.innerText("#caption strong"),"暂停聆听");
+      assert.equal(await island.getAttribute("#mic","title"),"恢复收音，开启麦克风");
+    }
     assert.deepEqual(errors,[]);
     console.log("PASS compact hit area, idle, hover, click, explicit fold, mute and input wake");
     console.log("PASS island states, reply, approval, options, hover, timeout, safe rich text, surface and live typing");

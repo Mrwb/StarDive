@@ -2434,10 +2434,17 @@ function island(){
     if(corner.kind==="surface")islandSurfaceStore.dismiss(corner.entry.surface.surfaceId);
     else{present(null);clearChoices();}
   }
+  let visibleCard="";
   listen("answer_action",({payload:m})=>{
     if(!corner||m.id!==corner.id||activeConfirmId)return;
     if(m.action==="dismiss")dismissOutput();
-    if(m.action==="visible"&&corner.kind!=="surface")stamp(corner.kind==="problem"?"failure_visible":"answer_visible",journalId,++paint);
+    if(m.action==="visible"&&corner.kind!=="surface"){
+      if(corner.kind==="reply"){
+        if(visibleCard===m.id)return;
+        visibleCard=m.id;
+      }
+      stamp(corner.kind==="problem"?"failure_visible":"answer_visible",journalId,++paint);
+    }
     if(m.action==="settings"&&corner.kind==="problem")panel(/权限|共享范围|共享应用|录屏/.test(corner.text)?"privacy-settings":"settings");
     if(m.action==="feedback"&&corner.kind==="problem")panel("feedback");
     if(m.action==="choose"&&corner.kind==="reply"&&Number.isInteger(m.data)&&corner.options[m.data]&&corner.options[m.data]===choiceHandler?.options[m.data])
@@ -2453,7 +2460,11 @@ function island(){
   const say=(title,note,stage="",question=false,kind="")=>{
     if(activeConfirmId)return; // Keep task progress from replacing the confirmation heading.
     if(stage==="answer_visible"&&showOutput("reply",note,question||title==="需要补充"))return;
-    if(stage==="failure_visible"&&showOutput("problem",note))return;
+    if(stage==="failure_visible"){
+      // The reading window shows only the message, unlike the two-line island.
+      const message=title==="已停止"&&note&&!note.startsWith("已停止")?title+"："+note:note;
+      if(showOutput("problem",message))return;
+    }
     if(stage==="transcript_visible"||stage==="action_visible")clearOutput();
     captionView={title,note,kind};
     if(kind!=="preview"&&live?.hearing)live.before=captionView;
@@ -2488,7 +2499,7 @@ function island(){
     }
     pill.classList?.toggle("has-choices",false);
   }
-  function showChoices(options,{liveStream=""}={}){
+  function showChoices(options,{liveStream="",prompt=""}={}){
     clearChoices();
     const cleaned=(Array.isArray(options)?options:[])
       .map(v=>String(v||"").trim())
@@ -2501,10 +2512,11 @@ function island(){
     const pick=async index=>{
         const opt=cleaned[index];
         if(!opt||picked||token!==choiceGeneration||activeConfirmId)return;
+        if(liveStream&&(!live?.connected||live.id!==liveStream))return;
         picked=true;
         clearOutput();clearChoices();
         say("正在执行",opt,"transcript_visible");
-        if(liveStream&&live?.connected){
+        if(liveStream){
           live.lastAnswer="";
           try{await invoke("live_text",{stream:liveStream,text:opt});}
           catch(e){say("未完成",String(e),"failure_visible");}
@@ -2512,7 +2524,7 @@ function island(){
           await submitTask(opt,prefs(),{clearInput:false});
         }
     };
-    choiceHandler={options:cleaned,pick};
+    choiceHandler={options:cleaned,pick,liveStream,prompt};
     for(const [index,opt] of cleaned.entries()){
       const btn=document.createElement("button");
       btn.type="button";
@@ -2944,6 +2956,18 @@ function island(){
       }
     }
     const call={id,close,gateway,toggleMute,rescheduleIdlePause:()=>scheduleIdlePause(true),muted:false,pausedByIdleSilence:false};
+    let endedPrompt=null;
+    function retireLiveChoices(){
+      const prompt=choiceHandler?.liveStream===id?choiceHandler.prompt:"";
+      if(choiceHandler?.liveStream===id)clearChoices();
+      // An interrupted turn can already have dropped the handler, but the reader
+      // still holds its own copy of the buttons until it receives a new card.
+      if(corner?.kind==="reply"&&corner.options.length){
+        const seen=visibleCard===corner.id;
+        present({...corner,question:false,options:[],id:crypto.randomUUID()});
+        if(seen)visibleCard=corner.id;
+      }else if(!cornerEnabled&&prompt)endedPrompt={text:prompt,paint};
+    }
     function close(finished=false){
       // Permission and listener registration can resolve after Stop, even during a new call.
       clearIdlePauseTimer();
@@ -2973,6 +2997,7 @@ function island(){
         signal?.update();
         if(connected&&!muted){voiceSignal("listening");scheduleIdlePause(true);}
         else if(!connected){clearIdlePauseTimer();voiceSignal("loading");}
+        if(!connected)retireLiveChoices();
         if(connected&&!muted&&!live.planning&&!live.working)say(gateway?"正在聆听 · 自动断句":"正在聆听",p.speaker==="session"?"请先独自说一句完整指令":gateway?destination(p):"直接说出指令即可");
         else if(!connected){stopSpeech();reply="";flush();}
         if(captionView!==previous)captionView.kind="listening";
@@ -3052,6 +3077,9 @@ function island(){
         stopSpeech();reply="";
         live.hearing=false;live.before=null;
         live.problem=true;
+        // A failed phrase can precede user_turn. The final mute receipt still
+        // includes earlier replies, so suppress both sources until a new turn.
+        if(gateway)live.lastAnswer=null;
         scheduleIdlePause(true);
         say("本句未完成",m.text,"failure_visible");
       }else if(m.kind==="turn"&&gateway){
@@ -3091,7 +3119,7 @@ function island(){
         if(gateway&&m.role==="agent")live.lastAnswer=m.text;
         if(!gateway&&live.planning&&m.role==="user")return;
         if(m.role==="agent"&&m.final&&m.question&&Array.isArray(m.options)&&m.options.length){
-          const shown=showChoices(m.options,{liveStream:id});
+          const shown=showChoices(m.options,{liveStream:id,prompt:m.text});
           if(!live.hearing||cornerEnabled)say(shown?"直接说或点选 · "+m.text:"需要补充",m.text,"answer_visible");
           return;
         }
@@ -3120,9 +3148,13 @@ function island(){
       submitted=true;
       const end=await request("live",{...p,micProfile,stream:id,journalId});
       if(current()){
+        retireLiveChoices();
         if(end?.muted){
-          if(live?.lastAnswer)say("回复",live.lastAnswer,"answer_visible");
-          else say("已暂停聆听",end.text||"已停止语音和画面共享");
+          if(endedPrompt?.paint===paint)say("语音已结束",endedPrompt.text);
+          else if(live?.lastAnswer)say("回复",live.lastAnswer,"answer_visible");
+          else if(live.lastAnswer!==null)say("已暂停聆听",end.text||"已停止语音和画面共享");
+          // state.off can arrive before the pause call resolves.
+          if(cornerEnabled&&captionView?.kind==="listening")showPaused();
         }else{
           say("通话已结束",end?.limit?end.text:"已停止语音和画面共享");
         }
