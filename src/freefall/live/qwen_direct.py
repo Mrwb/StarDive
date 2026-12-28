@@ -233,6 +233,7 @@ class _VfsOp:
     prepare_ram: Callable[[], Awaitable[None]]
     later_notes: str = ""
     cancelled_before_start: bool = False
+    committed: bool = False
 
     def resolve_error(self, error: str) -> None:
         if not self.fut.done():
@@ -890,12 +891,13 @@ class _LiveContext(ContextManager):
                 # They are read-only, with the same generation check below.
                 # Before start there is no private disk worker, either.
                 result, notes = await asyncio.to_thread(op.execute)
+            op.committed = op.is_write and bool(result.get("ok")) and not result.get("unchanged")
             if not op.allowed():
                 op.resolve_error("memory_disabled")
                 return
             # If the caller cancelled after commit, the durable change still
             # counts. Never publish that change into a different generation.
-            if op.is_write and result.get("ok") and not result.get("unchanged"):
+            if op.committed:
                 self._durable_rev += 1
                 if notes is not None:
                     self._live_notes = compact_lines_budget(
@@ -1812,7 +1814,7 @@ class QwenDirectLiveAgent:
                         if self._managed_disk_db:
                             self.s._pending_fastbrain_purge = False
                             self.s._fastbrain_clear_recorded = False
-                    if not isinstance(write_fn, _VfsOp) or write_fn.is_write:
+                    if not isinstance(write_fn, _VfsOp) or write_fn.committed:
                         self.stats["async_writes_completed"] += 1
                 except Exception as exc:
                     self.stats["last_error"] = f"write_err:{type(exc).__name__}"

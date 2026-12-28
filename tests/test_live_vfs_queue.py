@@ -518,3 +518,54 @@ def test_ram_read_processing_yields_to_input_and_discards_retired_store(tmp_path
             await agent.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("disposition", ["cancelled", "conflict", "unchanged", "committed"])
+def test_completion_counter_matches_durable_edits_only(tmp_path, disposition):
+    async def run():
+        async with live(tmp_path) as agent:
+            ctx = agent.context
+            before = agent.stats["async_writes_completed"]
+            hold, entered, release = blocker()
+            ctx._enqueue_write(None, hold)
+            path = "audit.md"
+            ctx.store.write_file(ctx._prefix + "vfs/" + path, "value")
+            initial = ctx.state_revision()
+
+            def patch_file():
+                info = ctx.store.patch_file(
+                    path,
+                    prefix=ctx._prefix,
+                    old="value",
+                    new="value" if disposition == "unchanged" else "edited",
+                    expected_revision=2 if disposition == "conflict" else 1,
+                )
+                return info, None
+
+            try:
+                await entered.wait()
+                task = asyncio.create_task(agent._run_vfs_op(patch_file, is_write=True, generation=None))
+                await asyncio.sleep(0)
+                if disposition == "cancelled":
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+            finally:
+                release.set()
+            if disposition != "cancelled":
+                edit = await task
+                if disposition == "conflict":
+                    assert edit["error"] == "revision_mismatch"
+                elif disposition == "unchanged":
+                    assert edit["ok"] and edit["unchanged"]
+                else:
+                    assert edit["ok"] and edit["revision"] == 2
+            await ctx.writes.join()
+            applied = int(disposition == "committed")
+            assert ctx.state_revision() - initial == applied
+            # Include the one non-VFS marker ahead of this operation.
+            assert agent.stats["async_writes_completed"] - before == 1 + applied
+            assert not agent.stats["write_failures"]
+            assert not ctx._pending_edits
+
+    asyncio.run(run())
