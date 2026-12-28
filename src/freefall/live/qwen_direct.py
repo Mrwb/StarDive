@@ -5813,6 +5813,98 @@ class QwenDirectLiveAgent:
             if not cancel_task.done():
                 cancel_task.cancel()
 
+    async def _dispatch_vfs(
+        self,
+        cmd: ActionCommand,
+        *,
+        authority: _TurnAuthority | None,
+        generation: int | None,
+    ) -> tuple[str, str]:
+        """A queued operation may outlive its original frame, turn or sharing scope."""
+        self.stats["vfs_ops"] += 1
+        ctx, epoch = self.context, self._interrupt_seq
+        store, prefix = ctx.store, ctx._prefix
+        revision = ctx.generation if generation is None else generation
+
+        def blocked() -> str | None:
+            if self._interrupt_seq != epoch or self._cancel_event.is_set():
+                return "cancelled"
+            if authority is not None:
+                return self._turn_block_reason(authority)
+            return None
+
+        def can_apply() -> bool:
+            return (
+                blocked() is None
+                and self.context is ctx
+                and ctx.generation == revision
+                and ctx.store is store
+                and ctx._prefix == prefix
+                and self._can_use_vfs()
+            )
+
+        def access() -> Any:
+            # Check again when the FIFO reaches this request, including
+            # after waiting for the executor or RAM redaction settings.
+            if blocked():
+                error = {"ok": False, "error": "cancelled"}
+                return (error, None) if cmd.verb == "vfs_patch" else error
+            if cmd.verb == "vfs_list":
+                return ctx.vfs_list()
+            if cmd.verb == "vfs_read":
+                return ctx.vfs_read(
+                    str(cmd.args.get("path", "")),
+                    start_line=int(cmd.args.get("start_line", 1)),
+                    max_lines=int(cmd.args.get("max_lines", 80)),
+                    max_chars=_VFS_READ_HINT_CONTENT_CHARS,
+                )
+            if cmd.verb == "vfs_search":
+                return ctx.vfs_search(
+                    str(cmd.args.get("query", "")),
+                    path=cmd.args.get("path"),
+                    max_matches=int(cmd.args.get("max_matches", 20)),
+                )
+            if cmd.verb != "vfs_patch":
+                raise ValueError("unexpected memory operation")
+            res = store.patch_file(
+                str(cmd.args.get("path", "")),
+                old=str(cmd.args.get("old", "")),
+                new=str(cmd.args.get("new", "")),
+                prefix=prefix,
+                expected_revision=cmd.args.get("expected_revision"),
+                create_if_missing=bool(cmd.args.get("create_if_missing", False)),
+                redact=True,
+                scrub=ctx._memory_scrubber() if store.path == ":memory:" else None,
+                can_apply=can_apply,
+            )
+            refreshed: str | None = None
+            if res.get("ok") and not res.get("unchanged") and res.get("path") == "vfs/notes.md":
+                refreshed = store.read_file(prefix + "vfs/notes.md") or ""
+            return res, refreshed
+
+        result = await self._run_vfs_op(access, is_write=cmd.verb == "vfs_patch", generation=revision)
+        # Never clear or replace a new turn's hint with a late result.
+        if reason := blocked():
+            return reason, "cancelled" if reason == "cancelled" else "authority_blocked"
+        if result.get("error") == "cancelled":
+            return "cancelled", "cancelled"
+        if ctx is not self.context or ctx.generation != revision or ctx.store is not store:
+            return "vfs_error:memory_disabled", "cancelled"
+        self._last_vfs_hint = _format_vfs_hint(cmd.verb, result)
+        if not result.get("ok"):
+            receipt = f"vfs_error:{result.get('error', 'failed')}"
+        elif cmd.verb == "vfs_list":
+            receipt = f"vfs_list({len(result.get('files') or [])})"
+        elif cmd.verb == "vfs_read":
+            receipt = "vfs_read(ok)"
+        elif cmd.verb == "vfs_search":
+            receipt = f"vfs_search({len(result.get('matches') or [])})"
+        elif result.get("unchanged"):
+            receipt = f"vfs_patch(unchanged,rev={result.get('revision')})"
+        else:
+            receipt = f"vfs_patch(rev={result.get('revision')})"
+        return receipt, "observe"
+
     async def _dispatch_dsl(
         self,
         cmd: ActionCommand,
@@ -5853,76 +5945,7 @@ class QwenDirectLiveAgent:
             return ("note_in_session" if novel else "note_duplicate"), "continue"
 
         if cmd.verb in _VFS_VERBS:
-            self.stats["vfs_ops"] += 1
-            self._last_vfs_hint = ""
-            if cmd.verb == "vfs_list":
-                res = await self._run_vfs_op(self.context.vfs_list, is_write=False, generation=generation)
-                self._last_vfs_hint = _format_vfs_hint("vfs_list", res)
-                rcpt = (
-                    f"vfs_list({len(res.get('files') or [])})"
-                    if res.get("ok")
-                    else f"vfs_error:{res.get('error', 'failed')}"
-                )
-                return rcpt, "observe"
-            if cmd.verb == "vfs_read":
-                res = await self._run_vfs_op(
-                    partial(
-                        self.context.vfs_read,
-                        str(cmd.args.get("path", "")),
-                        start_line=int(cmd.args.get("start_line", 1)),
-                        max_lines=int(cmd.args.get("max_lines", 80)),
-                        max_chars=_VFS_READ_HINT_CONTENT_CHARS,
-                    ),
-                    is_write=False,
-                    generation=generation,
-                )
-                self._last_vfs_hint = _format_vfs_hint("vfs_read", res)
-                rcpt = "vfs_read(ok)" if res.get("ok") else f"vfs_error:{res.get('error', 'failed')}"
-                return rcpt, "observe"
-            if cmd.verb == "vfs_search":
-                res = await self._run_vfs_op(
-                    partial(
-                        self.context.vfs_search,
-                        str(cmd.args.get("query", "")),
-                        path=cmd.args.get("path"),
-                        max_matches=int(cmd.args.get("max_matches", 20)),
-                    ),
-                    is_write=False,
-                    generation=generation,
-                )
-                self._last_vfs_hint = _format_vfs_hint("vfs_search", res)
-                rcpt = (
-                    f"vfs_search({len(res.get('matches') or [])})"
-                    if res.get("ok")
-                    else f"vfs_error:{res.get('error', 'failed')}"
-                )
-                return rcpt, "observe"
-
-            def _patch_store() -> tuple[dict[str, Any], str | None]:
-                patch_res = self.context.store.patch_file(
-                    str(cmd.args.get("path", "")),
-                    old=str(cmd.args.get("old", "")),
-                    new=str(cmd.args.get("new", "")),
-                    prefix=self.context._prefix,
-                    expected_revision=cmd.args.get("expected_revision"),
-                    create_if_missing=bool(cmd.args.get("create_if_missing", False)),
-                    redact=True,
-                    scrub=self.context._memory_scrubber() if self.context.store.path == ":memory:" else None,
-                )
-                refreshed: str | None = None
-                if patch_res.get("ok") and not patch_res.get("unchanged") and patch_res.get("path") == "vfs/notes.md":
-                    refreshed = self.context.store.read_file(self.context._prefix + "vfs/notes.md") or ""
-                return patch_res, refreshed
-
-            res = await self._run_vfs_op(_patch_store, is_write=True, generation=generation)
-            self._last_vfs_hint = _format_vfs_hint("vfs_patch", res)
-            if not res.get("ok"):
-                rcpt = f"vfs_error:{res.get('error', 'failed')}"
-            elif res.get("unchanged"):
-                rcpt = f"vfs_patch(unchanged,rev={res.get('revision')})"
-            else:
-                rcpt = f"vfs_patch(rev={res.get('revision')})"
-            return rcpt, "observe"
+            return await self._dispatch_vfs(cmd, authority=authority, generation=generation)
 
         if cmd.verb == "done":
             return "done", "done"

@@ -569,3 +569,182 @@ def test_completion_counter_matches_durable_edits_only(tmp_path, disposition):
             assert not ctx._pending_edits
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("cause", ["capture", "scope", "interruption"])
+@pytest.mark.parametrize("write", [False, True])
+def test_vfs_backlog_cannot_outlive_turn_authority(tmp_path, monkeypatch, cause, write):
+    from freefall.stardive.dsl import parse_dsl_line
+    from test_lane_c_readonly_and_memory import _frame
+
+    async def run():
+        async with live(tmp_path) as agent:
+            ctx = agent.context
+            path = ctx._prefix + "vfs/ready.md"
+            ctx.store.write_file(path, "older-workspace")
+            hold, entered, release = blocker()
+            frame = _frame()
+            if write:
+                command = parse_dsl_line(
+                    'vfs_patch {"path":"ready.md","old":"older-workspace","new":"retired-action","expected_revision":1}'
+                )
+                ctx._enqueue_write(None, hold)
+                await entered.wait()
+            else:
+                original = ctx.vfs_read
+
+                def read(*args, **kwargs):
+                    value = original(*args, **kwargs)
+                    hold()
+                    return value
+
+                monkeypatch.setattr(ctx, "vfs_read", read)
+                command = parse_dsl_line("vfs_read ready.md")
+            assert command is not None
+            auth = agent._capture_authority()
+            queued = asyncio.create_task(
+                agent._dispatch_dsl(command, frame, frame.t, authority=auth, generation=ctx.generation)
+            )
+            try:
+                if write:
+                    await asyncio.sleep(0)
+                    assert not queued.done() and ctx._pending_vfs_futures
+                else:
+                    await entered.wait()
+                if cause == "capture":
+                    agent.s._frame_generation += 1
+                elif cause == "scope":
+                    agent.s.target_app = "different workspace"
+                else:
+                    agent.cancel_tools()
+                    # A new turn can have resumed while the old result was in flight.
+                    agent._cancel_event.clear()
+                agent._last_vfs_hint = "new turn"
+            finally:
+                release.set()
+            result = await queued
+            await ctx.writes.join()
+            assert ctx.store.read_file(path) == "older-workspace"
+            assert agent._last_vfs_hint == "new turn"
+            assert result[1] in ("cancelled", "authority_blocked")
+            assert not ctx._pending_edits and not ctx._pending_vfs_futures
+            assert not agent.stats["write_failures"]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("exists", [True, False])
+def test_turn_is_rechecked_after_patch_preparation_before_sql(tmp_path, monkeypatch, exists):
+    from freefall.stardive.dsl import parse_dsl_line
+    from test_lane_c_readonly_and_memory import _frame
+
+    async def run():
+        async with live(tmp_path) as agent:
+            ctx = agent.context
+            path = ctx._prefix + "vfs/final.md"
+            if exists:
+                ctx.store.write_file(path, "before")
+            version = ctx.state_revision()
+            writes = agent.stats["async_writes_completed"]
+            hold, entered, release = blocker()
+            seal = ctx.store._seal_text
+
+            def prepared(value):
+                output = seal(value)
+                if value == "late":
+                    hold()
+                return output
+
+            monkeypatch.setattr(ctx.store, "_seal_text", prepared)
+            change = (
+                'vfs_patch {"path":"final.md","old":"before","new":"late","expected_revision":1}'
+                if exists
+                else 'vfs_patch {"path":"final.md","old":"","new":"late","create":true}'
+            )
+            frame = _frame()
+            task = asyncio.create_task(
+                agent._dispatch_dsl(
+                    parse_dsl_line(change),
+                    frame,
+                    frame.t,
+                    authority=agent._capture_authority(),
+                    generation=ctx.generation,
+                )
+            )
+            try:
+                await entered.wait()
+                agent.cancel_tools()
+                agent._cancel_event.clear()
+            finally:
+                release.set()
+            _, control = await task
+            await ctx.writes.join()
+            assert control == "cancelled"
+            assert ctx.store.read_file(path) == ("before" if exists else None)
+            assert ctx.state_revision() == version
+            assert agent.stats["async_writes_completed"] == writes
+            assert not ctx._pending_edits and not agent.stats["write_failures"]
+
+    asyncio.run(run())
+
+
+def test_revoked_patch_does_not_remove_an_expired_record_or_bump_scope():
+    from contextlib import closing
+    from freefall.stardive.context import ColdMemoryStore
+
+    with closing(ColdMemoryStore(ttl_seconds=1)) as store:
+        prefix = "workspace/offline/"
+        key = prefix + "vfs/notes.md"
+        store.write_file(key, "expired", scope=prefix)
+        before = store.read_file_with_ts(key)
+        version = store.state_revision(prefix)
+        result = store.patch_file(
+            "notes.md",
+            old="",
+            new="late",
+            create_if_missing=True,
+            prefix=prefix,
+            now=before[1] + 2,
+            can_apply=lambda: False,
+        )
+        assert result == {"ok": False, "error": "cancelled"}
+        assert store.read_file_with_ts(key) == before
+        assert store.state_revision(prefix) == version
+
+
+def test_committed_patch_survives_interruption_without_publishing_the_old_hint(tmp_path, monkeypatch):
+    from freefall.stardive.dsl import parse_dsl_line
+    from test_lane_c_readonly_and_memory import _frame
+
+    async def run():
+        async with live(tmp_path) as agent:
+            ctx = agent.context
+            old = ctx.store.patch_file
+            hold, entered, release = blocker()
+
+            def after_commit(*args, **kw):
+                result = old(*args, **kw)
+                assert result["ok"]
+                hold()
+                return result
+
+            monkeypatch.setattr(ctx.store, "patch_file", after_commit)
+            frame = _frame()
+            cmd = parse_dsl_line('vfs_patch {"path":"notes.md","old":"","new":"applied","create":true}')
+            task = asyncio.create_task(agent._dispatch_dsl(cmd, frame, frame.t, authority=agent._capture_authority()))
+            try:
+                await entered.wait()
+                agent.cancel_tools()
+                agent._cancel_event.clear()
+                agent._last_vfs_hint = "next"
+            finally:
+                release.set()
+            assert (await task)[1] == "cancelled"
+            await ctx.writes.join()
+            assert agent._last_vfs_hint == "next"
+            assert ctx._live_notes.strip() == "applied"
+            assert ctx.store.read_file(ctx._prefix + "vfs/notes.md") == "applied"
+            assert ctx.state_revision() == 1
+            assert not agent.stats["write_failures"]
+
+    asyncio.run(run())

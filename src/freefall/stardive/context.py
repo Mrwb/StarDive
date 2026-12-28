@@ -1752,6 +1752,7 @@ class ColdMemoryStore:
         redact: bool = True,
         now: float | None = None,
         scrub: Callable[[str], str] | None = None,
+        can_apply: Callable[[], bool] | None = None,
     ) -> dict[str, Any]:
         """Atomically patch one unique literal occurrence in a VFS file with revision fencing & redaction."""
         if scrub is None:
@@ -1803,12 +1804,18 @@ class ColdMemoryStore:
                 updated = redact_memory_text(new, preserve_newlines=True, scrub=scrub) if redact else new
                 if len(updated) > MAX_VFS_NOTE_CHARS:
                     return {"ok": False, "error": "file_too_large", "path": rel}
+                # Preparing a value and acquiring the transaction can both
+                # outlive an interactive request. Check before any change,
+                # including removal of an expired record.
+                stored = self._seal_text(updated)
+                if can_apply is not None and not can_apply():
+                    return {"ok": False, "error": "cancelled"}
                 if expired_row:
                     self.db.execute("DELETE FROM files WHERE path = ?", (full_path,))
                 try:
                     self.db.execute(
                         "INSERT INTO files (path, content, revision, updated_at) VALUES (?, ?, 1, ?)",
-                        (full_path, self._seal_text(updated), ts_now),
+                        (full_path, stored, ts_now),
                     )
                 except sqlite3.IntegrityError:
                     return {"ok": False, "error": "revision_mismatch", "path": rel}
@@ -1873,9 +1880,12 @@ class ColdMemoryStore:
                         "chars": len(current),
                     }
                 new_rev = actual_rev + 1
+                stored = self._seal_text(updated)
+                if can_apply is not None and not can_apply():
+                    return {"ok": False, "error": "cancelled"}
                 cur = self.db.execute(
                     "UPDATE files SET content = ?, revision = ?, updated_at = ? WHERE path = ? AND revision = ?",
-                    (self._seal_text(updated), new_rev, ts_now, full_path, actual_rev),
+                    (stored, new_rev, ts_now, full_path, actual_rev),
                 )
                 if (cur.rowcount or 0) != 1:
                     return {"ok": False, "error": "revision_mismatch", "path": rel}
