@@ -8,7 +8,7 @@
 
 <p align="center"><a href="https://github.com/starixs/StarDive/stargazers"><img src="https://img.shields.io/github/stars/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Stars&color=1D4ED8&labelColor=18181B" alt="GitHub Stars" /></a> <a href="https://github.com/starixs/StarDive/network/members"><img src="https://img.shields.io/github/forks/starixs/StarDive?style=flat-square&logo=git&logoColor=white&label=Forks&color=334155&labelColor=18181B" alt="GitHub Forks" /></a> <a href="https://github.com/starixs/StarDive/graphs/contributors"><img src="https://img.shields.io/github/contributors/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Contributors&color=0F766E&labelColor=18181B" alt="Contributors" /></a> <a href="https://github.com/starixs/StarDive/commits/main"><img src="https://img.shields.io/github/commit-activity/w/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Commits&color=0F766E&labelColor=18181B" alt="Commit Activity" /></a> <a href="https://github.com/starixs/StarDive/commits/main"><img src="https://img.shields.io/github/last-commit/starixs/StarDive?style=flat-square&logo=git&logoColor=white&label=Last%20Commit&color=334155&labelColor=18181B" alt="Last Commit" /></a></p>
 
-<p align="center"><a href="https://github.com/starixs/StarDive/releases"><img src="https://img.shields.io/badge/Release-v0.0.27-1D4ED8?style=flat-square&logo=github&logoColor=white&labelColor=18181B" alt="Release v0.0.27" /></a> <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-1D4ED8?style=flat-square&logo=apple&logoColor=white&labelColor=18181B" alt="macOS 14+ Apple Silicon" /> <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-1D4ED8?style=flat-square&logo=windows11&logoColor=white&labelColor=18181B" alt="Windows 10/11 x64" /> <a href="NOTICE.md"><img src="https://img.shields.io/badge/License-PolyForm%20NC%20%2B%20MIT-0F766E?style=flat-square&logo=opensourceinitiative&logoColor=white&labelColor=18181B" alt="License" /></a></p>
+<p align="center"><a href="https://github.com/starixs/StarDive/releases"><img src="https://img.shields.io/badge/Release-v0.0.29-1D4ED8?style=flat-square&logo=github&logoColor=white&labelColor=18181B" alt="Release v0.0.29" /></a> <img src="https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon-1D4ED8?style=flat-square&logo=apple&logoColor=white&labelColor=18181B" alt="macOS 14+ Apple Silicon" /> <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-1D4ED8?style=flat-square&logo=windows11&logoColor=white&labelColor=18181B" alt="Windows 10/11 x64" /> <a href="NOTICE.md"><img src="https://img.shields.io/badge/License-PolyForm%20NC%20%2B%20MIT-0F766E?style=flat-square&logo=opensourceinitiative&logoColor=white&labelColor=18181B" alt="License" /></a></p>
 
 <p align="center"><a href="https://www.starixs.com/downloads/stardive/en"><img src="https://img.shields.io/badge/Download-macOS%20%C2%B7%20Windows-1D4ED8?style=for-the-badge&logo=apple&logoColor=white&labelColor=111827" height="34" alt="Download Desktop App" /></a> <a href="#quick-start"><img src="https://img.shields.io/badge/Quick%20Start-Setup%20Guide-18181B?style=for-the-badge&logo=readthedocs&logoColor=white&labelColor=334155" height="34" alt="Quick Start" /></a> <a href="#community"><img src="https://img.shields.io/badge/QQ-Community-12B7F5?style=for-the-badge&logo=tencentqq&logoColor=white&labelColor=18181B" height="34" alt="QQ Community" /></a> <a href="https://github.com/starixs/StarDive/stargazers"><img src="https://img.shields.io/github/stars/starixs/StarDive?style=for-the-badge&logo=github&logoColor=white&label=GitHub%20Stars&color=1D4ED8&labelColor=18181B" height="34" alt="Star on GitHub" /></a></p>
 
@@ -110,6 +110,10 @@ Both editions share the public core source code. Pick **BYOK / local freedom** o
 
 ## Architecture
 
+<p align="center">
+  <img src="assets/readme/architecture-en.png" width="100%" alt="StarDive System Architecture" />
+</p>
+
 ---
 
 <a id="quick-start"></a>
@@ -122,7 +126,7 @@ Both editions share the public core source code. Pick **BYOK / local freedom** o
 | Platform | Entry / Artifacts | Scope &amp; Notes |
 |---|---|---|
 | **macOS 14+ (Apple silicon)** | [Download Mac DMG](https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg) · Homebrew · One-line script · `StarDive.app` | Menu bar, Agent Island, live voice, linked displays &amp; native Background / Drive modes; **Intel Mac (macOS 14+) plan starts Jan 2027** |
-| **Windows 10 / 11 x64** | [GitHub Release (EXE)](https://github.com/starixs/StarDive/releases/tag/vwindows-0.0.26) · [Download Page](https://www.starixs.com/downloads/stardive/en) · [Build Guide](clients/windows-app/README.md) | Floating voice UI, 3-step onboarding with 10s voiceprint, Background &amp; Drive modes (check main build; older 0.0.6 lacks Raixis) |
+| **Windows 10 / 11 x64** | [GitHub Release (EXE)](https://github.com/starixs/StarDive/releases/tag/vwindows-0.0.26) · [Download Page](https://www.starixs.com/downloads/stardive/en) · [Build Guide](clients/windows-app/README.md) | Floating voice UI, optional 10-second voiceprint setup, Background &amp; Drive modes (check main build; older 0.0.6 lacks Raixis) |
 | **Windows CLI** | [`stardive-windows.exe` (MSI)](clients/windows/README.md) | Terminal-only entry (no floating voice UI); scoped Background execution from the terminal |
 
 <details open>
@@ -167,7 +171,7 @@ make app && make open
 
 1. **Choose a model**: verify WebView2 is installed. Official builds sign in to Raixis; [source-built desktop apps](clients/windows-app/README.md) default to BYOK / Ollama / custom OpenAI-compatible endpoints with optional Raixis sign-in.
 2. **Select one shared app**: pick a visible window under Privacy &amp; Safety and verify the recipient before starting in Background mode.
-3. **Speak**: finish the 3-step wizard and 10s voiceprint enrollment, then record from the floating island or enable continuous voice.
+3. **Give a command.** With your own API key or a local model, type a command or use on-device transcription for one recording at a time. Click the island microphone to start recording. Click again to finish, or wait for the 30-second limit. **If settings are unchanged, a successful transcript is submitted automatically without waiting for Enter.** To discard the recording, click Stop while recording. Continuous voice requires Raixis sign-in. You can skip voiceprint setup.
 
 *Note: [older 0.0.6 builds](windows-ui/README.md) differ in settings; the [MSI CLI](clients/windows/README.md) has no voice panel.*
 
@@ -289,7 +293,7 @@ StarDive additions and modifications by Starixs are licensed under the [PolyForm
 
 <blockquote>
 
-- **[main](https://github.com/starixs/StarDive/tree/main)** is StarDive 0.0.27; see [Design system](docs/design/README.md), [Element inventory](docs/design/inventory.md), and [Implementation ledger](docs/design/implementation.md).
+- **[main](https://github.com/starixs/StarDive/tree/main)** is StarDive 0.0.29; see [Design system](docs/design/README.md), [Element inventory](docs/design/inventory.md), and [Implementation ledger](docs/design/implementation.md).
 - **[base](https://github.com/starixs/StarDive/tree/base)** preserves the pre-redesign `0.6.0` baseline; see the [integration ledger](docs/base/upstream.md) and [original benchmarks](BENCHMARKS.md) for historical records.
 - Initiated by [@jiangjiangshishi123](https://github.com/jiangjiangshishi123) and independently maintained by Starixs and the community. Brand names indicate compatibility only.
 

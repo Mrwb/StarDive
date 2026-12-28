@@ -1091,7 +1091,10 @@ final class AppState: ObservableObject {
         listeningPaused = true
         pausedByIdleSilence = byIdleSilence
         if live || stopDraining {
-            let discardBeforeStop = live && (!hasActiveTask || !keepTask)
+            // Manual idle mute in StarDive omits discard so the brain can flush and
+            // gate-verify a just-spoken utterance before retiring the muted stream;
+            // silence timeout, hard stops, and non-StarDive streams still discard first.
+            let discardBeforeStop = live && (!keepTask || byIdleSilence || (!hasActiveTask && !usesStarDive))
             endLive(notify: true, keepTask: keepTask, discardAudioFirst: discardBeforeStop)
         }
     }
@@ -2504,6 +2507,7 @@ final class AppState: ObservableObject {
         configureLiveCapabilities(&cfg)
         cfg.confirmCountdown = confirmationWait
         cfg.pointerTolerance = pointerTolerance
+        cfg.takeoverCooldownSeconds = 0.45
         cfg.drawingsVisible = drawingsVisible
         overlay.drawing.setVisibleToModel(drawingsVisible)
         cfg.speakLive = liveVoice
@@ -4018,7 +4022,10 @@ final class AppState: ObservableObject {
 
     @MainActor func selectMicrophoneProfile() {
         let device = resolvedMicrophone
-        micCalibration.select(micUid: device?.uid ?? "default", deviceName: device?.name ?? "")
+        let uid = device?.uid ?? "default"
+        let name = device?.name ?? ""
+        micCalibration.select(micUid: uid, deviceName: name)
+        speakerProfile.select(micUid: uid, deviceName: name)
     }
 
     /// The saved microphone when it is connected; nil = system default.
