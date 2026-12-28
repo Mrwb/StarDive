@@ -168,6 +168,32 @@ const {chromium}=require("playwright");
     assert.match(await answer.innerText("#reading"),/在右上角显示/);
     await send("answer_escape");
     assert.equal(await island.evaluate(()=>card),null);
+    // A tick may land between pressing and releasing a surface button.
+    {
+      await send("ui_surface",{surface_id:"clock",op:"upsert",placement:"island",lifecycle:"ephemeral",fallback_text:"倒计时",
+        components:[
+          {id:"root",type:"Row",children:["clock","pause"]},
+          {id:"clock",type:"Countdown",duration_ms:60000,sound_on_end:false},
+          {id:"pause",type:"Button",label:"暂停",local_op:{op:"toggle_pause",target:"clock"}}
+        ]});
+      const first=await display("surface");
+      const timer=answer.locator(".sf-clock"),initial=await timer.textContent();
+      const b=await answer.getByRole("button",{name:"暂停"}).boundingBox();
+      await answer.mouse.move(b.x+b.width/2,b.y+b.height/2);
+      await answer.mouse.down();
+      await advance(1200);
+      assert.equal(await island.evaluate(()=>card.id),first.id,"a tick replaced the card");
+      assert.notEqual(await timer.textContent(),initial);
+      await answer.mouse.up();
+      const toggle=await action("surface");
+      await send("answer_action",toggle);
+      const paused=await display("surface");
+      assert.notEqual(paused.id,first.id);
+      assert.equal(paused.entry.countdowns.clock.isPaused,true);
+      await send("answer_action",toggle);
+      assert.equal(await island.evaluate(()=>card.id),paused.id);
+      await send("ui_surface_close",{surface_id:"clock"});
+    }
     await island.click("#mic");
     await island.waitForFunction(()=>window.stream);
     const voice=m=>island.evaluate(m=>handlers.live({payload:{stream,...m}}),m);
@@ -185,6 +211,52 @@ const {chromium}=require("playwright");
     assert.equal(await island.evaluate(()=>calls.findLast(c=>c.name==="live_audio").args.active),false);
     await send("voice-toggle");
     assert.equal(await island.evaluate(()=>calls.findLast(c=>c.name==="live_audio").args.active),true);
+    // A temporary card can precede an explicit question in the same live turn.
+    {
+      const timer={surface_id:"days",op:"upsert",placement:"island",lifecycle:"ephemeral",
+        fallback_text:"场次",data:{name:"第一组"},components:[
+          {id:"root",type:"Row",children:["name","timer"]},
+          {id:"name",type:"Text",text:{"@path":"/name"}},
+          {id:"timer",type:"Countdown",duration_ms:30000,sound_on_end:false}
+        ]};
+      const question={kind:"transcript",role:"agent",text:"查看哪天？",final:true,question:true,options:["周六","周日"]};
+      await send("ui_surface",timer);
+      await voice({kind:"transcript",role:"agent",final:true,text:"已设置倒计时。"});
+      assert.equal(await island.evaluate(()=>card.kind),"surface");
+      await voice(question);
+      assert.equal(await island.evaluate(()=>card.kind),"reply","a surface hid the question");
+      const first=await display("reply");
+      assert.equal(first.question,true);
+      assert.deepEqual(first.options,question.options);
+      await send("ui_surface",{surface_id:"days",op:"patch_data",data:{name:"第二组"}});
+      await advance(300);
+      assert.equal(await island.evaluate(()=>card.id),first.id);
+      await send("answer_action",{id:first.id,action:"dismiss"});
+      const restored=await display("surface");
+      assert.equal(restored.entry.surface.data.name,"第二组");
+      await voice({kind:"turn",state:"asked"});
+      await voice(question);
+      assert.equal(await island.evaluate(()=>card.id),restored.id);
+      await voice({...question,options:["上午","下午"]});
+      const revised=await display("reply");
+      assert.deepEqual(revised.options,["上午","下午"]);
+      assert.ok(restored.entry.countdowns.timer.remaining>0);
+      await voice({kind:"user_turn"});
+      await send("ui_surface",timer);
+      await voice(question);
+      const second=await display("reply");
+      const count=()=>island.evaluate(()=>calls.filter(c=>c.name==="live_text").length);
+      const before=await count();
+      await send("answer_action",{id:first.id,action:"choose",data:0});
+      assert.equal(await count(),before);
+      await send("answer_action",{id:second.id,action:"choose",data:1});
+      await send("answer_action",{id:second.id,action:"choose",data:1});
+      assert.equal(await count(),before+1);
+      assert.equal(await island.evaluate(()=>calls.findLast(c=>c.name==="live_text").args.text),"周日");
+      await send("ui_surface",{surface_id:"days",op:"patch_data",data:{name:"迟到更新"}});
+      assert.equal(await island.evaluate(()=>card),null);
+      await send("ui_surface_close",{surface_id:"days"});
+    }
     await voice({kind:"transcript",role:"agent",text:"要继续吗？",final:true,question:true,options:["继续","取消"]});
     await voice({kind:"turn",state:"asked"});
     await display("reply");

@@ -2388,6 +2388,8 @@ function island(){
   // and returns the ID of an actually displayed option, never a new command.
   let cornerEnabled=false,corner=null,underApproval=null,choiceHandler=null;
   let lastOutput=null;
+  // A hidden timer keeps running. A tick or patch must not reopen it after a user reply.
+  const questionSurfaces=new WeakSet();
   Promise.resolve(invoke("answer_available")).then(ok=>{cornerEnabled=ok===true;}).catch(()=>{});
   function present(next){
     if(!cornerEnabled)return;
@@ -2412,15 +2414,22 @@ function island(){
   function showOutput(kind,text,question=false,note=""){
     if(!cornerEnabled||!text||activeConfirmId)return false;
     if(kind==="problem")clearChoices();
-    if(corner?.kind==="surface"&&kind==="reply"){
+    const options=kind==="reply"&&choicesActive?choiceHandler.options:[];
+    question=question||options.length>0;
+    if(corner?.kind==="surface"&&kind==="reply"&&!question){
       if(!editing&&!live)ready();
       return true;
     }
-    const options=kind==="reply"&&choicesActive?choiceHandler.options:[];
-    question=question||options.length>0;
     const same=lastOutput?.generation===generation&&lastOutput.text===text&&lastOutput.kind===kind;
+    // A late turn marker or repeated transcript must not undo a dismissal.
+    if(same&&corner?.kind==="surface"&&lastOutput.question&&
+       (!options.length||lastOutput.options.length===options.length&&options.every((v,i)=>v===lastOutput.options[i]))){
+      clearChoices();
+      return true;
+    }
     if(same&&(!corner||corner.question===question&&corner.note===note&&corner.options.join("\n")===options.join("\n")))return true;
-    lastOutput={generation,text,kind};
+    lastOutput={generation,text,kind,question,options};
+    if(question&&islandSurfaceStore?.ephemeral)questionSurfaces.add(islandSurfaceStore.ephemeral);
     present({kind,text,question,options,note,id:crypto.randomUUID()});
     clearTimeout(collapse);delete pill.dataset.reply;
     if(!editing){
@@ -2429,9 +2438,10 @@ function island(){
     }
     return true;
   }
-  function dismissOutput(){
+  function dismissOutput(restoreSurface=true){
     if(!corner||corner.kind==="approval")return;
     if(corner.kind==="surface")islandSurfaceStore.dismiss(corner.entry.surface.surfaceId);
+    else if(restoreSurface&&corner.question&&islandSurfaceStore?.ephemeral)renderIslandSurface(true);
     else{present(null);clearChoices();}
   }
   listen("answer_action",({payload:m})=>{
@@ -2546,13 +2556,20 @@ function island(){
         invoke("answer_copy_value",{id:corner.id,text}).catch(()=>{});
       }else navigator.clipboard?.writeText(text).catch(()=>{});
     },
+    // The reading window paints from the same deadlines. A tick is not a new card.
+    onTick(){if(!cornerEnabled||!surfaceSlot?.hidden)renderIslandSurface();},
     onChange(){renderIslandSurface();},
   }):null;
-  function renderIslandSurface(){
+  function renderIslandSurface(reveal=false){
     if(!surfaceSlot||!islandSurfaceStore)return;
     // Keep the surface in its store while the confirmation owns the island.
     if(activeConfirmId&&surfaceSlot.hidden)return;
     const entry=activeConfirmId?null:islandSurfaceStore.ephemeral;
+    if(entry){
+      if(reveal)questionSurfaces.delete(entry);
+      else if(corner?.question)questionSurfaces.add(entry);
+      if(questionSurfaces.has(entry))return;
+    }
     surfaceSlot.replaceChildren();
     if(!entry){
       if(corner?.kind==="surface")present(null);
@@ -3270,7 +3287,7 @@ function island(){
   });
   listen("ui_surface",({payload:m})=>{islandSurfaceStore?.apply(m);});
   listen("ui_surface_close",({payload:m})=>{islandSurfaceStore?.close(m);});
-  listen("ui_surface_escape",()=>{dismissOutput();islandSurfaceStore?.handleEscapeStop();});
+  listen("ui_surface_escape",()=>{dismissOutput(false);islandSurfaceStore?.handleEscapeStop();});
   listen("cancel",event=>{
     resetEscape();cancelledGeneration=++generation;clearOutput();clearChoices();clearConfirm();islandSurfaceStore?.handleEscapeStop();stopSpeech();
     clearTimeout(collapse);delete pill.dataset.reply;

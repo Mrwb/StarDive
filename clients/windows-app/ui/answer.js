@@ -59,6 +59,32 @@
     if(code)body.append(node("pre",code.join("\n")));
     flush();
   }
+  // Keep the button nodes and card ID stable across pointerdown/up. Only the
+  // island owns expiry, sounds and actions. This window has a display copy.
+  let clock;
+  function watchTimers(entry,updates){
+    const countdowns=Object.values(entry.countdowns), stopwatches=Object.values(entry.stopwatches);
+    function paint(){
+      if(current?.entry!==entry)return;
+      const now=Date.now()/1000;
+      let running=false;
+      for(const timer of countdowns){
+        if(timer.isPaused||timer.isFinished||timer.deadline===null)continue;
+        timer.remaining=Math.max(0,timer.deadline-now);
+        timer.isFinished=timer.remaining===0;
+        if(timer.isFinished)timer.deadline=null;
+        else running=true;
+      }
+      for(const timer of stopwatches){
+        if(timer.isPaused||timer.startedAt===null)continue;
+        timer.elapsed=Math.max(0,now-timer.startedAt);
+        running=true;
+      }
+      for(const update of updates)update();
+      if(running)clock=setTimeout(paint,100);
+    }
+    paint();
+  }
   function action(label,event,data){
     const b=node("button",label);b.title=label;
     b.onclick=e=>{if(e.isTrusted)emit(event,data).catch(()=>{});};
@@ -91,7 +117,7 @@
     const request=++version;
     const next=await invoke("answer_current");
     if(request!==version||next?.id===current?.id)return;
-    clearTimeout(timeout);clearTimeout(feedback);resetCopy();
+    clearTimeout(clock);clearTimeout(timeout);clearTimeout(feedback);resetCopy();
     const scroll=next?.entry&&current?.entry?.surface.surfaceId===next.entry.surface.surfaceId?body.scrollTop:0;
     current=next;
     body.replaceChildren();actions.replaceChildren();card.hidden=!next;
@@ -107,7 +133,9 @@
     $("dismiss").hidden=kind==="approval";
     if(kind==="surface"){
       // Only the corresponding control index goes back to the session owner.
-      const surface=window.StarDiveSurface.renderEntryDom(document,entry,{}, {compact:false});
+      const timerUpdates=[];
+      const surface=window.StarDiveSurface.renderEntryDom(document,entry,{}, {compact:false,timerUpdates});
+      if(timerUpdates.length)watchTimers(entry,timerUpdates);
       surface.querySelectorAll("button").forEach((b,i)=>{
         b.onclick=e=>{if(e.isTrusted)emit("surface",i,id).catch(()=>{});};
       });
