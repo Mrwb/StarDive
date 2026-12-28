@@ -425,7 +425,7 @@ struct SettingsView: View {
                             .padding(.horizontal, 11).frame(height: 28).background(P.quiet, in: RoundedRectangle(cornerRadius: 8))
                         SeedCounter(label: tr("等待确认的秒数", "Seconds before declining"), value: $state.countdown, range: 1...10)
                     }
-                    PreferenceHint(tr("超时自动拒绝，悬停可暂停倒计时。", "Timeout declines. Hover pauses the timer."))
+                    PreferenceHint(tr("请直接说出你的决定。超时未确认会自动拒绝。", "Say your decision aloud. Unanswered requests are declined on timeout."))
                 }
             }
             PreferenceGroup(tr("接管与停止", "Take over and stop"), icon: "hand.raised") {

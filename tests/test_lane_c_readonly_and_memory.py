@@ -575,6 +575,57 @@ def test_after_clear_migrates_finished_steps_even_with_no_reply_or_receipt(tmp_p
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("late", [False, True], ids=["before-open", "during-open"])
+def test_after_clear_migrates_custom_vfs_without_a_goal(tmp_path, monkeypatch, late):
+    from freefall.stardive import memory_policy
+    from freefall.stardive.context import ColdMemoryStore
+
+    async def run():
+        s = Session(Config(data_dir=str(tmp_path), stt="none"), _RecordingWS())
+        s.owner = True
+        s.memory = "enabled"
+        s._fastbrain_purge_active = True
+        s._pending_fastbrain_purge = True
+        monkeypatch.setattr(memory_policy, "ColdMemoryStore", lambda path, **kw: ColdMemoryStore(path))
+        agent = s.live = QwenDirectLiveAgent(s, adapter=_StubAdapter())
+        await agent.start()
+        try:
+            ctx = agent.context
+            assert ctx.store.path == ":memory:" and ctx._primary_goal is None
+            if not late:
+                assert ctx.vfs_patch("plan.md", old="", new="first", create_if_missing=True)["ok"]
+
+            prepare = agent._prepare_resume
+            reads = []
+
+            async def during_open(path, scope, migrate):
+                result = await prepare(path, scope, migrate)
+                reads.append(migrate)
+                if len(reads) == 1:
+                    assert ctx.vfs_patch("plan.md", old="" if late else "first", new="latest", create_if_missing=late)[
+                        "ok"
+                    ]
+                return result
+
+            monkeypatch.setattr(agent, "_prepare_resume", during_open)
+            s._fastbrain_purge_active = False
+            s._pending_fastbrain_purge = False
+            async with asyncio.timeout(6):
+                await agent.resume_after_clear(s._fastbrain_purge_gen)
+                await ctx.writes.join()
+            assert agent._managed_disk_db and ctx._primary_goal is None
+            assert reads == ([False, True] if late else [True])
+            assert ctx.store.read_file(ctx._prefix + "vfs/plan.md") == "latest"
+            revision = ctx.state_revision()
+            assert revision > 0
+            assert ctx.vfs_patch("plan.md", old="latest", new="saved", expected_revision=1)["ok"]
+            assert ctx.state_revision() > revision
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
 @pytest.mark.parametrize("immediate", [False, True], ids=["after-purge", "during-purge"])
 def test_hosted_revocation_purges_all_four_tables_even_when_session_started_with_memory_off_and_reenable_works(
     tmp_path, monkeypatch, immediate

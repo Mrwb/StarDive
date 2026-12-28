@@ -112,9 +112,27 @@ class PreparedStore:
     last_step: int
 
 
-def has_ram_state(context: Any) -> bool:
+def _ram_vfs_files(context: Any) -> dict[str, str]:
+    old_store: ColdMemoryStore = context.store
+    old_prefix: str = getattr(context, "_prefix", "")
+    # Snapshot any custom user VFS files created in RAM before swapping stores.
+    extra_vfs_files: dict[str, str] = {}
+    with suppress(Exception):
+        for rel_path, content in old_store.list_files(
+            prefix=old_prefix, include_internal=False, max_age_s=old_store.ttl_seconds
+        ).items():
+            if rel_path.startswith("vfs/") and rel_path not in ("vfs/notes.md", "vfs/compacted.md"):
+                extra_vfs_files[rel_path] = content
+    return extra_vfs_files
+
+
+def has_ram_state(context: Any, *, files: dict[str, str] | None = None) -> bool:
     return bool(
-        context._primary_goal is not None or context._live_notes or context._window_turns or context._compacted_summary
+        context._primary_goal is not None
+        or context._live_notes
+        or context._window_turns
+        or context._compacted_summary
+        or (_ram_vfs_files(context) if files is None else files)
     )
 
 
@@ -169,6 +187,7 @@ def attach_managed_store(
 ) -> ColdMemoryStore:
     """Adopt on the owning loop, using the current RAM contents even if work arrived during the read."""
     old_store: ColdMemoryStore = context.store
+    extra_vfs_files = _ram_vfs_files(context)
     # Drain any pending writes that captured `old_store` (`:memory:` writes run
     # synchronously on the event loop, never in a worker thread, so draining
     # them here eliminates any race before closing `old_store`).
@@ -179,8 +198,12 @@ def attach_managed_store(
         if item is None:
             shutdown_pending = True
 
-    # Bump generation so any in-flight closure referencing `old_store` becomes a no-op.
+    # Bump generation so any in-flight closure referencing `old_store` becomes a no-op,
+    # and resolve any pending VFS write futures so callers never hang.
     context._rev += 1
+    fail_vfs = getattr(context, "_fail_pending_vfs_futures", None)
+    if callable(fail_vfs):
+        fail_vfs("memory_disabled")
     if hasattr(context, "_pending"):
         context._pending.clear()
     if hasattr(context, "_archive_ids"):
@@ -191,7 +214,7 @@ def attach_managed_store(
     context._persistence_enabled = True
     context._hydration_error = ""
 
-    if not has_ram_state(context):
+    if not has_ram_state(context, files=extra_vfs_files):
         if prepared is None:
             context._hydrate_from_store()
         else:
@@ -238,6 +261,7 @@ def attach_managed_store(
                     context._prefix + "voice_goal",
                     context._primary_goal.text,
                     context._primary_goal.status,
+                    scope=context._prefix,
                 ),
                 generation=gen,
             )
@@ -245,27 +269,33 @@ def attach_managed_store(
         if notes:
             context._enqueue_write(
                 None,
-                partial(new_store.write_file, context._prefix + "vfs/notes.md", notes),
+                partial(new_store.write_file, context._prefix + "vfs/notes.md", notes, scope=context._prefix),
                 generation=gen,
             )
         elif context._primary_goal is not None:
             # Avoid Frankenstein context where a new RAM goal inherits stale disk notes.
             context._enqueue_write(
                 None,
-                partial(new_store.delete_file, context._prefix + "vfs/notes.md"),
+                partial(new_store.delete_file, context._prefix + "vfs/notes.md", scope=context._prefix),
                 generation=gen,
             )
         compacted = context._compacted_summary.strip()
         if compacted:
             context._enqueue_write(
                 None,
-                partial(new_store.write_file, context._prefix + "vfs/compacted.md", compacted),
+                partial(new_store.write_file, context._prefix + "vfs/compacted.md", compacted, scope=context._prefix),
                 generation=gen,
             )
         elif context._primary_goal is not None:
             context._enqueue_write(
                 None,
-                partial(new_store.delete_file, context._prefix + "vfs/compacted.md"),
+                partial(new_store.delete_file, context._prefix + "vfs/compacted.md", scope=context._prefix),
+                generation=gen,
+            )
+        for rel_path, content in extra_vfs_files.items():
+            context._enqueue_write(
+                None,
+                partial(new_store.write_file, context._prefix + rel_path, content, redact=True, scope=context._prefix),
                 generation=gen,
             )
         for turn in list(context._window_turns):
