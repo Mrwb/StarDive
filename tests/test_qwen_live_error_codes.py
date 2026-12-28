@@ -132,6 +132,7 @@ def test_stream_turn_extracts_error_code_without_leaking_vendor_message():
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("native_vad", [False, True])
 @pytest.mark.parametrize(
     "status, details, expected",
     [
@@ -141,7 +142,7 @@ def test_stream_turn_extracts_error_code_without_leaking_vendor_message():
         ("incomplete", {"reason": "max_output_tokens"}, "response_incomplete"),
     ],
 )
-def test_response_done_keeps_only_an_explicit_inspection_refusal(status, details, expected):
+def test_response_done_keeps_only_an_explicit_inspection_refusal(native_vad, status, details, expected):
     from test_stardive_hosted import Socket
 
     async def run():
@@ -153,8 +154,12 @@ def test_response_done_keeps_only_an_explicit_inspection_refusal(status, details
         adapter = wire.QwenRealtimeAdapter("offline")
         adapter._ws = Reply()
         context = SimpleNamespace(format_prompt_state=lambda: "", latest_recalled_frame=lambda: None)
-        chunks = [part async for part in adapter.stream_turn(context=context, frame=None, user_text="hi")]
-        assert chunks == []
+        if native_vad:
+            prep = await adapter.prepare_native_vad_turn(context)
+            await adapter.read_native_vad_turn(context=context, prep=prep)
+        else:
+            chunks = [part async for part in adapter.stream_turn(context=context, frame=None, user_text="hi")]
+            assert chunks == []
         assert adapter.last_telemetry.error == expected
         assert adapter._ws is None
 
@@ -196,7 +201,7 @@ def test_prompt_refresh_stops_on_explicit_refusal(monkeypatch, hosted, error):
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("stage", ["open", "turn"])
+@pytest.mark.parametrize("stage", ["open", "turn", "native_vad"])
 @pytest.mark.parametrize("closed", [False, True])
 def test_deferred_prompt_refusal_stops_before_another_append_or_dial(monkeypatch, stage, closed):
     from test_stardive_hosted import Socket
@@ -221,7 +226,9 @@ def test_deferred_prompt_refusal_stops_before_another_append_or_dial(monkeypatch
             assert await adapter.push_live_audio(pcm)
             await adapter.update_system_prompt("revised")
             with pytest.raises(wire.InspectionRefusal, match="安全审核"):
-                if stage == "open":
+                if stage == "native_vad":
+                    await adapter.open_native_vad("revised")
+                elif stage == "open":
                     await adapter.clear_live_audio()
                     await adapter.open("revised")
                 else:

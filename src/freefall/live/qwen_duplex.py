@@ -62,6 +62,11 @@ class Speech:
     probe: asyncio.Task | None = None
     verification: asyncio.Task | None = None
     preview: asyncio.Task | None = None
+    preview_t0: float | None = None
+    preview_session_t: float | None = None
+    preview_submit_t: float | None = None
+    preview_first_tok_t: float | None = None
+    preview_consumed: bool = False
     frame: Frame | None = None
     rebound_ts: float | None = None
     permit: SpeakerExecutionLock | None = None
@@ -718,6 +723,7 @@ class QwenDuplex:
 
     async def close(self):
         self._closed = True
+        self.speaker.end_call()
         with self._gate_lock:
             self._gate_epoch += 1
             if self.audio_eval:
@@ -1082,6 +1088,11 @@ class QwenDuplex:
         ):
             return
         c.frame = frame
+        c.preview_t0 = time.monotonic()
+        c.preview_session_t = a.s.clock.now()
+        c.preview_submit_t = None
+        c.preview_first_tok_t = None
+        c.preview_consumed = False
         a.context.previewing = True
         outputs = []
         epoch, pcm = self.wire_epoch, bytes(c.eou.pcm_buf)
@@ -1091,6 +1102,8 @@ class QwenDuplex:
         standalone = not self.native_stream and self.current is None
 
         def hold(delta):
+            if c.preview_first_tok_t is None:
+                c.preview_first_tok_t = time.monotonic()
             if not c.eou.hold_mutating_action(delta):
                 outputs.append(delta)
 
@@ -1123,6 +1136,7 @@ class QwenDuplex:
                     a.context.previewing = False
                 return outputs
             previous = getattr(a.adapter, "last_telemetry", None)
+            c.preview_submit_t = time.monotonic()
             try:
                 result = await self.transport.commit(epoch, int(c.key[1]), audio_pcm=pcm, frame=scaled, on_delta=hold)
             except asyncio.CancelledError:
@@ -1285,6 +1299,11 @@ class QwenDuplex:
         if not latest or self.agent.s.frame_hold(latest) or c.frame.jpeg != latest.jpeg:
             await self.retire("frame_changed")
             c.preview = None
+            c.preview_t0 = None
+            c.preview_session_t = None
+            c.preview_submit_t = None
+            c.preview_first_tok_t = None
+            c.preview_consumed = False
             c.released = ()
             c.sent = 0
 
@@ -1338,6 +1357,7 @@ class QwenDuplex:
                 yield delta
             return
         if c and pcm and (c.preview or c.preview_refused):
+            c.preview_consumed = c.preview is not None
             try:
                 outputs = await c.preview if c.preview else ()
                 # Replacing a preview or resuming speech does not create a new utterance.
