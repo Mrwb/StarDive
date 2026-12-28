@@ -145,7 +145,7 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
     }}};
     const listen=window.__TAURI__.event.listen;
     window.__TAURI__.event.listen=(name,handler)=>{
-      if(name==="open-history"||name==="open-update")(window.trayEvents??={})[name]=handler;
+      if(["open-history","open-update","privacy-settings","general-settings","voice-settings","feedback"].includes(name))(window.trayEvents??={})[name]=handler;
       return listen(name,handler);
     };
   });
@@ -721,6 +721,16 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
     else await page.mouse.click(8,8);
     assert.equal(await page.isVisible("#feedbackQrModal"),false);
     assert.equal(await focused(),trigger);
+  }
+  // Other windows can also navigate while the QR preview is modal.
+  for(const [event,index] of [["privacy-settings",4],["general-settings",0],["voice-settings",3],["feedback",6]]){
+    await page.press("#sideFeedback","Enter");
+    await page.press("#zoomFeedbackQr","Enter");
+    assert.equal(await page.isVisible("#feedbackQrModal"),true);
+    await page.evaluate(event=>window.trayEvents[event](),event);
+    assert.equal(await page.isVisible("#feedbackQrModal"),false);
+    assert.equal(await page.locator("section").nth(index).isVisible(),true);
+    if(event==="feedback")assert.equal(await focused(),"feedbackHeading");
   }
   // A tray command can arrive while the QR preview is modal.
   await page.press("#zoomFeedbackQr","Enter");
