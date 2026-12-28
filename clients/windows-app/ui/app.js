@@ -2401,9 +2401,10 @@ function island(){
   }
   function showChoices(options,{liveStream=""}={}){
     clearChoices();
+    // The protocol counts code points. Only 65–128 UTF-16 units need a second count.
     const cleaned=(Array.isArray(options)?options:[])
       .map(v=>String(v||"").trim())
-      .filter(v=>v&&v.length<=64)
+      .filter(v=>v&&(v.length<=64||(v.length<=128&&Array.from(v).length<=64)))
       .slice(0,4);
     const box=$("choices");
     if(!cleaned.length||!box||!box.replaceChildren||typeof document.createElement!=="function")return false;

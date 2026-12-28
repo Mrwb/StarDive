@@ -407,6 +407,17 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.equal(JSON.stringify(liveTexts),JSON.stringify([{stream:liveStream,text:"浏览器"}]));
     assert.equal(ids.choices.hidden,true);
 
+    // Count Unicode code points like the protocol and the Rust host, preserving button order.
+    const book="📘"+"章".repeat(63), moons="🌙".repeat(64);
+    events.live({payload:{stream:liveStream,kind:"transcript",role:"agent",final:true,text:"选哪本？",question:true,
+      options:["概览",book,moons,"附录"]}});
+    assert.deepEqual(ids.choices.children.map(b=>b.textContent),["概览",book,moons,"附录"]);
+    await ids.choices.children[1].onclick({isTrusted:true});
+    assert.equal(liveTexts.at(-1).text,book);
+    events.live({payload:{stream:liveStream,kind:"transcript",role:"agent",final:true,text:"选哪项？",question:true,
+      options:["概览",book+"页",moons+"页","章".repeat(4096),"详情","附录","备注","其他"]}});
+    assert.deepEqual(ids.choices.children.map(b=>b.textContent),["概览","详情","附录","备注"]);
+
     // Voice-first reply immediately clears choices when user speech is understood or native user_turn starts.
     events.live({payload:{stream:liveStream,kind:"transcript",role:"agent",final:true,text:"选哪一项？",question:true,options:["第一项","第二项"]}});
     assert.equal(ids.choices.hidden,false);
