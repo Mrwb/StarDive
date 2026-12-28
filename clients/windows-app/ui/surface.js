@@ -513,11 +513,11 @@
     function tick(){
       if (!doc.hidden) for (const update of updates) update();
     }
-    function connect(store, listen){
+    function connect(store, listen, beforeEscape){
       const handlers = [
         ["ui_surface", store.apply],
         ["ui_surface_close", store.close],
-        ["ui_surface_escape", store.handleEscapeStop],
+        ["ui_surface_escape", () => { beforeEscape?.(); store.handleEscapeStop(); }],
       ].map(([name, fn]) => listen(name, event => {
         if (!disposed) fn(event?.payload);
       }));
