@@ -96,17 +96,25 @@ pub struct BrainFingerprint {
 }
 
 impl BrainFingerprint {
-    /// Text requests have no audio settings. They may reuse a live Brain, but
-    /// the next call must still match its own device and speaker mode exactly.
+    /// Text requests have no audio settings and single-shot voice requests only
+    /// depend on the active microphone UID (never `STARDIVE_SPEAKER`). Both may
+    /// reuse a matching live Brain, while live calls still require exact audio
+    /// device and speaker mode parity.
     fn can_serve(&self, requested: &Self) -> bool {
         if self == requested {
             return true;
         }
-        if requested.extra_env.contains_key("STARDIVE_WINDOWS_MIC")
-            || requested.extra_env.contains_key("STARDIVE_SPEAKER")
-            || !self.extra_env.contains_key("STARDIVE_WINDOWS_MIC")
+        if requested.extra_env.contains_key("STARDIVE_SPEAKER") || !self.extra_env.contains_key("STARDIVE_WINDOWS_MIC")
         {
             return false;
+        }
+        if let Some(req_mic) = requested.extra_env.get("STARDIVE_WINDOWS_MIC") {
+            if self.extra_env.get("STARDIVE_WINDOWS_MIC") != Some(req_mic) {
+                return false;
+            }
+            let mut voice = self.clone();
+            voice.extra_env.remove("STARDIVE_SPEAKER");
+            return &voice == requested;
         }
         let mut text = self.clone();
         text.extra_env.remove("STARDIVE_WINDOWS_MIC");
@@ -750,7 +758,7 @@ fn fill_random_bytes(buf: &mut [u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
         use std::fmt::Write as _;
@@ -2054,7 +2062,7 @@ fn base64_encode(input: &[u8]) -> String {
     out
 }
 
-fn sha256(data: &[u8]) -> [u8; 32] {
+pub(crate) fn sha256(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
         0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
@@ -2319,6 +2327,28 @@ mod tests {
         changed = text;
         changed.provider_spec = "raixis:other".into();
         assert!(!live.can_serve(&changed));
+    }
+
+    #[test]
+    fn single_shot_voice_reuses_matching_mic_live_brain_and_rejects_mismatched_mic() {
+        let base = BrainFingerprint::new("raixis:test", true);
+        let mut live = base.clone();
+        live.extra_env.insert("STARDIVE_WINDOWS_MIC".into(), "a".repeat(64));
+        live.extra_env.insert("STARDIVE_SPEAKER".into(), "saved".into());
+
+        let mut same_mic_voice = base.clone();
+        same_mic_voice
+            .extra_env
+            .insert("STARDIVE_WINDOWS_MIC".into(), "a".repeat(64));
+        assert!(live.can_serve(&same_mic_voice));
+        assert!(same_mic_voice.can_serve(&base));
+        assert!(!same_mic_voice.can_serve(&live));
+
+        let mut other_mic_voice = base.clone();
+        other_mic_voice
+            .extra_env
+            .insert("STARDIVE_WINDOWS_MIC".into(), "b".repeat(64));
+        assert!(!live.can_serve(&other_mic_voice));
     }
 
     #[test]

@@ -463,17 +463,18 @@ def _mac_speaker_encoder(store, *, mic_uid: str | None = None):
     return profile, speaker.SpeakerEncoder(root)
 
 
-def _default_windows_speaker_store(data_dir=None):
+def _default_windows_speaker_store(data_dir=None, *, mic_uid=None):
     from ..audio.speaker_profile import DpapiProfileBackend, SpeakerProfileStore, default_windows_profile_path
 
     if sys.platform != "win32":
         return None
-    return SpeakerProfileStore(DpapiProfileBackend(default_windows_profile_path(data_dir)))
+    return SpeakerProfileStore(DpapiProfileBackend(default_windows_profile_path(data_dir, mic_uid=mic_uid)))
 
 
-def _windows_speaker_encoder(store, *, data_dir=None, use_saved=False):
+def _windows_speaker_encoder(store, *, data_dir=None, mic_uid=None, use_saved=False):
     """Load an optional ERes2NetV2 owner profile for Windows WS SpeakerExecutionLock."""
     from ..audio import speaker_embedding as speaker
+    from ..audio.speaker_profile import normalize_speaker_mic_uid
 
     mode = None if use_saved else os.environ.get("STARDIVE_SPEAKER")
     if mode == "off":
@@ -489,7 +490,10 @@ def _windows_speaker_encoder(store, *, data_dir=None, use_saved=False):
         raise LiveStartError("请重新选择说话人校验模式。")
     local = store is None
     if local:
-        store = _default_windows_speaker_store(data_dir)
+        uid = normalize_speaker_mic_uid(mic_uid)
+        store = (
+            _default_windows_speaker_store(data_dir, mic_uid=uid) if uid else _default_windows_speaker_store(data_dir)
+        )
     profile = store.load(expected_model_sha256=speaker.MODEL_SHA256) if store is not None else None
     if profile is None or not profile.enabled:
         if mode == "saved":
@@ -501,6 +505,18 @@ def _windows_speaker_encoder(store, *, data_dir=None, use_saved=False):
         if not speaker.models_ready(root):
             raise speaker.SpeakerModelUnavailableError("Missing speaker models")
     return profile, speaker.SpeakerEncoder(root)
+
+
+def _invoke_windows_speaker_encoder(store, *, data_dir=None, mic_uid=None, use_saved=False):
+    from ..audio.speaker_profile import normalize_speaker_mic_uid
+
+    uid = normalize_speaker_mic_uid(mic_uid)
+    kwargs = {"data_dir": data_dir}
+    if uid:
+        kwargs["mic_uid"] = uid
+    if use_saved:
+        kwargs["use_saved"] = True
+    return _windows_speaker_encoder(store, **kwargs)
 
 
 def _windows_mic_profile(root):
@@ -1414,7 +1430,11 @@ class Session:
                 await self.emit("error", code="audio", message="请先在语音设置下载所选千问模型。")
                 return
             loaded = await asyncio.to_thread(
-                _windows_speaker_encoder, self.windows_speaker_store, data_dir=self.cfg.data_dir, use_saved=True
+                _invoke_windows_speaker_encoder,
+                self.windows_speaker_store,
+                data_dir=self.cfg.data_dir,
+                mic_uid=os.environ.get("STARDIVE_WINDOWS_MIC"),
+                use_saved=True,
             )
             profile, encoder = loaded or (None, None)
             gate = WindowsVoiceFilter(profile=profile, encoder=encoder)
@@ -4097,9 +4117,16 @@ class Session:
 
                         from freefall.audio.mic_calibration import AudioEvalLog
 
+                        root = Path(self.cfg.data_dir).expanduser()
+                        settings, mic = await asyncio.to_thread(_windows_mic_profile, root)
+                        if self._stardive_start != opening or self._live_gen != expected_gen:
+                            return
                         try:
                             loaded = await asyncio.to_thread(
-                                _windows_speaker_encoder, self.windows_speaker_store, data_dir=self.cfg.data_dir
+                                _invoke_windows_speaker_encoder,
+                                self.windows_speaker_store,
+                                data_dir=self.cfg.data_dir,
+                                mic_uid=mic.mic_uid,
                             )
                         except Exception as exc:
                             _log.warning(
@@ -4111,13 +4138,7 @@ class Session:
                         if self._stardive_start != opening or self._live_gen != expected_gen:
                             return
                         speaker_lock = _windows_lock(self.voice_session_id, loaded)
-                        root = Path(self.cfg.data_dir).expanduser()
-
-                        def _load_windows_gate(store_root=root):
-                            settings_, mic_ = _windows_mic_profile(store_root)
-                            return settings_, mic_, self._make_windows_audio_gate(settings_)
-
-                        settings, mic, gate = await asyncio.to_thread(_load_windows_gate)
+                        gate = await asyncio.to_thread(self._make_windows_audio_gate, settings)
                         if self._stardive_start != opening or self._live_gen != expected_gen:
                             return
                         meta = dict(
@@ -4133,15 +4154,19 @@ class Session:
                         )
                         from freefall.stardive.adapters.qwen_realtime import normalize_native_vad
 
+                        raw_native_vad = os.environ.get("STARDIVE_NATIVE_VAD")
+                        native_vad_mode = (
+                            ("semantic_vad_ec" if (self.stream_audio_live_client and not record_replay) else None)
+                            if raw_native_vad is None
+                            else normalize_native_vad(raw_native_vad)
+                        )
                         audio_options = dict(
                             audio_gate=gate,
                             audio_eval=AudioEvalLog(root / "audio-eval.jsonl", meta=meta),
+                            native_vad=native_vad_mode,
                             eou_default_silence_ms=450,
                             eou_speculate_without_probe=True,
                         )
-                        raw_native_vad = os.environ.get("STARDIVE_NATIVE_VAD")
-                        if raw_native_vad is not None:
-                            audio_options["native_vad"] = normalize_native_vad(raw_native_vad)
                     candidate_agent = QwenDirectLiveAgent(
                         self,
                         candidate,
@@ -4184,9 +4209,19 @@ class Session:
                         and resolve_platform(self.platform) == "windows"
                         and (self.desktop is None or os.environ.get("STARDIVE_LIVE") == "1")
                     ):
+                        from pathlib import Path
+
+                        gate, mic = await asyncio.to_thread(_windows_mic_profile, Path(self.cfg.data_dir).expanduser())
+                        if self._closed or self.guard_tripped() or self._live_gen != expected_gen:
+                            with suppress(Exception):
+                                await candidate_agent.close()
+                            return
                         try:
                             loaded = await asyncio.to_thread(
-                                _windows_speaker_encoder, self.windows_speaker_store, data_dir=self.cfg.data_dir
+                                _invoke_windows_speaker_encoder,
+                                self.windows_speaker_store,
+                                data_dir=self.cfg.data_dir,
+                                mic_uid=mic.mic_uid,
                             )
                         except Exception as exc:
                             _log.warning(
@@ -4200,16 +4235,8 @@ class Session:
                                 await candidate_agent.close()
                             return
                         if loaded or os.environ.get("STARDIVE_WINDOWS_MIC"):
-                            from pathlib import Path
-
                             from freefall.audio.speaker_profile import SessionSpeaker, WindowsVoiceFilter
 
-                            gate, mic = await asyncio.to_thread(
-                                _windows_mic_profile, Path(self.cfg.data_dir).expanduser()
-                            )
-                            if self._closed or self.guard_tripped() or self._live_gen != expected_gen:
-                                await candidate_agent.close()
-                                return
                             if loaded or mic.calibrated or mic.sensitivity_mode != "auto":
                                 profile, encoder = loaded or (None, None)
                                 candidate_agent.microphone = WindowsVoiceFilter(
@@ -4280,11 +4307,14 @@ class Session:
                     from freefall.live.speaker_lock import WindowsStreamFilter
 
                     try:
-                        loaded = await asyncio.to_thread(
-                            _windows_speaker_encoder, self.windows_speaker_store, data_dir=self.cfg.data_dir
-                        )
                         settings, mic = await asyncio.to_thread(
                             _windows_mic_profile, Path(self.cfg.data_dir).expanduser()
+                        )
+                        loaded = await asyncio.to_thread(
+                            _invoke_windows_speaker_encoder,
+                            self.windows_speaker_store,
+                            data_dir=self.cfg.data_dir,
+                            mic_uid=mic.mic_uid,
                         )
                         if loaded or mic.calibrated or mic.sensitivity_mode != "auto":
                             gate = await asyncio.to_thread(self._make_windows_audio_gate, settings)

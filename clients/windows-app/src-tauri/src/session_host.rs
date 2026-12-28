@@ -94,9 +94,34 @@ fn zeroize_bytes(buf: &mut [u8]) {
     std::sync::atomic::compiler_fence(Ordering::SeqCst);
 }
 
+/// Validate `req["micProfile"]` identically to `bridge.py::_mic_uid`
+/// (`"default"` or 64 lowercase hex characters).
+pub(crate) fn validated_mic_profile(req: &Value) -> Result<String, String> {
+    let uid = match req.get("micProfile") {
+        None | Some(Value::Null) => "default",
+        Some(Value::String(s)) => s.as_str(),
+        Some(_) => return Err("麦克风标识无效，请重新选择设备。".into()),
+    };
+    if uid == "default" || (uid.len() == 64 && uid.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))) {
+        Ok(uid.to_owned())
+    } else {
+        Err("麦克风标识无效，请重新选择设备。".into())
+    }
+}
+
+/// Mirror `freefall.audio.speaker_profile.windows_profile_name_for_mic`.
+pub(crate) fn windows_speaker_profile_file(mic_uid: &str) -> String {
+    let cleaned = mic_uid.trim();
+    if cleaned.is_empty() || cleaned == "default" {
+        return WINDOWS_SPEAKER_PROFILE_FILE.to_string();
+    }
+    let digest = crate::brain_manager::hex_lower(&crate::brain_manager::sha256(cleaned.as_bytes()));
+    format!("speaker-eres2netv2-v1-{}.bin", &digest[..24])
+}
+
 /// Validate `req["speaker"]` (`"off"` / `"session"` / `"saved"`) consistently with `bridge.py`.
 /// Python `session.py:_windows_speaker_encoder` dynamically reads `profile.enabled` from the
-/// DPAPI profile on each `live.start`, so speaker changes never require restarting the resident Brain.
+/// per-microphone DPAPI profile on each `live.start`, so speaker changes never require restarting the resident Brain.
 pub(crate) fn validate_speaker_mode(req: &Value, service_home: &Path) -> Result<String, String> {
     let speaker = match req.get("speaker") {
         None | Some(Value::Null) => "off",
@@ -107,8 +132,9 @@ pub(crate) fn validate_speaker_mode(req: &Value, service_home: &Path) -> Result<
         return Err("请重新选择说话人校验模式。".into());
     }
     if speaker == "saved" {
+        let uid = validated_mic_profile(req)?;
         let dir = service_home.join(".stardive");
-        let profile = dir.join(WINDOWS_SPEAKER_PROFILE_FILE);
+        let profile = dir.join(windows_speaker_profile_file(&uid));
         if is_symlink_or_reparse(service_home) || is_symlink_or_reparse(&dir) || is_symlink_or_reparse(&profile) {
             return Err("声纹文件目录异常，请重新录入声纹。".into());
         }
@@ -1567,17 +1593,17 @@ fn ensure_connected_session<'a>(
     fp.base_url = service.base_url.clone();
     fp.extra_args = vec!["--stt".into(), "off".into()];
     // These local-only settings participate in the resident brain fingerprint.
-    // A new live call reads its calibration from disk, never from the WebView.
-    if req["op"] == "live" {
-        let uid = req["micProfile"].as_str().unwrap_or("default");
-        if uid != "default" && (uid.len() != 64 || !uid.bytes().all(|b| b.is_ascii_hexdigit())) {
-            return Err("麦克风标识无效，请重新选择设备。".into());
+    // A new live call or single-shot dictation reads its per-mic profile from disk,
+    // never trusting raw WebView credentials or unvalidated paths.
+    if matches!(req["op"].as_str(), Some("live" | "voice")) {
+        let uid = validated_mic_profile(req)?;
+        fp.extra_env.insert("STARDIVE_WINDOWS_MIC".into(), uid);
+        if req["op"] == "live" {
+            fp.extra_env.insert(
+                "STARDIVE_SPEAKER".into(),
+                req["speaker"].as_str().unwrap_or("off").trim().to_owned(),
+            );
         }
-        fp.extra_env.insert("STARDIVE_WINDOWS_MIC".into(), uid.to_owned());
-        fp.extra_env.insert(
-            "STARDIVE_SPEAKER".into(),
-            req["speaker"].as_str().unwrap_or("off").trim().to_owned(),
-        );
     }
     if let Some(lang) = req["speechLanguage"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
         fp.extra_env.insert("STARDIVE_SPEECH_LANGUAGE".into(), lang.to_string());
@@ -4159,13 +4185,34 @@ mod tests {
         assert!(validate_speaker_mode(&json!({"speaker": "invalid"}), &temp).is_err());
         assert!(validate_speaker_mode(&json!({"speaker": 123}), &temp).is_err());
 
-        // `saved` fails closed until the profile file exists and is non-empty.
+        // `saved` fails closed until the active microphone's DPAPI profile exists and is non-empty.
         assert!(validate_speaker_mode(&json!({"speaker": "saved"}), &temp).is_err());
         fs::write(temp.join(".stardive").join(WINDOWS_SPEAKER_PROFILE_FILE), b"profile").unwrap();
         assert_eq!(
             validate_speaker_mode(&json!({"speaker": "saved"}), &temp).unwrap(),
             "saved"
         );
+        // Per-microphone UID isolation: enrolling default does NOT satisfy a specific WASAPI mic UID.
+        let mic_a = "a".repeat(64);
+        let mic_b = "b".repeat(64);
+        assert_eq!(windows_speaker_profile_file("default"), WINDOWS_SPEAKER_PROFILE_FILE);
+        assert_ne!(windows_speaker_profile_file(&mic_a), WINDOWS_SPEAKER_PROFILE_FILE);
+        assert_ne!(
+            windows_speaker_profile_file(&mic_a),
+            windows_speaker_profile_file(&mic_b)
+        );
+        assert!(validate_speaker_mode(&json!({"speaker": "saved", "micProfile": mic_a}), &temp).is_err());
+        assert!(validate_speaker_mode(&json!({"speaker": "saved", "micProfile": "../bad"}), &temp).is_err());
+        fs::write(
+            temp.join(".stardive").join(windows_speaker_profile_file(&mic_a)),
+            b"profile-a",
+        )
+        .unwrap();
+        assert_eq!(
+            validate_speaker_mode(&json!({"speaker": "saved", "micProfile": mic_a}), &temp).unwrap(),
+            "saved"
+        );
+        assert!(validate_speaker_mode(&json!({"speaker": "saved", "micProfile": mic_b}), &temp).is_err());
         let _ = fs::remove_dir_all(&temp);
     }
 

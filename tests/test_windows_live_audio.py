@@ -184,8 +184,10 @@ def test_windows_ws_20ms_fastbrain_wires_audio_gate_speaker_lock_and_decouples_w
             assert agent is not None
             assert agent.stream_audio_live is True
             assert getattr(agent, "windows_input", None) is None
-            assert agent.duplex is not None
-            assert isinstance(agent.duplex.gate, AudioGate)
+            assert agent.native_vad is not None
+            assert agent.native_vad.vad_type == "semantic_vad_ec"
+            assert agent.duplex is None
+            assert isinstance(agent.native_vad.gate, AudioGate)
             assert isinstance(agent.speaker_lock, SpeakerExecutionLock)
             assert agent.speaker_lock.state.status == "idle"
 
@@ -196,8 +198,8 @@ def test_windows_ws_20ms_fastbrain_wires_audio_gate_speaker_lock_and_decouples_w
                 chunk = pcm[off : off + 960]
                 if len(chunk) == 960:
                     s.media(HEADER.pack(2, 0.2 + seq * 0.02, seq) + chunk)
-            await agent.duplex.events.join()
-            assert agent.duplex.gate.state == "open"
+            await agent.native_vad.events.join()
+            assert agent.native_vad.gate.state == "open"
 
             # Verify downlink VoiceOut (kind 3) emits raw binary WS frame (no 500 ms Base64 chunking).
             await s.emit_media(3, bytes(960))

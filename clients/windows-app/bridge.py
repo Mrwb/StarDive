@@ -2008,11 +2008,13 @@ class Task:
         if self.live_id and self.provider == "raixis":
             from freefall.audio.speaker_profile import default_windows_profile_path
 
+            uid = _mic_uid(req)
             speaker = req.get("speaker", "session")
             if speaker not in ("off", "session", "saved"):
                 raise Failure("请重新选择说话人校验模式。")
-            if speaker == "saved" and not default_windows_profile_path().is_file():
+            if speaker == "saved" and not default_windows_profile_path(mic_uid=uid).is_file():
                 raise Failure("请先在语音设置里录入声纹，或改为仅本次通话。")
+            env["STARDIVE_WINDOWS_MIC"] = uid
             env["STARDIVE_SPEAKER"] = speaker
         options = dict(creationflags=sp.CREATE_NO_WINDOW, stdout=sp.PIPE, stdin=sp.PIPE, stderr=sp.DEVNULL)
         emit("status", text="正在连接本机服务")
@@ -2244,18 +2246,19 @@ def run(req, extra=b""):
             raise Failure("模型文件读写失败，请检查磁盘空间和文件权限。") from None
     if op == "speaker":
         try:
+            uid = _mic_uid(req)
             action = req.get("action")
             if action == "enroll":
                 audio = req.get("pcm")
                 if not isinstance(audio, str) or len(audio) > 960000:
                     raise ValueError
                 pcm_bytes = base64.b64decode(audio, validate=True)
-                _enroll_voice_profile(pcm_bytes, enabled=True)
+                _enroll_voice_profile(pcm_bytes, enabled=True, mic_uid=uid)
             elif action == "remove":
-                _delete_voice_profile()
+                _delete_voice_profile(mic_uid=uid)
             elif action != "read":
                 raise ValueError
-            return dict(saved=_voice_profile_status()["enrolled"])
+            return dict(saved=_voice_profile_status(mic_uid=uid)["enrolled"])
         except Failure:
             raise
         except (OSError, ValueError, RuntimeError):
@@ -2264,23 +2267,24 @@ def run(req, extra=b""):
         return _mic_profile(req)
     if op == "voice_profile":
         try:
+            uid = _mic_uid(req)
             action = req.get("action")
             raw = req.get("pcm", "")
             if not isinstance(raw, str) or len(raw) > 960000:
                 raise Failure("声纹录音长度无效。")
             pcm_bytes = base64.b64decode(raw, validate=True) if raw else b""
             if action == "status":
-                return dict(_voice_profile_status(), modelReady=_windows_voice_models_ready())
+                return dict(_voice_profile_status(mic_uid=uid), modelReady=_windows_voice_models_ready())
             if action == "prepare":
                 _ensure_windows_voice_models()
-                return dict(_voice_profile_status(), modelReady=True)
+                return dict(_voice_profile_status(mic_uid=uid), modelReady=True)
             if action == "enroll":
                 enabled = True if req.get("enabled") is None else bool(req.get("enabled"))
-                return _enroll_voice_profile(pcm_bytes, enabled=enabled)
+                return _enroll_voice_profile(pcm_bytes, enabled=enabled, mic_uid=uid)
             if action == "toggle":
-                return _toggle_voice_profile(bool(req.get("enabled")))
+                return _toggle_voice_profile(bool(req.get("enabled")), mic_uid=uid)
             if action == "delete":
-                return _delete_voice_profile()
+                return _delete_voice_profile(mic_uid=uid)
             raise Failure("未知声纹操作。")
         except Failure:
             raise
@@ -3036,7 +3040,11 @@ def _mic_profile(req):
             if not _windows_voice_models_ready():
                 raise Failure("麦克风已校准。请先下载声纹模型，再更新个人声纹。")
             try:
-                _enroll_voice_profile(speech, enabled=_voice_profile_status()["enabled"])
+                _enroll_voice_profile(
+                    speech,
+                    enabled=_voice_profile_status(mic_uid=uid)["enabled"],
+                    mic_uid=uid,
+                )
             except Failure as exc:
                 raise Failure(f"麦克风已校准，声纹未更新。{exc}") from None
     elif action != "status":
@@ -3044,24 +3052,29 @@ def _mic_profile(req):
     return store.status_payload(uid)
 
 
-def _voice_profile_store():
+def _voice_profile_store(mic_uid=None):
     from freefall.audio.speaker_profile import DpapiProfileBackend, SpeakerProfileStore
 
-    return SpeakerProfileStore(DpapiProfileBackend())
+    return SpeakerProfileStore(DpapiProfileBackend(mic_uid=mic_uid))
 
 
-def _voice_profile_status():
+def _voice_profile_status(mic_uid=None):
     from freefall.audio import speaker_embedding as speaker
-    from freefall.audio.speaker_profile import SpeakerProfileError, has_legacy_windows_profile
+    from freefall.audio.speaker_profile import (
+        SpeakerProfileError,
+        has_legacy_windows_profile,
+        normalize_speaker_mic_uid,
+    )
 
-    store = _voice_profile_store()
+    uid = normalize_speaker_mic_uid(mic_uid) or "default"
+    store = _voice_profile_store(mic_uid=mic_uid)
     try:
         record = store.load(expected_model_sha256=speaker.MODEL_SHA256)
     except SpeakerProfileError:
-        return dict(enrolled=False, enabled=False, broken=True, migrated=False)
+        return dict(enrolled=False, enabled=False, broken=True, migrated=False, micUid=uid)
     if record is not None:
-        return dict(enrolled=True, enabled=bool(record.enabled), broken=False, migrated=False)
-    return dict(enrolled=False, enabled=False, broken=False, migrated=has_legacy_windows_profile())
+        return dict(enrolled=True, enabled=bool(record.enabled), broken=False, migrated=False, micUid=uid)
+    return dict(enrolled=False, enabled=False, broken=False, migrated=has_legacy_windows_profile(), micUid=uid)
 
 
 def _windows_voice_models_ready() -> bool:
@@ -3097,7 +3110,7 @@ def _ensure_windows_voice_models():
     return root
 
 
-def _enroll_voice_profile(pcm_bytes: bytes, *, enabled: bool = True):
+def _enroll_voice_profile(pcm_bytes: bytes, *, enabled: bool = True, mic_uid=None):
     from freefall.audio import speaker_embedding as speaker
     from freefall.audio.speaker_profile import cleanup_legacy_windows_profiles
     from freefall.live.base import resample_pcm16
@@ -3112,38 +3125,38 @@ def _enroll_voice_profile(pcm_bytes: bytes, *, enabled: bool = True):
         raise Failure("未录到足够清晰的人声，请保持安静环境独自朗读 10 秒。") from None
     except speaker.SpeakerModelUnavailableError:
         raise Failure("本机声纹模型未就绪，请检查安装环境或重新准备模型。") from None
-    store = _voice_profile_store()
+    store = _voice_profile_store(mic_uid=mic_uid)
     store.save_enrollment(vector, model_sha256=speaker.MODEL_SHA256, enabled=bool(enabled))
     cleanup_legacy_windows_profiles()
-    return _voice_profile_status()
+    return _voice_profile_status(mic_uid=mic_uid)
 
 
-def _toggle_voice_profile(enabled: bool):
+def _toggle_voice_profile(enabled: bool, *, mic_uid=None):
     from freefall.audio import speaker_embedding as speaker
     from freefall.audio.speaker_profile import SpeakerProfileError
 
-    store = _voice_profile_store()
+    store = _voice_profile_store(mic_uid=mic_uid)
     try:
         store.set_enabled(bool(enabled), expected_model_sha256=speaker.MODEL_SHA256)
     except SpeakerProfileError:
         raise Failure("请先录制个人声纹后再开启过滤。") from None
-    return _voice_profile_status()
+    return _voice_profile_status(mic_uid=mic_uid)
 
 
-def _delete_voice_profile():
+def _delete_voice_profile(*, mic_uid=None):
     from freefall.audio.speaker_profile import cleanup_legacy_windows_profiles
 
-    _voice_profile_store().delete()
+    _voice_profile_store(mic_uid=mic_uid).delete()
     cleanup_legacy_windows_profiles()
-    return _voice_profile_status()
+    return _voice_profile_status(mic_uid=mic_uid)
 
 
-def filter_voice_pcm(pcm: bytes) -> bytes:
+def filter_voice_pcm(pcm: bytes, *, mic_uid=None) -> bytes:
     """Filter single-shot 24 kHz PCM16 audio with strict FireRedVAD + optional ERes2NetV2 owner check."""
     from freefall.audio import speaker_embedding as speaker
     from freefall.audio.speaker_profile import SpeakerProfileError, WindowsVoiceFilter
 
-    store = _voice_profile_store()
+    store = _voice_profile_store(mic_uid=mic_uid)
     try:
         profile = store.load(expected_model_sha256=speaker.MODEL_SHA256)
     except SpeakerProfileError:
@@ -3174,12 +3187,13 @@ def transcribe_voice(req, timeline):
 
     if is_official_build() and req.get("speech") != "raixis":
         raise Failure("官方发行版仅支持星图锐识云端语音服务。")
+    uid = _mic_uid(req)
     pcm = base64.b64decode(req["pcm"], validate=True)
     if not 9600 <= len(pcm) <= 1440000 or len(pcm) % 2 or max(map(abs, memoryview(pcm).cast("h"))) < 100:
         raise Failure("录音太短或声音太轻，请重试。")
     try:
         timeline.add("filter_start")
-        pcm = filter_voice_pcm(pcm)
+        pcm = filter_voice_pcm(pcm, mic_uid=uid) if uid != "default" else filter_voice_pcm(pcm)
         timeline.add("filter_end")
     except Failure:
         raise

@@ -48,6 +48,13 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
       if(name==="set_voice_shortcut"){(window.shortcutCalls??=[]).push(String(args.spec??""));return String(args.spec??"");}
       if(name==="set_voice_shortcut_suspended"){(window.shortcutSuspended??=[]).push(Boolean(args.suspended));return null;}
       if(name==="open_external"){(window.externalUrls??=[]).push(String(args.url??""));return null;}
+      if(name==="native_mic_devices"){
+        const byLabel=args?.deviceLabel==="样例麦克风"||args?.deviceId==="test-a";
+        return [
+          {id:"{0.0.1.00000000}.{default}",name:"系统默认麦克风",isDefault:true,selected:!args?.deviceId},
+          {id:"{0.0.1.00000000}.{test-a}",name:"样例麦克风",isDefault:false,selected:Boolean(args?.deviceId&&byLabel)}
+        ];
+      }
       if(!req)return;
       calls.push(req.op);
       if(/^(ark|deepseek|bailian|openai|anthropic|gemini|openrouter|openai-compatible)_(status|save|verify|remove)$/.test(req.op)){
@@ -78,7 +85,11 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
         return {...data};
       }
       if(req.op==="voice_profile"){
-        const state=window.owner??={enrolled:false,enabled:false,broken:false,migrated:false};
+        const uid=req.micProfile||"default";
+        const defaultUid=window.defaultVoiceUid??=uid;
+        const owners=window.owners??={};
+        const state=uid===defaultUid?(window.owner??={enrolled:false,enabled:false,broken:false,migrated:false}):
+          (owners[uid]??={enrolled:false,enabled:false,broken:false,migrated:false});
         if(req.action==="prepare"){
           ++window.prepares;
           sessionStorage.prepareCount=String(Number(sessionStorage.prepareCount||0)+1);
@@ -93,7 +104,7 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
         }
         if(req.action==="delete")state.enrolled=state.enabled=state.migrated=false;
         if(req.action==="toggle")state.enabled=req.enabled;
-        return {...state,modelReady:window.modelReady};
+        return {...state,micUid:uid,modelReady:window.modelReady};
       }
       if(window.denyStorage&&["memory","history"].includes(req.op))throw Error("没有权限访问");
       if(req.op==="memory"){

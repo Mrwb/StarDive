@@ -1276,11 +1276,8 @@ async fn native_mic_devices(
     }
     tauri::async_runtime::spawn_blocking(move || {
         let devices = app.state::<native_audio::NativeAudioService>().list_devices()?;
-        let selected = if device_id.as_deref().is_some_and(|id| !id.is_empty()) {
-            freefall_windows::audio::match_device(&devices, device_id.as_deref(), device_label.as_deref())
-        } else {
-            devices.iter().find(|d| d.is_default)
-        };
+        let selected =
+            freefall_windows::audio::resolve_mic_device(&devices, device_id.as_deref(), device_label.as_deref());
         Ok(devices
             .iter()
             .map(|d| {

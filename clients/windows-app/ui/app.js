@@ -242,12 +242,18 @@ const VOICE_SCRIPT_LINES=[
 ];
 function voiceProfile(hooks={}){
   const toggle=$("ownerOnly"),record=$("voiceRecord"),
-    remove=$("voiceDelete"),cancel=$("voiceCancel"),note=$("voiceMessage"),badge=$("voiceBadge");
+    remove=$("voiceDelete"),cancel=$("voiceCancel"),note=$("voiceMessage"),badge=$("voiceBadge"),
+    micHint=$("voiceMicHint");
   let status={loaded:false,enrolled:false,enabled:false,broken:false,migrated:false};
-  let deleting=false,active=null,pending=false,wizardCtx=null;
+  let micUid="default", deviceName="", pendingSelect=null;
+  let deleting=false,active=null,pending=false,pendingAction=null,requestToken=0,wizardCtx=null;
   const isEnrolled=()=>Boolean(status.enrolled);
   const modal=$("voiceWizardModal");
   const isEnabled=()=>Boolean(status.enabled&&isEnrolled());
+  const normalizedUid=raw=>{
+    const trimmed=String(raw||"").trim();
+    return trimmed||"default";
+  };
   listen("voice-model-progress",({payload})=>wizardCtx?.progress(payload));
   function render(message){
     const busy=pending||!!active;
@@ -260,6 +266,11 @@ function voiceProfile(hooks={}){
     cancel.hidden=!deleting;
     remove.hidden=!enrolled||busy;
     remove.textContent=deleting?"确认删除":"删除声纹";
+    if(micHint){
+      const shownName=deviceName.trim();
+      micHint.hidden=!shownName;
+      micHint.textContent=shownName?"当前麦克风："+shownName+"。声纹按麦克风独立保存在本机，切换麦克风不会互相干扰。":"";
+    }
     if(badge){
       badge.textContent=!status.loaded?"待确认":status.broken?"需重新录制":enabled?"已开启":enrolled?"已录入 · 未开启":migrated?"需重新录制":"未启用";
       badge.className="badge"+(enabled?" ok":status.broken?"":" muted");
@@ -270,14 +281,19 @@ function voiceProfile(hooks={}){
     $("voiceRetry").hidden=busy||status.loaded;
     $("speaker").disabled=busy||!status.loaded;
   }
-  async function change(action,fields={}){
+  async function change(action,fields={},targetUid=micUid){
     if(pending||active)return null;
-    pending=true;deleting=false;
+    const uid=normalizedUid(targetUid);
+    const token=++requestToken;
+    pending=true;pendingAction=action;deleting=false;
     render(({prepare:"正在准备本机模型…",enroll:"正在本机提取并加密保存声纹…",delete:"正在删除本机声纹…"})[action]||"正在读取声纹状态…");
-    let failed=false;
+    let failed=false, applied=false;
     try{
-      const res=await request("voice_profile",{action,...fields});
+      const res=await request("voice_profile",{action,micProfile:uid,...fields});
+      if(token!==requestToken)return null;
+      if(res?.micUid&&normalizedUid(res.micUid)!==uid)return null;
       status={...status,...res,loaded:true};
+      applied=true;
       if(action==="enroll"&&status.enrolled&&status.enabled){
         hooks.onEnrolled?.();
       }else if(action==="delete"){
@@ -288,16 +304,58 @@ function voiceProfile(hooks={}){
       }
       render(action==="enroll"?"已完成 "+VOICE_ENROLL_SECONDS+" 秒声纹录制，单次录音与连续语音已共用。":undefined);
     }catch(e){
+      if(token!==requestToken)return null;
       failed=true;
       if(action==="status")status.loaded=false;
       render(String(e));
     }finally{
-      pending=false;
-      if(failed)render(note.textContent);
-      else render();
-      hooks.onStatus?.(status);
+      if(token===requestToken){
+        pending=false;
+        pendingAction=null;
+        if(failed)render(note.textContent);
+        else render();
+        hooks.onStatus?.(status);
+        if(pendingSelect){
+          const next=pendingSelect;
+          pendingSelect=null;
+          select(next.uid,next.name,{force:true});
+        }
+      }
     }
-    return failed?null:status;
+    return (!failed&&applied)?status:null;
+  }
+  function select(nextUid,nextName="",{force=false}={}){
+    const uid=normalizedUid(nextUid);
+    const name=String(nextName||"");
+    const changed=uid!==micUid;
+    if(pending){
+      if(pendingAction==="status"){
+        if(!changed){deviceName=name;render();return;}
+        ++requestToken;
+        pending=false;pendingAction=null;
+        micUid=uid;deviceName=name;pendingSelect=null;
+        status={loaded:false,enrolled:false,enabled:false,broken:false,migrated:false,modelReady:status.modelReady};
+        return change("status",{},uid);
+      }
+      // Do not mutate an in-flight prepare/enroll/toggle/delete UID; apply after completion.
+      pendingSelect={uid,name};
+      return;
+    }
+    if(active){
+      if(!changed){deviceName=name;render();return;}
+      closeWizardModal();
+      micUid=uid;deviceName=name;pendingSelect=null;
+      status={loaded:false,enrolled:false,enabled:false,broken:false,migrated:false,modelReady:status.modelReady};
+      return change("status",{},uid);
+    }
+    if(!changed&&!force&&status.loaded){
+      deviceName=name;render();return;
+    }
+    if(changed){
+      status={loaded:false,enrolled:false,enabled:false,broken:false,migrated:false,modelReady:status.modelReady};
+    }
+    micUid=uid;deviceName=name;pendingSelect=null;
+    return change("status",{},uid);
   }
   function release(take){
     clearInterval(take.timer);
@@ -461,7 +519,8 @@ function voiceProfile(hooks={}){
 
     async function beginTake(){
       if(pending||active)return;
-      const take=active={cancelled:false}, chunks=[];
+      const recordingMicUid=micUid;
+      const take=active={cancelled:false,micUid:recordingMicUid}, chunks=[];
       stage="requesting";errorText="";syncView();
       // A previous process may have exited while its display label was still "处理中".
       const busy=await invoke("island_activity",{}).catch(()=>null);
@@ -492,7 +551,7 @@ function voiceProfile(hooks={}){
             const bytes=new Uint8Array(pcm.buffer);
             let s="";
             for(let i=0;i<bytes.length;i+=4096)s+=String.fromCharCode(...bytes.subarray(i,i+4096));
-            const res=await change("enroll",{pcm:btoa(s),enabled:true});
+            const res=await change("enroll",{pcm:btoa(s),enabled:true},take.micUid);
             if(!modal.open||wizardCtx?.beginTake!==beginTake)return;
             if(res?.enrolled&&res.enabled){
               stage="done";syncView();
@@ -597,6 +656,8 @@ function voiceProfile(hooks={}){
   listen("cancel-recording",reset);
   return {
     refresh:selected=>{reset();if(selected)return change("status");},
+    select,
+    micUid:()=>micUid,
     openWizard,
     setEnabled,
     isEnabled,
@@ -607,18 +668,26 @@ function voiceProfile(hooks={}){
   };
 }
 
-async function micProfileId(deviceId,deviceLabel,nativeId){
-  let id=nativeId;
+async function resolveMicProfile(deviceId,deviceLabel,nativeId){
+  let id=nativeId||"";
+  let name=String(deviceLabel||"").trim();
   if(!id){
     try{
       const devices=await invoke("native_mic_devices",{deviceId:deviceId||null,deviceLabel:deviceLabel||null});
-      id=devices?.find(d=>d.selected)?.id;
+      const selected=Array.isArray(devices)?devices.find(d=>d.selected):null;
+      id=selected?.id||"";
+      if(!name&&selected?.name)name=String(selected.name).trim();
     }catch{}
   }
-  id=id||deviceId;
-  if(!id)return "default";
+  // Authoritative WASAPI IMMDevice::GetId() only: never hash ephemeral WebView2 deviceId.
+  if(!id)return {uid:"default",name};
   const bytes=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(id));
-  return Array.from(new Uint8Array(bytes),b=>b.toString(16).padStart(2,"0")).join("");
+  const uid=Array.from(new Uint8Array(bytes),b=>b.toString(16).padStart(2,"0")).join("");
+  return {uid,name};
+}
+
+async function micProfileId(deviceId,deviceLabel,nativeId){
+  return (await resolveMicProfile(deviceId,deviceLabel,nativeId)).uid;
 }
 
 function micCalibration(p,voiceCtrl){
@@ -693,7 +762,7 @@ function micCalibration(p,voiceCtrl){
     }catch(e){result.textContent=String(e);}
     finally{
       writing=false;$("micSync").checked=false;render();
-      if(options.updateSpeaker)voiceCtrl.refresh(true);
+      if(options.updateSpeaker)voiceCtrl.select(key,name,{force:true});
       refresh();
     }
   }
@@ -857,7 +926,14 @@ function settings(){
     try{await voiceCtrl.prepare();}
     finally{$("sessionModel").disabled=false;renderSpeakerHint();}
   };
-  let deviceVersion=0;
+  let deviceVersion=0, micSyncVersion=0;
+  async function syncActiveMic(forceVoice=false){
+    const token=++micSyncVersion, device=p.micDevice;
+    const label=device?$("micDevice").selectedOptions[0]?.text:"";
+    const resolved=await resolveMicProfile(device,label);
+    if(token!==micSyncVersion||p.micDevice!==device)return;
+    voiceCtrl.select(resolved.uid,label||resolved.name||"系统默认",{force:forceVoice});
+  }
   async function listInputs(){
     const version=++deviceVersion, box=$("micDevice");
     let devices=[];
@@ -869,6 +945,7 @@ function settings(){
     if(missing)box.add(new Option("所选麦克风不可用",p.micDevice));
     box.value=p.micDevice;
     calibration.refresh();
+    syncActiveMic(false);
     $("micHint").textContent=missing?"请连接所选麦克风或改用系统默认。":
       devices.length?"":"未检测到可用麦克风，仍可直接打字使用 StarDive。";
   }
@@ -946,7 +1023,7 @@ function settings(){
     voiceCtrl.stop();
     stopShortcutRecord?.();
     if(!official)clearKey();
-    voiceCtrl.refresh(i===3);
+    if(i===3)syncActiveMic(true);
     calibration.show(i===3);
     if(i===3)updateModel();
     // Task history remains accessible from About and the tray.
@@ -1366,9 +1443,9 @@ function settings(){
   for (const id of ["pace","read","pointer","tolerance","speaker","micDevice","speechLanguage"]){
     const el=$(id), key=el.type==="checkbox"?"checked":"value";
     el[key]=p[id]; el.onchange=async()=>{
-      voiceCtrl.stop();
+      if(id!=="micDevice")voiceCtrl.stop();
       p[id]=id==="pace"?Number(el.value):el[key];
-      if(id==="micDevice"){calibration.deviceChanged();listInputs();}
+      if(id==="micDevice"){calibration.deviceChanged();syncActiveMic(false);listInputs();}
       if(id==="read")stopPreview();
       if(id==="speaker"){
         if(p.speaker==="saved"){
@@ -2282,7 +2359,7 @@ function settings(){
     if(e.key==="state"){resetEscape();$("service").textContent=e.newValue;}
   });
   render();page(0);
-  voiceCtrl.refresh(true);
+  syncActiveMic(true);
   if(p.provider==="raixis")accountAction("whoami");
   if(firstRun)openSetup(false);
   if(p.dailyUpdates)setTimeout(maybeRunDailyUpdateCheck,3000);
@@ -3332,6 +3409,7 @@ function island(){
       voiceSignal("loading");say("正在加载语音","正在连接麦克风");
       stream=await navigator.mediaDevices.getUserMedia(micOptions(recordingPrefs));
       if(recording!==take){stream.getTracks().forEach(t=>t.stop());return;}
+      const trackLabel=stream.getAudioTracks?.()[0]?.label||"";
       const parts=[], recorder=new MediaRecorder(stream);
       take.recorder=recorder;
       recorder.ondataavailable=e=>parts.push(e.data);
@@ -3350,8 +3428,10 @@ function island(){
           let s="";const bytes=new Uint8Array(pcm.buffer);
           for(let i=0;i<bytes.length;i+=4096)s+=String.fromCharCode(...bytes.subarray(i,i+4096));
           if(gen!==generation)return;
+          const micProfile=await micProfileId(recordingPrefs.micDevice,trackLabel);
+          if(gen!==generation)return;
           const model=effectiveModel(recordingPrefs),baseUrl=effectiveBaseUrl(recordingPrefs);
-          const answer=await request("voice",{...recordingPrefs,pcm:btoa(s),speech,speechLanguage,asrModel,journalId,
+          const answer=await request("voice",{...recordingPrefs,micProfile,pcm:btoa(s),speech,speechLanguage,asrModel,journalId,
             ...(model?{model}:{}),...(baseUrl?{baseUrl}:{})});
           if(gen===generation){
             spokenText=String(answer?.text||"").trim();

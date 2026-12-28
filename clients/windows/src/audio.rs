@@ -729,6 +729,21 @@ pub fn encode_base64(input: &[u8]) -> String {
     out
 }
 
+fn strip_browser_mic_prefix(label: &str) -> &str {
+    let trimmed = label.trim();
+    for prefix in ["Default - ", "Communications - ", "默认 - ", "通信 - "] {
+        if let Some(rest) = trimmed
+            .get(..prefix.len())
+            .filter(|head| head.eq_ignore_ascii_case(prefix))
+            .map(|_| trimmed[prefix.len()..].trim())
+            .filter(|rest| !rest.is_empty())
+        {
+            return rest;
+        }
+    }
+    trimmed
+}
+
 /// Match a user-requested device name/id against the active WASAPI device list.
 pub fn match_device<'a>(
     devices: &'a [AudioDeviceInfo],
@@ -745,14 +760,36 @@ pub fn match_device<'a>(
         if let Some(found) = devices.iter().find(|d| d.name.to_ascii_lowercase() == needle) {
             return Some(found);
         }
-        if let Some(found) = devices
-            .iter()
-            .find(|d| d.name.to_ascii_lowercase().contains(&needle) || needle.contains(&d.name.to_ascii_lowercase()))
+        let stripped = strip_browser_mic_prefix(label).to_ascii_lowercase();
+        if stripped != needle
+            && let Some(found) = devices.iter().find(|d| d.name.to_ascii_lowercase() == stripped)
         {
+            return Some(found);
+        }
+        if let Some(found) = devices.iter().find(|d| {
+            d.name.to_ascii_lowercase().contains(&stripped) || stripped.contains(&d.name.to_ascii_lowercase())
+        }) {
             return Some(found);
         }
     }
     None
+}
+
+/// Resolve the active microphone to a canonical WASAPI endpoint from `devices`.
+///
+/// Empty `requested_id` ("System Default") resolves to the current WASAPI
+/// default endpoint so its stable `IMMDevice::GetId()` is shared across
+/// calibration, voiceprint enrollment, single-shot voice, and live calls.
+pub fn resolve_mic_device<'a>(
+    devices: &'a [AudioDeviceInfo],
+    requested_id: Option<&str>,
+    requested_label: Option<&str>,
+) -> Option<&'a AudioDeviceInfo> {
+    if requested_id.map(str::trim).is_some_and(|id| !id.is_empty()) {
+        match_device(devices, requested_id, requested_label)
+    } else {
+        devices.iter().find(|d| d.is_default)
+    }
 }
 
 #[cfg(test)]
@@ -994,6 +1031,45 @@ mod tests {
             Some("{0.0.1.00000000}.{bbb}")
         );
         assert_eq!(match_device(&list, Some("missing"), Some("Nonexistent Mic")), None);
+    }
+
+    #[test]
+    fn resolve_mic_device_handles_default_and_webview2_prefixes() {
+        let list = vec![
+            AudioDeviceInfo {
+                id: "{0.0.1.00000000}.{builtin}".into(),
+                name: "Microphone".into(),
+                is_default: true,
+            },
+            AudioDeviceInfo {
+                id: "{0.0.1.00000000}.{usb}".into(),
+                name: "USB Microphone".into(),
+                is_default: false,
+            },
+        ];
+        // Empty selection resolves to the WASAPI default endpoint's canonical ID.
+        assert_eq!(
+            resolve_mic_device(&list, None, None).map(|d| d.id.as_str()),
+            Some("{0.0.1.00000000}.{builtin}")
+        );
+        assert_eq!(
+            resolve_mic_device(&list, Some(""), Some("")).map(|d| d.id.as_str()),
+            Some("{0.0.1.00000000}.{builtin}")
+        );
+        // Chromium/WebView2 localized prefix strips cleanly so exact match wins over substring.
+        assert_eq!(
+            resolve_mic_device(&list, Some("webview-opaque"), Some("Default - Microphone")).map(|d| d.id.as_str()),
+            Some("{0.0.1.00000000}.{builtin}")
+        );
+        assert_eq!(
+            resolve_mic_device(&list, Some("webview-opaque"), Some("默认 - USB Microphone")).map(|d| d.id.as_str()),
+            Some("{0.0.1.00000000}.{usb}")
+        );
+        // Unknown requested device returns None (caller must fall back to "default", never hash WebView2 ID).
+        assert_eq!(
+            resolve_mic_device(&list, Some("webview-opaque"), Some("Disconnected Mic")),
+            None
+        );
     }
 
     #[test]

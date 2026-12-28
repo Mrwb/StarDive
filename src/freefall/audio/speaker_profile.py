@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 
 _HEADER = struct.Struct(">BH32sB")  # format version, dimension, model digest, enabled
 WINDOWS_PROFILE_NAME = "speaker-eres2netv2-v1.bin"
+_WINDOWS_PROFILE_RE = re.compile(r"^speaker-eres2netv2-v1(?:-[0-9a-f]{24})?\.bin$")
 LEGACY_WINDOWS_CAM_FILE = "speaker-cam-v1.bin"
 LEGACY_WINDOWS_FILTER_DIR = "voice-filter-v1"
 MAX_DPAPI_PROFILE_BYTES = 64 * 1024
@@ -47,8 +48,49 @@ def _resolve_windows_data_dir(data_dir: Path | str | None = None) -> Path:
     return Path(Config().data_dir).expanduser()
 
 
-def default_windows_profile_path(data_dir: Path | str | None = None) -> Path:
-    return _resolve_windows_data_dir(data_dir) / WINDOWS_PROFILE_NAME
+def windows_profile_name_for_mic(mic_uid: str | None) -> str:
+    """Return the Windows DPAPI filename scoped to one microphone (or legacy default)."""
+    cleaned = normalize_speaker_mic_uid(mic_uid)
+    if not cleaned:
+        return WINDOWS_PROFILE_NAME
+    digest = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:24]
+    return f"speaker-eres2netv2-v1-{digest}.bin"
+
+
+def default_windows_profile_path(data_dir: Path | str | None = None, *, mic_uid: str | None = None) -> Path:
+    return _resolve_windows_data_dir(data_dir) / windows_profile_name_for_mic(mic_uid)
+
+
+def list_windows_profile_paths(data_dir: Path | str | None = None) -> list[Path]:
+    """Return regular, non-reparse Windows DPAPI speaker profile files in data_dir."""
+    base = _resolve_windows_data_dir(data_dir)
+    try:
+        entries = list(base.iterdir())
+    except OSError:
+        return []
+    found: list[Path] = []
+    for entry in entries:
+        if not _WINDOWS_PROFILE_RE.fullmatch(entry.name):
+            continue
+        try:
+            st = os.lstat(entry)
+        except OSError:
+            continue
+        if not _is_reparse_or_symlink(entry, st) and stat.S_ISREG(st.st_mode):
+            found.append(entry)
+    return sorted(found, key=lambda p: p.name)
+
+
+def cleanup_all_windows_profiles(data_dir: Path | str | None = None) -> list[str]:
+    """Safely remove all regular Windows DPAPI speaker profile files without following symlinks."""
+    removed: list[str] = []
+    for path in list_windows_profile_paths(data_dir):
+        try:
+            path.unlink(missing_ok=True)
+            removed.append(path.name)
+        except OSError:
+            pass
+    return removed
 
 
 def has_legacy_windows_profile(data_dir: Path | str | None = None) -> bool:
@@ -258,8 +300,18 @@ class KeychainProfileBackend:
 class DpapiProfileBackend:
     """Current-user Windows DPAPI encrypted local speaker template."""
 
-    def __init__(self, path: Path | str | None = None, *, protect_fn=None):
-        self.path = default_windows_profile_path() if path is None else Path(path).expanduser()
+    def __init__(
+        self,
+        path: Path | str | None = None,
+        *,
+        mic_uid: str | None = None,
+        data_dir: Path | str | None = None,
+        protect_fn=None,
+    ):
+        self.mic_uid = normalize_speaker_mic_uid(mic_uid)
+        self.path = (
+            default_windows_profile_path(data_dir, mic_uid=self.mic_uid) if path is None else Path(path).expanduser()
+        )
         self._protect_fn = protect_fn
 
     def _transform(self, data: bytes, *, protect: bool) -> bytes:
