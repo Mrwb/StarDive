@@ -1091,7 +1091,10 @@ final class AppState: ObservableObject {
         listeningPaused = true
         pausedByIdleSilence = byIdleSilence
         if live || stopDraining {
-            let discardBeforeStop = live && (!hasActiveTask || !keepTask)
+            // Manual idle mute in StarDive omits discard so the brain can flush and
+            // gate-verify a just-spoken utterance before retiring the muted stream;
+            // silence timeout, hard stops, and non-StarDive streams still discard first.
+            let discardBeforeStop = live && (!keepTask || byIdleSilence || (!hasActiveTask && !usesStarDive))
             endLive(notify: true, keepTask: keepTask, discardAudioFirst: discardBeforeStop)
         }
     }
@@ -1261,6 +1264,7 @@ final class AppState: ObservableObject {
     @Published var settingsPane: SettingsView.Pane? = .general
     var showSettings: (SettingsView.Pane) -> Void = { _ in }
     var showHistory: () -> Void = {}
+    var showGuide: () -> Void = {}
     var showFeedback: (UserFeedback.Context) -> Void = { _ in }
     @Published var feedbackContext = UserFeedback.Context(source: .menuBar)
     @Published var feedbackSubmitting = false
@@ -2136,12 +2140,13 @@ final class AppState: ObservableObject {
         connect()
     }
 
-    func acceptDisclosure() {
+    func acceptDisclosure(connectIfNeeded: Bool = true) {
         let wanted = needsDisclosure  // something tried to connect before
         let liveWanted = wantsLive
         consent.accept(shownRecipients)
         needsDisclosure = false
         wantsLive = false
+        guard connectIfNeeded else { return }
         if !firstLook && demo != .running {
             reportActivationFunnel("share_selected", mode: mode.rawValue)
         }
@@ -4959,21 +4964,41 @@ final class PermissionsModel: ObservableObject {
             grants = current
         }
     }
-    /// This app's grants as `InputReadiness` reads them (no prompt).
-    static var current: InputReadiness.Permissions {
-        let mic: InputReadiness.Microphone = switch AVCaptureDevice.authorizationStatus(for: .audio) {
+    static func evaluate(
+        screenRecording: Bool,
+        axTrusted: Bool,
+        canPostEvents: Bool,
+        microphone: AVAuthorizationStatus
+    ) -> InputReadiness.Permissions {
+        let mic: InputReadiness.Microphone = switch microphone {
         case .authorized: .allowed
         case .denied: .denied
         case .restricted: .restricted
         default: .notAsked
         }
-        return InputReadiness.Permissions(screenRecording: CGPreflightScreenCaptureAccess(),
-                                          accessibility: AXIsProcessTrusted(), microphone: mic)
+        return InputReadiness.Permissions(
+            screenRecording: screenRecording,
+            accessibility: axTrusted && canPostEvents,
+            microphone: mic
+        )
+    }
+
+    static func isAllGranted(_ permissions: InputReadiness.Permissions) -> Bool {
+        permissions.accessibility && permissions.screenRecording && permissions.microphone == .allowed
+    }
+
+    /// This app's grants as `InputReadiness` reads them (no prompt).
+    static var current: InputReadiness.Permissions {
+        evaluate(
+            screenRecording: CGPreflightScreenCaptureAccess(),
+            axTrusted: AXIsProcessTrusted(),
+            canPostEvents: CGEventPoster.canPost,
+            microphone: AVCaptureDevice.authorizationStatus(for: .audio)
+        )
     }
     /// Accessibility, Screen Recording and Microphone are all allowed (no prompt).
     static var allGranted: Bool {
-        AXIsProcessTrusted() && CGPreflightScreenCaptureAccess()
-            && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+        isAllGranted(current)
     }
     /// A recent frame can spare a repeat prompt. It never changes the reported grant.
     static func shouldRequestScreenRecording(preflight: Bool, lastFrame: Date?, now: Date = Date()) -> Bool {
