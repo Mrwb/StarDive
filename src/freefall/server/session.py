@@ -1812,7 +1812,18 @@ class Session:
                     raise ValueError("invalid memory")
                 if not isinstance(clear, bool):
                     raise ValueError("invalid memory")
-                self.set_memory(d.get("text"), enabled=enabled, clear=clear)
+                boundaries = self.set_memory(d.get("text"), enabled=enabled, clear=clear)
+                # Revoke access synchronously. Do not finish handling the
+                # message with the only clear request still in RAM. Wait for
+                # a recoverable marker or the row commit, never for VACUUM.
+                if clear or not self.memory_on:
+                    if boundaries:
+                        recorded = all(await asyncio.gather(*(asyncio.shield(f) for f in boundaries)))
+                    else:
+                        # A live agent may own a store before its queue starts.
+                        recorded = not self._pending_fastbrain_purge or self._fastbrain_clear_recorded
+                    if not recorded:
+                        raise OSError("memory clear could not be recorded")
             case "answer.insert":
                 await self.acknowledge_manual_input()
                 await self.insert_answer(d.get("text"))
@@ -2377,7 +2388,7 @@ class Session:
             b.provider.use_session_hint(self._openrouter_reasoning)
         return b
 
-    def _purge_managed_fastbrain_db(self) -> None:
+    def _purge_managed_fastbrain_db(self) -> asyncio.Future[bool] | None:
         """Purge the managed fast-brain SQLite store for an authenticated local owner.
 
         Serializes open + `purge_scope` + `VACUUM` off the event loop whenever a
@@ -2385,10 +2396,10 @@ class Session:
         clear requests cannot clobber `_pending_fastbrain_purge`.
         """
         if not self.owner:
-            return
+            return None
         data_dir = getattr(self.cfg, "data_dir", "") or ""
         if not data_dir:
-            return
+            return None
         from pathlib import Path
         from freefall.stardive.memory_policy import (
             MANAGED_DB_FILENAME,
@@ -2405,7 +2416,7 @@ class Session:
         has_stale = stale_db_path.exists() and not stale_db_path.is_symlink()
         if not has_db and not has_stale:
             self._pending_fastbrain_purge = False
-            return
+            return None
         import sqlite3
         from freefall.stardive.context import ColdMemoryStore
 
@@ -2460,15 +2471,17 @@ class Session:
             except Exception as exc:
                 self._pending_fastbrain_purge = True
                 log(f"memory.clear managed fastbrain store failed: {type(exc).__name__}: {exc}")
-            return
+            return None
 
         self._pending_fastbrain_purge = True
         self._fastbrain_purge_active = True
+        committed: asyncio.Future[bool] = loop.create_future()
 
         async def _bg_purge() -> None:
             async with self._fastbrain_purge_lock:
                 try:
                     identity = await asyncio.to_thread(_purge_rows_sync)
+                    committed.set_result(True)
                 except Exception as exc:
                     if self._fastbrain_purge_gen == gen:
                         self._pending_fastbrain_purge = True
@@ -2486,11 +2499,17 @@ class Session:
                     if identity is not None:
                         await asyncio.to_thread(_vacuum_sync, identity)
 
+        def finished(task: asyncio.Task[None]) -> None:
+            self._live_writes.discard(task)
+            if not committed.done():
+                committed.set_result(False)
+
         task = loop.create_task(_bg_purge(), name="fastbrain-db-purge")
         self._live_writes.add(task)
-        task.add_done_callback(self._live_writes.discard)
+        task.add_done_callback(finished)
+        return committed
 
-    def set_memory(self, text, *, enabled: bool | None = None, clear: bool = False):
+    def set_memory(self, text, *, enabled: bool | None = None, clear: bool = False) -> list[asyncio.Future[bool]]:
         if not isinstance(text, str) or len(text) > MAX_MEMORY_CHARS:
             raise ValueError("invalid memory")
         if enabled is not None and not isinstance(enabled, bool):
@@ -2502,6 +2521,7 @@ class Session:
         memory_enabled = bool(updated) if enabled is None else bool(enabled)
         changed = self.memory != updated
         enabled_changed = prev_enabled != memory_enabled
+        boundaries: list[asyncio.Future[bool]] = []
         should_revoke = clear or not memory_enabled
         if should_revoke:
             had_memory = bool(self.memory) or prev_enabled
@@ -2511,35 +2531,36 @@ class Session:
             self._conversation_tasks.clear()
             self._history.clear()
             revoked_disk = False
-            if isinstance(self.live, SeedRealtimeAgent):
-                self.live.revoke_memory()
-            elif self.live is not None and hasattr(self.live, "revoke_memory"):
-                if getattr(self.live, "_managed_disk_db", False) and not getattr(
-                    self.live, "_writer_closing_store", False
-                ):
+            active = (self.live,) if self.live is self._qwen_text_agent else (self.live, self._qwen_text_agent)
+            retiring = {a for a in self._retiring_live_agents if a is not self.live and a is not self._qwen_text_agent}
+            # Publish each file clear once, ahead of any newly authorized
+            # writes. Keep the previous claimant first during repeated clears.
+            older = sorted(
+                retiring, key=lambda a: getattr(getattr(a, "context", None), "_purge_on_exit_prefix", None) is None
+            )
+            for agent in (*active, *older):
+                if agent is None or not hasattr(agent, "revoke_memory"):
+                    continue
+                if agent is not self.live and agent is not self._qwen_text_agent and agent not in retiring:
+                    continue
+                if getattr(agent, "_managed_disk_db", False) and not getattr(agent, "_writer_closing_store", False):
                     revoked_disk = True
-                self.live.revoke_memory()
-            if self._qwen_text_agent is not None and hasattr(self._qwen_text_agent, "revoke_memory"):
-                if getattr(self._qwen_text_agent, "_managed_disk_db", False) and not getattr(
-                    self._qwen_text_agent, "_writer_closing_store", False
-                ):
-                    revoked_disk = True
-                self._qwen_text_agent.revoke_memory()
-            for retiring in list(self._retiring_live_agents):
-                if hasattr(retiring, "revoke_memory"):
-                    if getattr(retiring, "_managed_disk_db", False) and not getattr(
-                        retiring, "_writer_closing_store", False
-                    ):
-                        revoked_disk = True
-                    retiring.revoke_memory()
+                    if retiring and hasattr(agent, "include_retiring_writers"):
+                        agent.include_retiring_writers(retiring)
+                ready = agent.revoke_memory()
+                if isinstance(ready, asyncio.Future):
+                    boundaries.append(ready)
             if not revoked_disk:
-                self._purge_managed_fastbrain_db()
+                committed = self._purge_managed_fastbrain_db()
+                if committed is not None:
+                    boundaries.append(committed)
         elif self.memory and changed:
             self.voice_session_id = "s_" + uuid.uuid4().hex
         self.memory = updated if memory_enabled else ""
         self._client_memory_enabled = memory_enabled
         if memory_enabled and not clear and (changed or enabled_changed):
             self._refresh_memory_agents()
+        return boundaries
 
     def _refresh_memory_agents(self) -> None:
         if self.live is not None and hasattr(self.live, "refresh_user_context"):

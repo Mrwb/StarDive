@@ -112,6 +112,7 @@ from ..stardive.memory_policy import (
     open_managed_cold_store,
     purge_before_hydration,
     replacing_pending_writes,
+    reserve_managed_clear,
     resolve_managed_memory_policy,
     upgrade_context_to_managed_disk,
 )
@@ -534,6 +535,10 @@ class _LiveContext(ContextManager):
         self._proxy_request = 0
         self._proxy_published = 0
         self._purge_on_exit_prefix: str | None = None
+        self._clear_boundary: asyncio.Future[bool] | None = None
+        self._reserved_clear: asyncio.Future[int | None] | None = None
+        self._clear_after: set[asyncio.Task[None]] = set()
+        self._persisting = False
         self._purge_write: Callable[[], dict[str, int] | None] | None = None
         self._pending_vfs_futures: set[asyncio.Future[Any]] = set()
         self._pending_edits: set[_VfsOp] = set()
@@ -736,13 +741,68 @@ class _LiveContext(ContextManager):
         """Synchronously wipe hot state, queued writes, and SQLite tables."""
         self.revoke_all(writer_active=False, purge_entire_db=False, disable_disk=False)
 
+    @staticmethod
+    def _settle_clear(boundary: asyncio.Future[bool] | None, recorded: bool) -> None:
+        if boundary is not None and not boundary.done():
+            boundary.set_result(recorded)
+
+    def _discard_reservation(self) -> None:
+        reservation, self._reserved_clear = self._reserved_clear, None
+        if reservation is None:
+            return
+
+        def release(future: asyncio.Future[int | None]) -> None:
+            if not future.cancelled() and future.exception() is None:
+                fd = future.result()
+                if fd is not None:
+                    os.close(fd)
+
+        if reservation.done():
+            release(reservation)
+        else:
+            reservation.add_done_callback(release)
+
     def queue_purge(self, prefix: str, *, vacuum: bool, archive_ids: tuple[int, ...] = (), retry: bool = False) -> None:
         # Keep the read barrier until this exact write succeeds. A dequeued
         # write can still be blocked on the disk executor.
+        already_clearing = self._purge_on_exit_prefix is not None
         self._purge_on_exit_prefix = prefix
         if not prefix and self.store._managed_clear_marker is not None:
+            loop = asyncio.get_running_loop()
+            boundary = self._clear_boundary = loop.create_future()
+            # An in-flight write may own the SQLite lock for seconds. Let
+            # the next control message through as soon as the marker is
+            # locked. The serial writer still owns the actual deletion.
+            if (self._persisting or self._clear_after) and not already_clearing and not retry:
+                # The ordinary disk worker is occupied and the shared pool
+                # can be full of speech work. Use one short-lived worker
+                # for the marker only, never a second SQLite writer.
+                pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="stardive-clear")
+                try:
+                    self._reserved_clear = loop.run_in_executor(pool, reserve_managed_clear, self.store)
+                except RuntimeError:
+                    # No worker available. Keep the FIFO clear below but
+                    # don't acknowledge this request before it gets there.
+                    self._reserved_clear = None
+                finally:
+                    pool.shutdown(wait=False)
+            if self._reserved_clear is not None:
+                self._reserved_clear.add_done_callback(
+                    lambda f: self._settle_clear(
+                        boundary, not f.cancelled() and f.exception() is None and f.result() is not None
+                    )
+                )
+
+            def recorded() -> None:
+                # A late notification must only release this operation.
+                loop.call_soon_threadsafe(self._settle_clear, boundary, True)
+
             self._purge_write = partial(
-                clear_managed_workspace, self.store, vacuum=vacuum, resume=retry and self.store._managed_clear_recorded
+                clear_managed_workspace,
+                self.store,
+                vacuum=vacuum,
+                resume=retry and self.store._managed_clear_recorded,
+                on_recorded=recorded,
             )
         else:
             self._purge_write = partial(self.store.purge_scope, prefix, vacuum=vacuum, archive_ids=archive_ids)
@@ -766,7 +826,11 @@ class _LiveContext(ContextManager):
             archive_ids = tuple(self._archive_ids.values())
             self.clear_all(purge_store=False)
             target_prefix = "" if purge_entire_db else self._prefix
+            self._settle_clear(self._clear_boundary, False)
+            self._clear_boundary = None
             self._purge_write = None
+            if not writer_active or target_prefix:
+                self._discard_reservation()
             if disable_disk:
                 self._persistence_enabled = False
             if not writer_active or self.store.path == ":memory:":
@@ -858,6 +922,12 @@ class _LiveContext(ContextManager):
                 closing.result()
                 raise
         finally:
+            # A cancelled await can leave a write running on the disk worker.
+            # Keep other sessions from recovering the marker ahead of it.
+            while self._clear_after:
+                with suppress(asyncio.CancelledError):
+                    await self._wait_for_retiring_writers()
+            self._discard_reservation()
             executor, self._disk_executor = self._disk_executor, None
             if executor is not None:
                 executor.shutdown(wait=False)
@@ -909,6 +979,37 @@ class _LiveContext(ContextManager):
         finally:
             self._pending_edits.discard(op)
 
+    async def _wait_for_retiring_writers(self) -> None:
+        # A cancelled await does not stop an older SQLite call. A writer
+        # only finishes after its connection has closed. Do not propagate
+        # cancellation from this consumer to any of those older writers.
+        while self._clear_after:
+            done, _ = await asyncio.wait(self._clear_after)
+            self._clear_after.difference_update(done)
+
+    async def _consume_clear(self, rev: int, write: _LiveWrite, reservation: asyncio.Future[int | None]) -> bool:
+        try:
+            fd = await asyncio.shield(reservation)
+        except Exception:
+            if reservation is self._reserved_clear:
+                self._reserved_clear = None
+            raise
+        # A second withdrawal may have replaced the queue item. Its delete
+        # inherits the lock until the serial consumer actually takes it.
+        if write is not self._purge_write or rev != self._rev:
+            return False
+        self._reserved_clear = None
+        assert fd is not None and isinstance(write, partial)
+        try:
+            operation = self._submit_disk(partial(write, reserved_fd=fd))
+        except BaseException:
+            os.close(fd)
+            raise
+        # Once submitted, let deletion close its descriptor even if the
+        # owner stops. close_after_writes queues behind this operation.
+        await asyncio.shield(operation)
+        return True
+
     async def persist(self, rev: int, step: int | None, write: _LiveWrite) -> bool:
         """Report a completed write only after the operation actually ran."""
         if isinstance(write, RetireRAM):
@@ -919,6 +1020,12 @@ class _LiveContext(ContextManager):
             return write.committed
         if rev != self._rev:
             return False
+        if write is self._purge_write:
+            await self._wait_for_retiring_writers()
+            if rev != self._rev or write is not self._purge_write:
+                return False
+            if self._reserved_clear is not None:
+                return await self._consume_clear(rev, write, self._reserved_clear)
         raw_fn = write.func if isinstance(write, partial) else write
         owner = getattr(raw_fn, "__self__", None)
         target_store = owner if isinstance(owner, ColdMemoryStore) else self.store
@@ -1792,8 +1899,13 @@ class QwenDirectLiveAgent:
                             continue
                         break
                     _, _, write_fn = item
-                    applied = await self.context.persist(*item)
+                    self.context._persisting = True
+                    try:
+                        applied = await self.context.persist(*item)
+                    finally:
+                        self.context._persisting = False
                     if write_fn is self.context._purge_write:
+                        self.context._settle_clear(self.context._clear_boundary, True)
                         self.context._purge_write = None
                         self.context._purge_on_exit_prefix = None
                         if self._managed_disk_db:
@@ -1805,6 +1917,7 @@ class QwenDirectLiveAgent:
                     self.stats["last_error"] = f"write_err:{type(exc).__name__}"
                     self.stats["write_failures"] += 1
                     if item is not None and item[2] is self.context._purge_write:
+                        self.context._settle_clear(self.context._clear_boundary, False)
                         self.context._purge_write = None
                         if self._managed_disk_db:
                             self.context._persistence_enabled = False
@@ -1828,6 +1941,7 @@ class QwenDirectLiveAgent:
                     # the next write to the worker, including after stale writes.
                     await asyncio.sleep(0)
         finally:
+            self.context._settle_clear(self.context._clear_boundary, False)
             self._writer_closing_store = True
             self.context._fail_pending_vfs_futures("memory_disabled")
             self.context._proxy_snapshot = None
@@ -2366,8 +2480,43 @@ class QwenDirectLiveAgent:
         else:
             self._speech_authority = None
 
-    def revoke_memory(self) -> None:
-        """Clear hot window, queued turns, session memory state, SQLite 4 tables, and active WS goal."""
+    def include_retiring_writers(self, retiring: set[Any]) -> None:
+        """Make one queue responsible for clearing this managed file during handover."""
+        writer = self._write_worker
+        if not self._managed_disk_db or writer is None or writer.done() or self._writer_closing_store:
+            return
+        marker = self.context.store._managed_clear_marker
+        if marker is None:
+            return
+        for old in tuple(retiring):
+            if (
+                not isinstance(old, QwenDirectLiveAgent)
+                or old is self
+                or old.s is not self.s
+                or not old._managed_disk_db
+            ):
+                continue
+            other = old._write_worker
+            if (
+                other is None
+                or other.done()
+                or old._retiring_writer is not other
+                or old.context.store._managed_clear_marker != marker
+                or old.context._purge_on_exit_prefix is not None
+            ):
+                continue
+            # stop_stream put the stop sentinel on this queue. Revoke
+            # access and let that writer drain, without a second DELETE
+            # that could otherwise land after a new authorization.
+            self.context._clear_after.add(other)
+            old._revoke_memory(retiring_only=True)
+            retiring.remove(old)
+
+    def revoke_memory(self) -> asyncio.Future[bool] | None:
+        """Invalidate access now and report when the managed file clear is recoverable."""
+        return self._revoke_memory(retiring_only=False)
+
+    def _revoke_memory(self, *, retiring_only: bool) -> asyncio.Future[bool] | None:
         self._memory_revoked = True
         self.context._proxy_snapshot = None
         if self.native_vad:
@@ -2399,9 +2548,9 @@ class QwenDirectLiveAgent:
         writer_active = (
             self._write_worker is not None and not self._write_worker.done() and not self._writer_closing_store
         )
-        if self._writer_closing_store:
-            # Store is already closing on the writer thread: clear RAM state without
-            # racing the closing connection; session.py will purge disk directly.
+        if self._writer_closing_store or retiring_only:
+            # The session or a successor queue owns the file clear. Older
+            # queued operations fail the generation check on the way out.
             self.context._rev += 1
             self.context._revoke_rev += 1
             self.context._voice_goal = ""
@@ -2410,8 +2559,9 @@ class QwenDirectLiveAgent:
             self.context.clear_all(purge_store=False)
             if self._managed_disk_db:
                 self.context._persistence_enabled = False
-                self.s._pending_fastbrain_purge = True
-                self.s._fastbrain_clear_recorded = False
+                if not retiring_only:
+                    self.s._pending_fastbrain_purge = True
+                    self.s._fastbrain_clear_recorded = False
         else:
             try:
                 self.context.revoke_all(
@@ -2440,6 +2590,7 @@ class QwenDirectLiveAgent:
                     self._revoke_close_task = task
                     self._revoke_tasks.add(task)
                     task.add_done_callback(self._revoke_tasks.discard)
+        return self.context._clear_boundary if writer_active and self._managed_disk_db else None
 
     def record_takeover(self, scope: str) -> None:
         self._last_takeover_scope = scope

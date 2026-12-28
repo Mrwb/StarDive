@@ -9,7 +9,7 @@ async write thread isolation.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from functools import partial
@@ -80,8 +80,13 @@ def _has_clear_marker(path: Path) -> bool:
     return True
 
 
-def clear_managed_workspace(store: ColdMemoryStore, *, vacuum: bool, resume: bool = False) -> None:
-    """Keep a content-free, exclusive marker through failures and process restarts."""
+def reserve_managed_clear(store: ColdMemoryStore, *, resume: bool = False) -> int | None:
+    """Lock an empty recovery marker without touching SQLite. Caller owns the descriptor."""
+    # This flag describes the current clear only. If identity lookup
+    # fails before creating its marker, retry must not mistake the previous
+    # successful clear for recovery of this request by another session.
+    if not resume:
+        store._managed_clear_recorded = False
     marker = store._managed_clear_marker
     if marker is None or marker != _clear_marker(store):
         raise OSError("managed store replaced during clear")
@@ -92,7 +97,7 @@ def clear_managed_workspace(store: ColdMemoryStore, *, vacuum: bool, resume: boo
     if resume and not exists:
         # The other owner finished. Recreating the marker would erase
         # records written after that successful clear.
-        return
+        return None
     store._managed_clear_recorded = exists
     flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
     if not exists:
@@ -110,6 +115,32 @@ def clear_managed_workspace(store: ColdMemoryStore, *, vacuum: bool, resume: boo
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if not _has_clear_marker(marker) or not os.path.samestat(os.fstat(fd), marker.lstat()):
             raise OSError("managed clear already retired")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def clear_managed_workspace(
+    store: ColdMemoryStore,
+    *,
+    vacuum: bool,
+    resume: bool = False,
+    on_recorded: Callable[[], None] | None = None,
+    reserved_fd: int | None = None,
+) -> None:
+    """Keep the marker locked while deleting. A process exit leaves it for recovery."""
+    fd = reserved_fd if reserved_fd is not None else reserve_managed_clear(store, resume=resume)
+    if fd is None:
+        return
+    try:
+        marker = store._managed_clear_marker
+        if marker is None or marker != _clear_marker(store):
+            raise OSError("managed store replaced during clear")
+        if not _has_clear_marker(marker) or not os.path.samestat(os.fstat(fd), marker.lstat()):
+            raise OSError("managed clear already retired")
+        if on_recorded is not None:
+            on_recorded()
         store.purge_scope("", vacuum=vacuum)
         if sys.platform != "win32":
             marker.unlink()
