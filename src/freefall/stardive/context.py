@@ -99,23 +99,25 @@ _SPACED_LABELS = r"password|passwd|passcode|otp|pin|cvv|cvc"
 # A necessary condition for either rule on lowercased ASCII. Derive it
 # from the rules themselves, without their boundaries or value requirements.
 _ASCII_FIELD_LABEL = re.compile(rf"(?:{_KEY_VALUE_LABELS}|{_SPACED_LABELS})")
+# Check the boundaries of the English label itself. Both the surrounding
+# instruction and the separator (e.g. PIN为) can be Chinese word characters.
 _SENSITIVE_KV_RE = re.compile(
     r"((?:密码|口令|验证码|动态码|校验码|登录码|取件码|私钥|助记词|银行卡号|信用卡号|身份证号|安全码|"
-    rf"\b(?:{_KEY_VALUE_LABELS})\b)"
+    rf"(?<![a-z0-9_])(?:{_KEY_VALUE_LABELS})(?![a-z0-9_]))"
     r"\s*(?:[:=：]|(?:是|为|填|输入)\s*)\s*)"
     r"([^\s，。；！？、,;!?'\"<>]{3,128})",
     re.I,
 )
 _SENSITIVE_SPACED_RE = re.compile(
     r"((?:密码|口令|验证码|动态码|校验码|登录码|取件码|"
-    rf"\b(?:{_SPACED_LABELS})\b)\s+)"
+    rf"(?<![a-z0-9_])(?:{_SPACED_LABELS})(?![a-z0-9_]))\s+)"
     r"([A-Za-z0-9._@#$%^&*!+\-/]{4,128})",
     re.I,
 )
 _SENSITIVE_INTENT_RE = re.compile(
     r"(?:密码|口令|验证码|动态码|校验码|登录码|私钥|助记词|银行卡号|信用卡号|身份证号|安全码|"
-    r"\b(?:password|passwd|passcode|pwd|pin|otp|verification\s+code|auth\s+code|passphrase|"
-    r"private[_ -]?key|secret[_ -]?key|api[_ -]?key|access[_ -]?token|bearer|cvv|cvc)\b)",
+    r"(?<![a-z0-9_])(?:password|passwd|passcode|pwd|pin|otp|verification\s+code|auth\s+code|passphrase|"
+    r"private[_ -]?key|secret[_ -]?key|api[_ -]?key|access[_ -]?token|bearer|cvv|cvc)(?![a-z0-9_]))",
     re.I,
 )
 _TYPE_LINE_RE = re.compile(r"^(\s*(?:type|输入)\s+)(.+)$", re.I | re.M)
@@ -153,7 +155,7 @@ def _contains_sensitive_intent(text: str) -> bool:
 
 
 _SECRET_PREFIXES = re.compile(r"(?:sk-|gh[pousr]_|github_pat_|akia|eyj)[a-z0-9_./+=-]{6,}", re.I)
-_BEARER_PATTERN = re.compile(r"\bBearer\s+\S+", re.I)
+_BEARER_PATTERN = re.compile(r"(?a:\b)Bearer\s+\S+", re.I)
 _CORRECTION_ZH = re.compile(
     r"(?:改成|改为|换个任务|不用.*改|取消.*改|别做.*改|不要做.*改|"
     r"(?:^|[，,\s])(?:不对|算了|不是)[，,\s]*(?:改成|改为|改去|换去|帮我(?:打开|导出|整理|查|发|写|搜索)))"

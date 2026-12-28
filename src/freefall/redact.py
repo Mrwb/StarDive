@@ -73,7 +73,9 @@ _Rule = tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]
 
 # Bearer and Basic can occur outside a header. This rule introduces no
 # separators, so it cannot turn plain text into a labelled field.
-_SCHEME_RULE: _Rule = (re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]{6,}", re.I), _mask_scheme)
+# A CJK instruction may touch an ASCII scheme or service key directly.
+# Scope ASCII boundaries narrowly so Unicode spaces and casing still work.
+_SCHEME_RULE: _Rule = (re.compile(r"(?a:\b)(Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]{6,}", re.I), _mask_scheme)
 
 # Only rules requiring a literal colon or equals sign belong in this group.
 _FIELD_RULES: tuple[_Rule, ...] = (
@@ -110,7 +112,7 @@ _FIELD_RULES: tuple[_Rule, ...] = (
     # Cookie / Set-Cookie headers and JSON/Python dict entries (values often hold spaces/semicolons).
     (
         re.compile(
-            r"(\b(?:set[_-]?cookie|cookie)[\"']?\s*+[:=]\s*+[\"']?)[^\r\n\"'}]+",
+            r"((?<![a-z0-9_])(?:set[_-]?cookie|cookie)[\"']?\s*+[:=]\s*+[\"']?)[^\r\n\"'}]+",
             re.I,
         ),
         mask_after_prefix,
@@ -118,7 +120,7 @@ _FIELD_RULES: tuple[_Rule, ...] = (
     # api-key: ..., x-api-key=..., "api_key": "...", 'refresh_token': '...', Authorization: <raw token>
     (
         re.compile(
-            r"(\b(?:x-goog-api-key|x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token"
+            r"((?<![a-z0-9_])(?:x-goog-api-key|x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token"
             r"|id[_-]?token|client[_-]?secret|password|authorization)[\"']?\s*+[:=]\s*+[\"']?)"
             r"(?!Bearer\b|Basic\b|" + _AUTH_SCHEMES + r"\b)[^\s\"',;&}]{6,}",
             re.I,
@@ -131,7 +133,7 @@ _FIELD_RULES: tuple[_Rule, ...] = (
     # "=", so the value runs to the next separator, not the next non-word.
     (
         re.compile(
-            r"(\b(?:signature|accountkey|sharedaccesskey|sharedaccesssignature)[\"']?\s*+=\s*+[\"']?)[^\s\"',;&}]{6,}",
+            r"((?<![a-z0-9_])(?:signature|accountkey|sharedaccesskey|sharedaccesssignature)[\"']?\s*+=\s*+[\"']?)[^\s\"',;&}]{6,}",
             re.I,
         ),
         mask_after_prefix,
@@ -139,19 +141,19 @@ _FIELD_RULES: tuple[_Rule, ...] = (
 )
 _TOKEN_RULES: tuple[_Rule, ...] = (
     # OpenAI, OpenRouter, Anthropic, DashScope style: sk-..., sk-or-v1-..., sk-ant-...
-    (re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}"), MARK),
+    (re.compile(r"(?a)\bsk-[A-Za-z0-9_\-]{8,}"), MARK),
     # Slack tokens: xoxb- (bot), xoxp- (user), xoxa-, xoxo-, xoxs-, xoxr-
-    (re.compile(r"\bxox[abposr]-[A-Za-z0-9\-]{8,}"), MARK),
+    (re.compile(r"(?a)\bxox[abposr]-[A-Za-z0-9\-]{8,}"), MARK),
     # Vercel AI Gateway keys
-    (re.compile(r"\bvck_[A-Za-z0-9_\-]{16,}"), MARK),
+    (re.compile(r"(?a)\bvck_[A-Za-z0-9_\-]{16,}"), MARK),
     # Google API keys
-    (re.compile(r"\bAIza[0-9A-Za-z_\-]{30,}"), MARK),
+    (re.compile(r"(?a)\bAIza[0-9A-Za-z_\-]{30,}"), MARK),
     # JWTs: three base64url segments, the first carrying the {"alg"... header (eyJ...)
-    (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}"), MARK),
+    (re.compile(r"(?a)\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}"), MARK),
     # Match distinctive service credentials in one pass over each message.
     (
         re.compile(
-            r"\b(?:"
+            r"(?a)\b(?:"
             r"gh[pousr]_[A-Za-z0-9]{36}\b"  # GitHub classic
             r"|github_pat_[A-Za-z0-9]{20,40}_[A-Za-z0-9]{40,90}\b"  # GitHub fine-grained
             r"|glpat-[A-Za-z0-9_-]{20,}"  # GitLab

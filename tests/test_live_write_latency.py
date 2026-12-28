@@ -722,3 +722,52 @@ def test_live_redaction_shortcuts_match_full_scan_at_text_and_delimiter_boundari
     from freefall.stardive.context import sanitize_memory_text
 
     assert sanitize_memory_text("验证码 175634", scrub=scrub) == "验证码 [redacted]"
+
+
+@pytest.mark.parametrize("prefix", ["新", chr(191515), "请用", "設定"])
+def test_live_scrub_does_not_depend_on_unicode_word_table(prefix):
+    """An ASCII credential can touch CJK text even without a separating space."""
+    scrub = redaction.batch_redactor(proxy_snapshot=())
+    for label in ("Basic", "Bearer", "Baſic"):
+        value = f"{prefix}{label}\u00a0opaque-value"
+        assert scrub(value) == f"{prefix}{label} [redacted]"
+    for label in ("API_KEY", "cookie", "AccountKey"):
+        assert scrub(f"{prefix}{label}=opaque-value") == f"{prefix}{label}=[redacted]"
+    for token in ("sk-" + "x" * 12, "ghp_" + "Q" * 36, "SK" + "4" * 32):
+        assert scrub(f"{prefix}{token}即可") == f"{prefix}[redacted]即可"
+    assert scrub("notBasic 123456 notBearer opaque-value") == "notBasic 123456 notBearer opaque-value"
+    assert scrub("custom_cookie=ordinary") == "custom_cookie=ordinary"
+
+
+def test_live_mixed_language_secret_never_reaches_history_or_notes(tmp_path, monkeypatch):
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "offline-write-probe")
+
+    async def run():
+        agent = _agent(tmp_path)
+        await agent.start()
+        ctx = agent.context
+        try:
+            rec = ctx.start_turn(user_text="请填PIN为581243", frame=None)
+            ctx.queue_turn(rec, "type sample-input", "收到Basic example-credential")
+            ctx.queue_note("确认OTP 642813")
+            await ctx.writes.join()
+            history = ctx.store.list_history(prefix=ctx._prefix)
+            notes = ctx.store.read_file(ctx._prefix + "vfs/notes.md")
+            assert history and notes
+            assert "确认" in notes
+            for text in (
+                rec.user_text,
+                rec.assistant_text,
+                rec.receipt,
+                ctx._live_notes,
+                ctx.checkpoint_payload(),
+                notes,
+                str(history),
+            ):
+                for value in ("581243", "sample-input", "example-credential", "642813"):
+                    assert value not in text
+            assert not agent.stats["write_failures"]
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
