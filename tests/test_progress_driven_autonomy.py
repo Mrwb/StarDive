@@ -187,6 +187,7 @@ def test_prompt_hides_turn_ceiling_from_planner_and_fastbrain(monkeypatch):
             assert say_msgs[0].get("kind") == "question"
             assert say_msgs[0].get("options") == ["继续"]
             assert "说「继续」" in say_msgs[0]["text"]
+            assert "保存" not in say_msgs[0]["text"]
         finally:
             await agent.close()
 
@@ -305,6 +306,7 @@ def test_empty_ab_oscillation_keeps_watchdog_full_screen_then_halts_early(monkey
             say_msgs = [m["data"] for m in ws.messages if m.get("type") == "say"]
             assert len(say_msgs) == 1
             assert "停滞" in say_msgs[0]["text"] and "循环" in say_msgs[0]["text"]
+            assert "保存" not in say_msgs[0]["text"]
             assert say_msgs[0].get("options") == ["继续"]
         finally:
             await agent.close()
@@ -505,6 +507,7 @@ def test_token_guardrail_suspends_at_checkpoint_and_resumes_cleanly_on_continue(
             say_msgs = [m["data"] for m in ws.messages if m.get("type") == "say"]
             assert len(say_msgs) == 1
             assert "资源护栏" in say_msgs[0]["text"]
+            assert "保存" not in say_msgs[0]["text"]
             assert say_msgs[0].get("options") == ["继续"]
 
             # User clicks or says "继续" -> resumes from checkpoint with fresh token budget & preserved PrimaryGoal!
@@ -540,7 +543,8 @@ def test_wall_clock_guardrail_suspends_cleanly_at_checkpoint(monkeypatch):
             assert agent._checkpoint_paused is True
             say_msgs = [m["data"] for m in ws.messages if m.get("type") == "say"]
             assert len(say_msgs) == 1
-            assert "阶段检查点" in say_msgs[0]["text"]
+            assert "为避免超时已暂停" in say_msgs[0]["text"]
+            assert "保存" not in say_msgs[0]["text"]
             assert say_msgs[0].get("options") == ["继续"]
         finally:
             await agent.close()
