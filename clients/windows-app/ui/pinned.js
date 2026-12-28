@@ -34,7 +34,7 @@
       return;
     }
     for (const entry of store.pinned){
-      stack.appendChild(globalThis.StarDiveSurface.renderEntryDom(document, entry, store, { compact: true, view }));
+      stack.appendChild(globalThis.StarDiveSurface.renderEntryDom(document, entry, store, { compact: true, timerUpdates: view.updates }));
     }
     view.layout(() => {
       const h = Math.max(72, Math.min(420, Math.ceil(stack.getBoundingClientRect().height) + 16));
