@@ -69,9 +69,14 @@ _LETTER_PAIR = re.compile(r"[a-z][a-z]", re.I)
 
 # Callables avoid preparing backreference templates on every field, even
 # when the line contains no credentials. The matching rules stay identical.
-_PATTERNS: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
-    # Authorization: Bearer <token>, Basic <token>
-    (re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]{6,}", re.I), _mask_scheme),
+_Rule = tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]
+
+# Bearer and Basic can occur outside a header. This rule introduces no
+# separators, so it cannot turn plain text into a labelled field.
+_SCHEME_RULE: _Rule = (re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]{6,}", re.I), _mask_scheme)
+
+# Only rules requiring a literal colon or equals sign belong in this group.
+_FIELD_RULES: tuple[_Rule, ...] = (
     # Authorization: <scheme> <token> — scrub the token, keep the scheme word, so
     # the value pattern below cannot eat the scheme and leave the token plain.
     (
@@ -131,6 +136,8 @@ _PATTERNS: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = 
         ),
         mask_after_prefix,
     ),
+)
+_TOKEN_RULES: tuple[_Rule, ...] = (
     # OpenAI, OpenRouter, Anthropic, DashScope style: sk-..., sk-or-v1-..., sk-ant-...
     (re.compile(r"\bsk-[A-Za-z0-9_\-]{8,}"), MARK),
     # Slack tokens: xoxb- (bot), xoxp- (user), xoxa-, xoxo-, xoxs-, xoxr-
@@ -158,7 +165,9 @@ _PATTERNS: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = 
         ),
         MARK,
     ),
-]
+)
+_PATTERNS = (_SCHEME_RULE, *_FIELD_RULES, *_TOKEN_RULES)
+_PLAIN_PATTERNS = (_SCHEME_RULE, *_TOKEN_RULES)
 
 
 def remember_env(name: str) -> None:
@@ -350,9 +359,15 @@ def batch_redactor(
                 text = text.replace(value, MARK)
         if "://" in text:
             text = _TOKEN.sub(_scrub_url_credentials, text)
-        if type(text) is str and len(text) >= 256 and not _LETTER_PAIR.search(text):
-            return text
-        for pattern, repl in _PATTERNS:
+        rules = _PATTERNS
+        if type(text) is str:
+            # Short non-Latin notes and plain action receipts dominate live
+            # memory. Check only after literal secrets and URL userinfo.
+            if (not text.isascii() or len(text) >= 256) and not _LETTER_PAIR.search(text):
+                return text
+            if ":" not in text and "=" not in text:
+                rules = _PLAIN_PATTERNS
+        for pattern, repl in rules:
             text = pattern.sub(repl, text)
         return text
 

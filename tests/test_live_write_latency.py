@@ -660,3 +660,65 @@ def test_close_drains_new_write_registered_during_previous_write():
         assert not session._live_writes
 
     asyncio.run(run())
+
+
+def test_plain_live_inputs_never_run_delimited_field_substitutions(monkeypatch):
+    def unnecessary(*args):
+        pytest.fail("a field substitution ran without a field separator")
+
+    scrub = redaction.batch_redactor(["0123456789"], proxy_snapshot=())
+    # A complete rule scan is observable separately from raw-token detection.
+    monkeypatch.setattr(redaction, "_PATTERNS", [(SimpleNamespace(sub=unnecessary), "")])
+    assert scrub("第 11 步状态摘要") == "第 11 步状态摘要"
+    assert scrub("click 301 500") == "click 301 500"
+    assert scrub("0123456789") == "[redacted]"
+    assert scrub("Bearer synthetic-test-value") == "Bearer [redacted]"
+    assert scrub("sk-" + "x" * 10) == "[redacted]"
+
+
+def test_live_text_without_field_separators_keeps_every_raw_token_rule():
+    scrub = redaction.batch_redactor(proxy_snapshot=())
+    tokens = (
+        "sk-" + "X" * 10,
+        "xoxb-" + "M" * 10,
+        "vck_" + "P" * 16,
+        "AIza" + "R" * 30,
+        "eyJ" + "A" * 9 + ".bbbb.cccc",
+        "ghp_" + "Z" * 36,
+        "SK" + "4" * 32,
+    )
+    for token in tokens:
+        assert scrub("一 " + token + " 二") == "一 [redacted] 二"
+    assert scrub("Ｂ流程 Basic 123456") == "Ｂ流程 Basic [redacted]"
+    assert scrub("Baſic 123456") == "Baſic [redacted]"
+    assert scrub("BASİC 123456") == "BASİC [redacted]"
+
+
+def test_live_redaction_shortcuts_match_full_scan_at_text_and_delimiter_boundaries():
+    scrub = redaction.batch_redactor(proxy_snapshot=())
+    parts = (
+        "click 22 50",
+        "状态回执",
+        "用户输入密码",
+        "Bearer offline-value",
+        "Basic offline-value",
+        "Authorization: Token offline-value",
+        "Authorization=offline-value",
+        "hello?ſİg=1234",
+        "Cookie: x=y",
+        "X-Api-Key: offline-value",
+        "AccountKey=offline-value",
+        "🔒 ＠ 🚦",
+    )
+    for prefix in ("", "x" * 254, "题" * 255, " " * 256):
+        for part in parts:
+            for sep in ("", " ", "：", ":", "=", "\n", "\u2028"):
+                value = prefix + sep + part
+                expected = value
+                for rule, replacement in redaction._PATTERNS:
+                    expected = rule.sub(replacement, expected)
+                assert scrub(value) == expected
+    # Context-specific Chinese labels are still handled after general redaction.
+    from freefall.stardive.context import sanitize_memory_text
+
+    assert sanitize_memory_text("验证码 175634", scrub=scrub) == "验证码 [redacted]"
