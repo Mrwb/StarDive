@@ -2871,7 +2871,7 @@ function settings(){
     if(!quickGuide)return;
     stopShortcutRecord?.();
     voiceCtrl.stop();
-    if(setup.open)closeSetup();
+    if($("qgShortcuts"))$("qgShortcuts").hidden=setup.open;
     globalThis.StarDiveGuide?.render?.($("qgBody"),quickGuideInput());
     globalThis.StarDiveI18n?.applyDocument?.(document,p.uiLanguage);
     if(!quickGuide.open)quickGuide.showModal();
