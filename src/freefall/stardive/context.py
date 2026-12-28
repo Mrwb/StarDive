@@ -233,9 +233,16 @@ def sanitize_vfs_untrusted_text(text: str, *, limit: int | None = None) -> str:
     if not isinstance(text, str) or not text:
         return ""
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-    filtered = "".join(
-        ch for ch in normalized if ch in "\n\t" or (ch.isprintable() and unicodedata.category(ch) not in ("Cc", "Cf"))
-    )
+    # Most snapshots contain only printable characters, LF and tab. Use
+    # the same Unicode predicate in bulk before falling back to filtering.
+    if type(normalized) is str and normalized.replace("\n", "").replace("\t", "").isprintable():
+        filtered = normalized
+    else:
+        filtered = "".join(
+            ch
+            for ch in normalized
+            if ch in "\n\t" or (ch.isprintable() and unicodedata.category(ch) not in ("Cc", "Cf"))
+        )
     cleaned = _VFS_FENCE_RUN_RE.sub("", filtered)
     return cleaned[:limit] if limit is not None else cleaned
 
@@ -441,6 +448,10 @@ def _estimate_audio_tokens(wav: bytes) -> int:
     return max(1, int((payload_bytes / byte_rate) * 25 + 0.999))
 
 
+def _estimate_image_tokens(frame: ScaledFrame) -> int:
+    return frame.tiles if frame.tiles > 0 else (frame.width // 32) * (frame.height // 32)
+
+
 def estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
     """Estimate tokens directly from the serialized outbound message payload."""
     total = 0
@@ -455,7 +466,7 @@ def estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
                 if kind == "text":
                     total += _estimate_text_tokens(part.get("text") or "")
                 elif kind == "image" and (frame := part.get("frame")) is not None:
-                    total += frame.tiles if frame.tiles > 0 else (frame.width // 32) * (frame.height // 32)
+                    total += _estimate_image_tokens(frame)
                 elif kind == "audio_wav":
                     total += _estimate_audio_tokens(part.get("wav") or b"")
     return total
@@ -3022,7 +3033,8 @@ class ContextManager:
         self._last_prepared_est = None
         self._record_goal(self._step_counter, user_text=user_text, audio_wav=audio_wav)
         self._window_turns.append(rec)
-        self._maybe_compact()
+        if not self._fits_append_budget():
+            self._maybe_compact()
         return rec
 
     def _record_step_summary(self, turn: TurnRecord, *, scrub: Callable[[str], str] = _redact_secrets) -> None:
@@ -3137,6 +3149,42 @@ class ContextManager:
         )
         self._window_header = self._compact_header(summary)
         self._window_turns = [*retained, current]
+
+    def _fits_append_budget(self) -> bool:
+        """Prove that an append needs no rollover without building a throwaway request.
+
+        A UTF-8 code point occupies at most four bytes, so the existing
+        ceil(bytes / 3) estimator charges at most two tokens per character,
+        even with rounding per field. Include the exact image charge. Use
+        the full payload for other formats, recalled frames and close calls.
+        prepare_messages() still measures every actual outgoing request.
+        """
+        turns = self._window_turns
+        if len(turns) <= 1:
+            return True
+        if (
+            len(turns) - 1 >= self.policy.max_turns_before_compact
+            or self._default_include_audio
+            or self._default_strip_older_images
+            or type(self.system_prompt) is not str
+            or type(self._window_header) is not str
+        ):
+            return False
+        chars = len(self.system_prompt)
+        if self._window_header:
+            chars += len(self._window_header) + len("note memory_loaded")
+        tiles = 0
+        for turn in turns:
+            if (
+                turn.recalled_frame is not None
+                or type(turn.user_text) is not str
+                or type(turn.assistant_text) is not str
+            ):
+                return False
+            chars += len(turn.user_text) + len(turn.assistant_text)
+            if (frame := turn.frame) is not None:
+                tiles += _estimate_image_tokens(frame)
+        return self._effective_tokens(2 * chars + tiles) < self.policy.max_est_tokens
 
     def _maybe_compact(
         self,
