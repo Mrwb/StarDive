@@ -838,7 +838,7 @@ final class AppState: ObservableObject {
     @Published var turnProgress: TurnProgress = .idle {
         didSet {
             // A fast turn can start and finish before the island's next refresh.
-            if turnProgress != .idle, sentTextTicket != nil { sentTextTicket = nil }
+            if turnProgress != .idle, sentInputTicket != nil { sentInputTicket = nil }
             if turnProgress != .question { answerOwnedQuestion = false }
             refreshIdleSilenceTimer()
         }
@@ -1365,7 +1365,7 @@ final class AppState: ObservableObject {
     }
 
     private func textSent(_ ticket: UUID?) {
-        sentTextTicket = ticket
+        sentInputTicket = ticket
         guard let retry = retryNotice, ticket == retry.ticket else { return }
         lastFailedRequest = nil
         // While waiting for the first frame, the card may have changed or closed.
@@ -1425,7 +1425,7 @@ final class AppState: ObservableObject {
     }
 
     func cancelCaptureInput(keepingLive: Bool = false) {
-        sentTextTicket = nil
+        sentInputTicket = nil
         if !keepingLive { testRun?.wantsFirstStream = false }
         questionOptions = []
         progress(.idle)
@@ -1596,7 +1596,7 @@ final class AppState: ObservableObject {
     /// permission, records nothing, draws nothing on screen and stays silent.
     var quietSessions = false
     // Only the island that submitted this request should start its reply timer.
-    @Published private(set) var sentTextTicket: UUID?
+    @Published private(set) var sentInputTicket: UUID?
     private(set) var pendingTicket = UUID()
     @Published var pendingText: [PendingText] = [] {
         didSet {
@@ -1609,7 +1609,7 @@ final class AppState: ObservableObject {
     var session: ClientSession? {
         didSet {
             if let prev = oldValue, prev !== session {
-                sentTextTicket = nil
+                sentInputTicket = nil
                 lastSessionMediaStats = DiagnosticReport.MediaStats(
                     sentFrames: prev.connection.sentFrames,
                     droppedFrames: prev.connection.droppedFrames,
@@ -2816,7 +2816,7 @@ final class AppState: ObservableObject {
             guard mark.kind == "answer", let text = mark.label else { return }
             if s.overlay?.drawing.store.items.contains(where: { $0.spec.shape == .answer && $0.spec.text == text }) == true {
                 writtenTask = self.current?.id
-                self.sentTextTicket = nil
+                self.sentInputTicket = nil
                 self.answer = nil
                 self.answerIsProblem = false
             } else { self.showAnswer(text) }
@@ -2838,7 +2838,7 @@ final class AppState: ObservableObject {
             // Keep the full written answer when a short spoken summary follows.
             if let writtenTask, writtenTask == self.current?.id { return }
             if s.presentSpokenAnswer(text) {
-                self.sentTextTicket = nil
+                self.sentInputTicket = nil
                 self.answer = nil
                 self.answerIsProblem = false
             } else { self.showAnswer(text) }
@@ -4018,7 +4018,7 @@ final class AppState: ObservableObject {
         session?.discardAudio()
     }
 
-    func stopListening() {
+    func stopListening(feedbackTicket: UUID? = nil) {
         guard listening, !live else { return }
         mic.stop()
         // Query MicStreamer's authoritative terminal failure after mic.stop()
@@ -4038,7 +4038,7 @@ final class AppState: ObservableObject {
             overlay.model.showError(microphoneFailureMessage(failure))
             return
         }
-        session?.endAudio()
+        if session?.endAudio() == true, let feedbackTicket { sentInputTicket = feedbackTicket }
         overlay.model.set(state: .thinking)
     }
 
@@ -4083,7 +4083,7 @@ final class AppState: ObservableObject {
         let cleanedOptions: [String] = question && !legacyConfirmation
             ? Array(options.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.prefix(4))
             : []
-        sentTextTicket = nil
+        sentInputTicket = nil
         let wasAnswerQuestion = answerOwnedQuestion || !questionOptions.isEmpty
         inputProblem = nil
         problemPane = nil
@@ -4130,7 +4130,7 @@ final class AppState: ObservableObject {
     func showProblem(_ text: String, pane: SettingsView.Pane? = nil) {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return }
-        sentTextTicket = nil
+        sentInputTicket = nil
         problemPane = pane
         answer = t
         answerNote = nil

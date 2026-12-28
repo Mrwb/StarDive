@@ -1450,6 +1450,55 @@ func queuedRetryRetiresOnlyItsOwnFailure(change: String) throws {
     #expect(state.answerIsProblem == (change != "dismiss"))
 }
 
+@MainActor @Test(arguments: ["Thinking", "Working", "task", "failure", "fast"])
+func lateSpeechProgressReplacesOnlyTheIslandsWaitHint(event: String) throws {
+    let mic = FakeMic()
+    let island = doubaoIsland(mic)
+    let state = island.state
+    state.brainSession = "speech-test"
+    let client = try #require(state.session)
+    var endings = 0
+    var timers: [DispatchWorkItem] = []
+    island.scheduleReplyTimeout = { timers.append($0) }
+    client.connection.sentTap = { if $0.type == EventType.inputAudioEnd { endings += 1 } }
+
+    island.send(.beginSpeech)
+    mic.emit()
+    island.send(.endSpeech)
+    try #require(!state.listening && !state.live && timers.count == 1 && endings == 1)
+    let timeout = try #require(timers.first)
+    if event == "fast" {
+        client.events.label(LabelUpdated(label: "Thinking"))
+        client.events.label(LabelUpdated(label: "Listening"))
+        island.refresh()
+        #expect(timeout.isCancelled && island.phase != .problem)
+        return
+    }
+    timeout.perform()
+    #expect(island.phase == .problem && state.answer == nil && !state.answerIsProblem)
+    switch event {
+    case "failure":
+        let error = ErrorEvent(code: "error", message: "Task failed: the app stopped sending the screen: screen capture failed")
+        client.events.error(error)
+        island.refresh()
+        #expect(state.answerIsProblem && state.offersReconnect && state.problemPane == .privacy)
+    case "task":
+        client.events.task(TaskUpdated(taskID: "fixture", state: "active", title: "synthetic"))
+        island.refresh()
+        #expect(state.current != nil && state.turnProgress == .thinking)
+        #expect(island.phase == .processing && state.answer == nil)
+        client.events.label(LabelUpdated(label: "Working"))
+        island.refresh()
+        #expect(island.phase == .working && state.answer == nil)
+    default:
+        client.events.label(LabelUpdated(label: event))
+        island.refresh()
+        #expect(island.phase == (event == "Thinking" ? .processing : .working))
+        #expect(island.textWaitLabel == nil && state.answer == nil)
+    }
+    #expect(timers.count == 1 && endings == 1 && mic.starts == 1 && mic.stops == 1)
+}
+
 @MainActor @Test
 func sameTextFromTwoIslandsHasOneCurrentReplyTimer() throws {
     let first = doubaoIsland(FakeMic())

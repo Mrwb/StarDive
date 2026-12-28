@@ -375,8 +375,9 @@ final class IslandSession: ObservableObject {
             }
         case .endSpeech:
             guard state.listening else { return }
-            state.stopListening()
-            if !state.answerIsProblem { waitForReply() }
+            let ticket = UUID()
+            state.stopListening(feedbackTicket: ticket)
+            if !state.answerIsProblem { waitForReply(ticket: state.sentInputTicket == ticket ? ticket : nil) }
         case .stop:
             state.stop()
             cancelWait()
@@ -447,7 +448,7 @@ final class IslandSession: ObservableObject {
         prepareRequest()
         let ticket = UUID()
         state.submitText(request, feedbackTicket: ticket)
-        if state.sentTextTicket == ticket { waitForReply(ticket: ticket) }
+        if state.sentInputTicket == ticket { waitForReply(ticket: ticket) }
         else if state.pendingText.last?.feedbackTicket == ticket || state.awaitingTargetRequest?.feedbackTicket == ticket {
             queuedTextTicket = ticket
         } else if !state.draft.isEmpty && state.answer == nil { editing = true }
@@ -467,7 +468,7 @@ final class IslandSession: ObservableObject {
     var textWaitLabel: String? {
         guard phase == .processing, state.turnProgress == .idle,
               let ticket = replyTicket ?? queuedTextTicket else { return nil }
-        if ticket == state.sentTextTicket { return tr("等待回复", "Waiting for a reply") }
+        if ticket == state.sentInputTicket { return tr("等待回复", "Waiting for a reply") }
         guard !state.pendingText.isEmpty else { return nil }
         if state.status == .connecting { return tr("正在连接", "Connecting") }
         if state.status == .connected && state.usesSeedModel && !state.arkFrameReady {
@@ -611,10 +612,10 @@ final class IslandSession: ObservableObject {
         let choosingTarget = queuedTextTicket != nil && queuedTextTicket == state.awaitingTargetRequest?.feedbackTicket
         let stillQueued = queuedTextTicket != nil && state.pendingText.contains { $0.feedbackTicket == queuedTextTicket }
         if let queuedTextTicket, !choosingTarget, !stillQueued {
-            if queuedTextTicket == state.sentTextTicket { waitForReply(ticket: queuedTextTicket) }
+            if queuedTextTicket == state.sentInputTicket { waitForReply(ticket: queuedTextTicket) }
             else { cancelWait() }
         }
-        if let replyTicket, replyTicket != state.sentTextTicket { cancelWait() }
+        if let replyTicket, replyTicket != state.sentInputTicket { cancelWait() }
         let activity = state.menuBarActivity.displayLabel
         let current = state.current
         if let current {
