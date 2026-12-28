@@ -5,15 +5,17 @@
 use std::ffi::c_void;
 
 use freefall_client_core::privacy::{ProcessProbe, TargetBinding, WindowInfo};
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, RECT, WAIT_TIMEOUT};
+use freefall_client_core::protocol::Point;
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, POINT, RECT, WAIT_TIMEOUT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::System::Threading::{
     GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
     QueryFullProcessImageNameW, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, EnumWindows, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    EnumChildWindows, EnumWindows, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WindowFromPhysicalPoint,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -235,6 +237,41 @@ pub fn frontmost() -> Option<TargetBinding> {
     Some(TargetBinding { pid, start_time })
 }
 
+/// Top-level window owner at global physical `(x, y)` (1:1 with macOS `clickProcess(at:)`).
+/// Skips StarDive's own floating/transparent overlay windows so an island or CornerAnswer
+/// surface never masquerades as the desktop target process.
+pub fn process_at(x: i32, y: i32) -> Option<TargetBinding> {
+    let self_pid = std::process::id();
+    // SAFETY: plain read-only hit-test in physical desktop coordinates.
+    let hit = unsafe { WindowFromPhysicalPoint(POINT { x, y }) };
+    if !hit.0.is_null() {
+        let root = unsafe { GetAncestor(hit, GA_ROOT) };
+        let target = if root.0.is_null() { hit } else { root };
+        let (pid, _) = owner_of(target);
+        if pid != 0 && pid != self_pid {
+            let start_time = start_time(pid)?;
+            return Some(TargetBinding { pid, start_time });
+        }
+    }
+    for w in raw_windows() {
+        if !w.visible || w.cloaked || w.iconic || w.tool {
+            continue;
+        }
+        let [l, t, r, b] = w.bounds;
+        if !(l..r).contains(&x) || !(t..b).contains(&y) {
+            continue;
+        }
+        let (pid, _) = winlist::owner(&w);
+        if pid == 0 || pid == self_pid {
+            continue;
+        }
+        if let Some(st) = start_time(pid) {
+            return Some(TargetBinding { pid, start_time: st });
+        }
+    }
+    None
+}
+
 /// The real process probe for the frame guard.
 pub struct WinProbe;
 
@@ -245,6 +282,20 @@ impl ProcessProbe for WinProbe {
 
     fn frontmost(&self) -> Option<Option<TargetBinding>> {
         Some(frontmost())
+    }
+
+    fn process_at(&self, x: i32, y: i32) -> Option<Option<TargetBinding>> {
+        Some(process_at(x, y))
+    }
+
+    fn pointer(&self) -> Option<Point> {
+        let mut pt = POINT::default();
+        // SAFETY: plain read-only cursor position query.
+        unsafe { GetCursorPos(&mut pt) }.ok()?;
+        Some(Point {
+            x: f64::from(pt.x),
+            y: f64::from(pt.y),
+        })
     }
 }
 

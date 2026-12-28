@@ -8,6 +8,7 @@
 //! every field of every client-to-brain payload.
 
 pub mod brain;
+pub use brain::{AxFocus, ClockReport, SafetyEvent, SafetyOutcome, SafetyTarget};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -201,6 +202,8 @@ pub struct SessionCreate {
     /// macos, windows or linux; absent: the brain assumes its own OS.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_notes: Option<bool>,
     /// The owner proof of a client whose launcher started the brain: a
     /// fresh nonce and HMAC-SHA256(token, "freefall owner app\n" + nonce).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -291,7 +294,16 @@ pub struct ClientState {
     pub held: Vec<String>,
     /// The target's name when it is frontmost, else null: never another app's name.
     pub frontmost_app: Option<String>,
+    /// The bundle/executable identifier of `frontmost_app` under the same rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frontmost_bundle: Option<String>,
     pub pointer: Point,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ax_focus: Option<AxFocus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frames_held: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frames_held_since: Option<f64>,
 }
 
 /// The client's identity for a control's nearest enclosing row. Only
@@ -335,11 +347,19 @@ pub struct AxElement {
     /// False when the client cannot insert text with `type #N`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub can_type: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub help: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ancestor: Option<String>,
     /// Title and text of the dialog, sheet or alert the element sits in
     /// (`Delete "Report 12"? This cannot be undone.`), for the brain's
     /// safety gate; omitted outside a dialog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dialog: Option<String>,
+    /// The open menu, popover, sheet or dialog the element sits in ("menu",
+    /// "popover", "sheet" or "dialog").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
     /// The top-level window the element was read from, when the backend knows
     /// it. For the client's own check before it acts: never on the wire.
     #[serde(skip)]
@@ -393,9 +413,15 @@ pub struct SessionCreated {
     /// Owner-only opt-in for segmented views. Absent for single-display clients.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_segments: Option<bool>,
+    /// Brain accepts `input.audio.end { discard: true }` to drop partial buffered audio on mute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discard_audio: Option<bool>,
     /// Echo the push-to-talk end event ID on a speech fallback request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speech_fallback_id: Option<bool>,
+    /// Brain supports saved routines (`routine_only`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routines: Option<bool>,
     #[serde(default)]
     pub provider: Option<String>,
     #[serde(default)]
@@ -418,8 +444,9 @@ pub struct LabelUpdated {
     pub label: String,
     #[serde(default)]
     pub detail: Option<String>,
+    /// Malformed optional acknowledgement must not prevent handling a pause.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub nack_id: Option<String>,
+    pub nack_id: Option<Value>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
@@ -478,11 +505,17 @@ pub struct WireCommand {
     pub target: Option<Target>,
     #[serde(default)]
     pub element: Option<ElementRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ax_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<Value>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Commands {
     pub cmds: Vec<WireCommand>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_seq: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -502,6 +535,8 @@ pub struct ConfirmRequest {
     pub cmd_id: Option<String>,
     pub summary: String,
     pub countdown_s: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voice: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -551,12 +586,72 @@ pub struct AxQuery {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct RoutineStep {
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub word: Option<i64>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct RoutinePlan {
+    pub request: String,
+    pub target: String,
+    #[serde(default)]
+    pub steps: Vec<RoutineStep>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(untagged)]
+pub enum TaskRoutine {
+    Plan(RoutinePlan),
+    Name(String),
+}
+
+fn deserialize_notes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
+    let opt = Option::<Value>::deserialize(d)?;
+    Ok(match opt {
+        Some(Value::Array(items)) => Some(
+            items
+                .into_iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect(),
+        ),
+        Some(Value::String(one)) => Some(vec![one]),
+        _ => None,
+    })
+}
+
+fn deserialize_routine<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<TaskRoutine>, D::Error> {
+    let opt = Option::<Value>::deserialize(d)?;
+    Ok(opt.and_then(|v| serde_json::from_value(v).ok()))
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct TaskUpdated {
     pub task_id: Value,
     pub state: String,
+    #[serde(default)]
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_notes",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub notes: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_input: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_routine",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub routine: Option<TaskRoutine>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -645,6 +740,8 @@ pub enum BrainEvent {
     SessionCreated(SessionCreated),
     Label(LabelUpdated),
     Commands(Commands),
+    SafetyStarted(SafetyEvent),
+    SafetyFinished(SafetyEvent),
     ConfirmRequest(ConfirmRequest),
     InkDraw(InkDraw),
     Say(Say),
@@ -652,6 +749,7 @@ pub enum BrainEvent {
     AxQuery(AxQuery),
     FrameRequest(FrameRequest),
     TaskUpdated(TaskUpdated),
+    ClockReport(ClockReport),
     LiveState(brain::LiveState),
     LiveTranscript(brain::LiveTranscript),
     LiveActivity(LiveActivity),
@@ -730,6 +828,8 @@ impl BrainEvent {
                 }
                 BrainEvent::Commands(batch)
             }
+            ev::SAFETY_STARTED => BrainEvent::SafetyStarted(data(&env)?),
+            ev::SAFETY_FINISHED => BrainEvent::SafetyFinished(data(&env)?),
             ev::CONFIRM_REQUEST => BrainEvent::ConfirmRequest(data(&env)?),
             ev::INK_DRAW => BrainEvent::InkDraw(data(&env)?),
             ev::SAY => BrainEvent::Say(data(&env)?),
@@ -737,6 +837,7 @@ impl BrainEvent {
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
             ev::FRAME_REQUEST => BrainEvent::FrameRequest(data(&env)?),
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
+            ev::CLOCK_REPORT => BrainEvent::ClockReport(data(&env)?),
             ev::LIVE_STATE => BrainEvent::LiveState(data(&env)?),
             ev::LIVE_TRANSCRIPT => BrainEvent::LiveTranscript(data(&env)?),
             ev::LIVE_ACTIVITY => BrainEvent::LiveActivity(data(&env)?),
@@ -863,10 +964,10 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert!(BrainEvent::parse(r#"{"type":"nope","data":{}}"#).is_err());
-        assert_eq!(
+        assert!(matches!(
             BrainEvent::parse(r#"{"type":"clock.report","data":{"cmd_id":"c"}}"#).unwrap(),
-            BrainEvent::Other("clock.report".into())
-        );
+            BrainEvent::ClockReport(r) if r.cmd_id == "c"
+        ));
     }
 
     #[test]

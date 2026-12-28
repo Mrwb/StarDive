@@ -6,6 +6,7 @@
 use std::time::{Duration, Instant};
 
 use freefall_client_core::backend::FrameCaptureTime;
+use freefall_client_core::tile_diff::TilePixelRect;
 
 /// Packed 8-bit BGRA, `width * 4` bytes per row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -625,6 +626,45 @@ pub fn crop_roi_norm(src: &Bgra, norm_region: [u32; 4]) -> Result<(Bgra, [f64; 4
         &[],
         None,
     )
+}
+
+/// Convert global physical rectangles `[x, y, w, h]` (e.g. UIA password fields)
+/// into clamped half-open `TilePixelRect`s relative to a surface with top-left
+/// `origin` and dimensions `width x height`.
+pub fn tile_redacted_rects(origin: [f64; 2], width: u32, height: u32, global_rects: &[[f64; 4]]) -> Vec<TilePixelRect> {
+    let mut out = Vec::new();
+    for r in global_rects {
+        if !r.iter().all(|v| v.is_finite()) || r[2] <= 0.0 || r[3] <= 0.0 {
+            continue;
+        }
+        let local = [r[0] - origin[0], r[1] - origin[1], r[2], r[3]];
+        if let Some([x, y, w, h]) = clamp_rect(local, width, height) {
+            out.push(TilePixelRect::new(x as i32, y as i32, (x + w) as i32, (y + h) as i32));
+        }
+    }
+    out
+}
+
+/// Black out every overlapping global `[x, y, w, h]` rectangle in `img` with
+/// opaque black `[0, 0, 0, 255]` (`#699` / `SecureFieldMask` parity). Returns
+/// the number of rectangles that overlapped `img`.
+pub fn redact_bgra_rects(img: &mut Bgra, origin: [f64; 2], global_rects: &[[f64; 4]]) -> usize {
+    let rects = tile_redacted_rects(origin, img.width, img.height, global_rects);
+    let stride = img.width as usize * 4;
+    for r in &rects {
+        let x0 = r.x0 as usize;
+        let x1 = r.x1 as usize;
+        for y in (r.y0 as usize)..(r.y1 as usize) {
+            let row = &mut img.data[y * stride + x0 * 4..y * stride + x1 * 4];
+            for px in row.chunks_exact_mut(4) {
+                px[0] = 0;
+                px[1] = 0;
+                px[2] = 0;
+                px[3] = 255;
+            }
+        }
+    }
+    rects.len()
 }
 
 /// The part of `src` (whose top-left pixel is at global `origin`) inside
@@ -1729,5 +1769,40 @@ mod tests {
             ((y_clamped + h_clamped) as f64) < right_compact.y + right_compact.h - 100.0,
             "clamped width 449 must not snap full right window (y={y_clamped}, h={h_clamped})"
         );
+    }
+
+    #[test]
+    fn redact_bgra_rects_and_tile_redacted_rects_mask_only_overlapping_password_pixels() {
+        let mut img = Bgra {
+            width: 10,
+            height: 8,
+            data: vec![200u8; 10 * 8 * 4],
+        };
+        // Origin at negative left monitor (-100, 50).
+        // Rect 1 overlaps local [2..5) x [1..4); Rect 2 is partially clipped at right edge;
+        // Rect 3 is completely outside; Rect 4 has non-positive size.
+        let global = [
+            [-98.0, 51.0, 3.0, 3.0],
+            [-92.0, 56.0, 10.0, 5.0],
+            [500.0, 500.0, 20.0, 20.0],
+            [-95.0, 52.0, 0.0, 4.0],
+        ];
+        let tile_rects = tile_redacted_rects([-100.0, 50.0], 10, 8, &global);
+        assert_eq!(
+            tile_rects,
+            vec![TilePixelRect::new(2, 1, 5, 4), TilePixelRect::new(8, 6, 10, 8)]
+        );
+        let masked = redact_bgra_rects(&mut img, [-100.0, 50.0], &global);
+        assert_eq!(masked, 2);
+
+        // Inside rect 1 -> opaque black.
+        assert_eq!(img.px(2, 1), &[0, 0, 0, 255]);
+        assert_eq!(img.px(4, 3), &[0, 0, 0, 255]);
+        // Just outside rect 1 -> untouched.
+        assert_eq!(img.px(1, 1), &[200, 200, 200, 200]);
+        assert_eq!(img.px(5, 3), &[200, 200, 200, 200]);
+        // Clipped bottom-right corner -> opaque black.
+        assert_eq!(img.px(9, 7), &[0, 0, 0, 255]);
+        assert_eq!(img.px(7, 7), &[200, 200, 200, 200]);
     }
 }

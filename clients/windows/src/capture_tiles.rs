@@ -31,21 +31,39 @@ impl CachedFrame {
         &mut self,
         origin: [f64; 2],
         region: [f64; 4],
+        redacted_global: &[[f64; 4]],
         cpu: Option<&mut CpuTileDiffer>,
     ) -> Result<(Bgra, Arc<TileDiffSummary>), String> {
-        let image = frame::crop(&self.image, origin, region)?;
+        let mut image = frame::crop(&self.image, origin, region)?;
+        let tile_redacted =
+            frame::tile_redacted_rects([region[0], region[1]], image.width, image.height, redacted_global);
+        if !tile_redacted.is_empty() {
+            frame::redact_bgra_rects(&mut image, [region[0], region[1]], redacted_global);
+        }
         // Reducing an already-polled CPU image must not stage a new local
-        // baseline. Only an exact full view can reuse the texture's grid.
+        // baseline. Only an exact unredacted full view can reuse the texture's grid.
         let full = (image.width, image.height) == (self.image.width, self.image.height);
         let grid = if let Some(cpu) = cpu {
-            cpu.evaluate(&image.data, image.width, image.height, &[], None)
-        } else if full && let Some(grid) = &self.grid {
+            cpu.evaluate(&image.data, image.width, image.height, &tile_redacted, None)
+        } else if full
+            && tile_redacted.is_empty()
+            && let Some(grid) = &self.grid
+        {
             return Ok((image, Arc::clone(grid)));
         } else {
-            compute_cpu_tile_diff(&image.data, image.width, image.height, &[], None, None, None, None)
+            compute_cpu_tile_diff(
+                &image.data,
+                image.width,
+                image.height,
+                &tile_redacted,
+                None,
+                None,
+                None,
+                None,
+            )
         };
         let grid = Arc::new(grid);
-        if full {
+        if full && tile_redacted.is_empty() {
             self.grid = Some(Arc::clone(&grid));
         }
         Ok((image, grid))
@@ -138,7 +156,7 @@ mod tests {
             let mut cached = CachedFrame::new(flat(value), None, None);
             let region = [0.0, 0.0, 64.0, 64.0];
             let local = (value == 20).then_some(&mut cpu);
-            let (image, grid) = cached.monitor_view([0.0, 0.0], region, local).unwrap();
+            let (image, grid) = cached.monitor_view([0.0, 0.0], region, &[], local).unwrap();
             assert_eq!(image, flat(value));
             assert_eq!(cached.captured_at, None);
             assert_eq!(grid.rgb, vec![value; 3072]);
@@ -146,7 +164,7 @@ mod tests {
             sent.commit();
             cpu.commit();
 
-            let (_, repeat) = cached.monitor_view([0.0, 0.0], region, None).unwrap();
+            let (_, repeat) = cached.monitor_view([0.0, 0.0], region, &[], None).unwrap();
             assert!(Arc::ptr_eq(&grid, &repeat));
             let heartbeat = stage(&mut sent, repeat);
             assert_eq!((heartbeat.rgb_change_ratio, heartbeat.changed_rect), (0.0, None));
@@ -163,13 +181,26 @@ mod tests {
         let gpu = sample(&mut CpuTileDiffer::new(), &image);
         let mut cached = CachedFrame::new(image, None, Some(gpu));
         let full = [0.0, 0.0, 64.0, 64.0];
-        let (_, first) = cached.monitor_view([0.0, 0.0], full, None).unwrap();
+        let (_, first) = cached.monitor_view([0.0, 0.0], full, &[], None).unwrap();
         assert!(first.rgb[0] > 0);
-        let (crop, reduced) = cached.monitor_view([0.0, 0.0], [1.0, 0.0, 63.0, 64.0], None).unwrap();
+        let (crop, reduced) = cached
+            .monitor_view([0.0, 0.0], [1.0, 0.0, 63.0, 64.0], &[], None)
+            .unwrap();
         assert_eq!(crop, Bgra::black(63, 64));
         assert_eq!(reduced.rgb, vec![0; 3072]);
-        let (_, last) = cached.monitor_view([0.0, 0.0], full, None).unwrap();
+        let (_, last) = cached.monitor_view([0.0, 0.0], full, &[], None).unwrap();
         assert!(Arc::ptr_eq(&first, &last));
+    }
+
+    #[test]
+    fn redacted_monitor_view_blacks_out_pixels_and_bypasses_unredacted_cached_grid() {
+        let image = flat(220);
+        let gpu = sample(&mut CpuTileDiffer::new(), &image);
+        let mut cached = CachedFrame::new(image, None, Some(gpu));
+        let full = [0.0, 0.0, 64.0, 64.0];
+        let (masked, grid) = cached.monitor_view([0.0, 0.0], full, &[full], None).unwrap();
+        assert_eq!(masked, Bgra::black(64, 64));
+        assert_eq!(grid.rgb, vec![0; 3072]);
     }
 
     #[test]

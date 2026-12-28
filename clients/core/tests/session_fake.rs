@@ -2336,3 +2336,140 @@ fn final_review_gate_vetoes_stale_epoch_and_annotations_and_respects_confirm_ris
     c.pump(std::time::Duration::from_millis(50)).unwrap();
     assert_eq!(*drawn.borrow(), vec!["rect".to_string()]);
 }
+
+#[test]
+fn fullscreen_drive_syncs_real_pointer_in_client_state_and_audio_end() {
+    let (mut c, mut brain, h) = session(Mode::Drive, false);
+    *h.pointer.borrow_mut() = Some(Point { x: 420.0, y: 315.0 });
+    assert!(c.capture_once().unwrap());
+    brain.expect("media");
+    brain.expect("media.frame.meta");
+    let st = brain.expect("client.state");
+    assert_eq!(st["pointer"], json!({"x": 420.0, "y": 315.0}));
+    assert_eq!(st["frontmost_app"], Value::Null);
+
+    // Unchanged pointer within 1 s does not spam duplicate client.state.
+    c.sync_state().unwrap();
+    assert!(brain.idle());
+
+    // Moving the pointer immediately publishes the updated coordinate.
+    *h.pointer.borrow_mut() = Some(Point { x: 640.0, y: 500.0 });
+    c.sync_state().unwrap();
+    let st2 = brain.expect("client.state");
+    assert_eq!(st2["pointer"], json!({"x": 640.0, "y": 500.0}));
+
+    // Voice transcript end also carries the live pointer for "click here" references.
+    c.request_transcript("sensevoice:small".into()).unwrap();
+    let audio_end = brain.expect("input.audio.end");
+    assert_eq!(audio_end["pointer"], json!({"x": 640.0, "y": 500.0}));
+}
+
+#[test]
+fn draw_visible_capability_matches_overlay_visibility_and_scope() {
+    struct DrawCapOverlay;
+    impl freefall_client_core::backend::Overlay for DrawCapOverlay {
+        fn supports_draw(&self) -> bool {
+            true
+        }
+        fn supports_norm1000(&self) -> bool {
+            true
+        }
+        fn draw(&mut self, _ink: &InkDraw, _region: [f64; 4], _frame: Option<[u32; 2]>) {}
+        fn clear(&mut self) {}
+    }
+
+    let make = |private: bool, draw_visible: bool| -> Vec<String> {
+        let (a, b) = mem_pair();
+        let (mut back, _) = fakes::backends(private.then_some(APP));
+        back.overlay = Some(Box::new(DrawCapOverlay));
+        let mut cfg = ClientConfig::new("stardive-windows/0.2");
+        cfg.mode = Mode::Drive;
+        cfg.draw_visible = draw_visible;
+        cfg.scope = if private {
+            CaptureScope::Private {
+                display: 1,
+                binding: APP,
+                name: "FixtureApp".into(),
+            }
+        } else {
+            CaptureScope::FullScreen { display: 1 }
+        };
+        let mut c = Client::new(cfg, a, back);
+        let mut brain = Brain(b);
+        brain.say("session.created", json!({"session": "s_1", "brain": "test"}));
+        c.start(T).unwrap();
+        let created = brain.expect("session.create");
+        created["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect()
+    };
+
+    assert!(make(false, true).iter().any(|c| c == "draw.visible"));
+    assert!(!make(false, false).iter().any(|c| c == "draw.visible"));
+    assert!(!make(true, true).iter().any(|c| c == "draw.visible"));
+}
+
+#[test]
+fn element_table_propagates_help_ancestor_and_layer() {
+    use freefall_client_core::privacy::{AxNode, element_table};
+
+    let btn = AxNode {
+        role: "button".into(),
+        title: Some("Save".into()),
+        help: Some("Save current file".into()),
+        enabled: true,
+        owner: Some(APP),
+        rect: [40, 50, 80, 30],
+        ..Default::default()
+    };
+    let menu_item = AxNode {
+        role: "menuitem".into(),
+        title: Some("Export PDF".into()),
+        enabled: true,
+        owner: Some(APP),
+        rect: [100, 120, 120, 24],
+        ..Default::default()
+    };
+    let menu = AxNode {
+        role: "group".into(),
+        title: Some("File Menu".into()),
+        layer: Some("menu".into()),
+        enabled: true,
+        owner: Some(APP),
+        rect: [90, 100, 160, 80],
+        children: vec![menu_item],
+        ..Default::default()
+    };
+    let toolbar = AxNode {
+        role: "group".into(),
+        title: Some("Main Toolbar".into()),
+        enabled: true,
+        owner: Some(APP),
+        rect: [0, 0, 400, 80],
+        children: vec![btn],
+        ..Default::default()
+    };
+    let root = AxNode {
+        role: "window".into(),
+        title: Some("Editor".into()),
+        enabled: true,
+        owner: Some(APP),
+        rect: [0, 0, 400, 300],
+        children: vec![toolbar, menu],
+        ..Default::default()
+    };
+
+    let (table, _) = element_table(&[root], APP, [400, 300]);
+    let save = table.iter().find(|e| e.title.as_deref() == Some("Save")).unwrap();
+    assert_eq!(save.help.as_deref(), Some("Save current file"));
+    assert_eq!(save.ancestor.as_deref(), Some("Main Toolbar"));
+    assert_eq!(save.layer, None);
+
+    let export = table.iter().find(|e| e.title.as_deref() == Some("Export PDF")).unwrap();
+    assert_eq!(export.layer.as_deref(), Some("menu"));
+    assert_eq!(export.ancestor.as_deref(), Some("File Menu"));
+}

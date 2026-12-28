@@ -143,7 +143,6 @@ fn ensure_foreground_bounded(hwnd: isize, binding: TargetBinding) {
     if probe::frontmost() == Some(binding) {
         return;
     }
-    freefall_client_core::timing::mark("private_prefocus_begin");
     let h = probe::hwnd(hwnd);
     // SAFETY: verified target HWND; requested only for explicit Drive mode.
     unsafe {
@@ -155,12 +154,10 @@ fn ensure_foreground_bounded(hwnd: isize, binding: TargetBinding) {
     let deadline = Instant::now() + Duration::from_millis(300);
     while Instant::now() < deadline {
         if probe::frontmost() == Some(binding) {
-            freefall_client_core::timing::mark("private_prefocus_done");
             return;
         }
         std::thread::sleep(Duration::from_millis(15));
     }
-    freefall_client_core::timing::mark("private_prefocus_unconfirmed");
 }
 
 fn is_hidden_main_window(w: &winlist::RawWindow) -> bool {
@@ -343,18 +340,14 @@ pub fn prepare_target(name: &str, expected: Option<TargetBinding>, background: b
         {
             return Err("selected application changed".into());
         }
-        if found.iconic {
-            freefall_client_core::timing::mark("private_restore_begin");
-            if !restore_window_non_blocking(found.hwnd, found.binding, background) {
-                return Err(winlist::format_no_target(
-                    &probe::raw_windows(),
-                    name,
-                    &probe::memo_start_time(),
-                    &probe::image_path,
-                    &probe::title,
-                ));
-            }
-            freefall_client_core::timing::mark("private_restore_done");
+        if found.iconic && !restore_window_non_blocking(found.hwnd, found.binding, background) {
+            return Err(winlist::format_no_target(
+                &probe::raw_windows(),
+                name,
+                &probe::memo_start_time(),
+                &probe::image_path,
+                &probe::title,
+            ));
         }
         if !background {
             ensure_foreground_bounded(found.hwnd, found.binding);
@@ -403,7 +396,6 @@ pub fn prepare_target(name: &str, expected: Option<TargetBinding>, background: b
             .map(|(b, h, _, _)| (*b, *h))
             .collect();
         if let [(binding, hwnd)] = hidden_hits.as_slice() {
-            freefall_client_core::timing::mark("private_tray_show_begin");
             let h = probe::hwnd(*hwnd);
             let cmd = if background { SW_SHOWNOACTIVATE } else { SW_SHOW };
             // SAFETY: unique verified hidden main window of the target instance.
@@ -418,7 +410,6 @@ pub fn prepare_target(name: &str, expected: Option<TargetBinding>, background: b
                 }
                 let ready = unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() } && has_positive_bounds(h);
                 if ready {
-                    freefall_client_core::timing::mark("private_tray_show_done");
                     return Ok(*binding);
                 }
                 std::thread::sleep(Duration::from_millis(15));
@@ -443,7 +434,6 @@ pub fn prepare_target(name: &str, expected: Option<TargetBinding>, background: b
             }),
         };
         if allowed && wake_single_instance_catalog(&resolved) {
-            freefall_client_core::timing::mark("private_catalog_wake_begin");
             let deadline = Instant::now() + Duration::from_millis(3500);
             while Instant::now() < deadline {
                 let latest = probe::raw_windows();
@@ -453,7 +443,6 @@ pub fn prepare_target(name: &str, expected: Option<TargetBinding>, background: b
                         if found.iconic {
                             let _ = restore_window_non_blocking(found.hwnd, found.binding, background);
                         }
-                        freefall_client_core::timing::mark("private_catalog_wake_done");
                         return Ok(found.binding);
                     }
                 }
@@ -495,7 +484,19 @@ pub fn backends_with_overlay(
     shared_overlay: Option<overlay::NativeOverlayService>,
     display_key: Option<&str>,
 ) -> Result<Backends, String> {
-    let capture = capture::WinCapture::new_with_display(target, display_key)?;
+    backends_with_displays(target, background, shared_overlay, display_key, &[])
+}
+
+/// Like [`backends_with_overlay`], additionally binding optional read-only linked
+/// reference displays (`#702`) alongside the interactive foreground display.
+pub fn backends_with_displays(
+    target: Option<TargetBinding>,
+    background: bool,
+    shared_overlay: Option<overlay::NativeOverlayService>,
+    display_key: Option<&str>,
+    reference_displays: &[String],
+) -> Result<Backends, String> {
+    let capture = capture::WinCapture::new_with_displays(target, display_key, reference_displays)?;
     let exclude_capture = std::env::var("STARDIVE_OVERLAY_VISIBLE").as_deref() != Ok("1");
     let win_overlay = match shared_overlay {
         Some(service) => overlay::WinOverlay::from_service(service),

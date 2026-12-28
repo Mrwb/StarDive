@@ -89,6 +89,14 @@ struct VideoPacket {
     meta: Option<String>,
 }
 
+enum VideoItem {
+    Frame(VideoPacket),
+    Segments {
+        key: (u32, u32),
+        packets: VecDeque<Vec<u8>>,
+    },
+}
+
 struct Emergency {
     run: RunInterrupt,
     notice: Box<dyn FnOnce() -> String + Send>,
@@ -97,7 +105,7 @@ struct Emergency {
 struct OutboundState {
     control: VecDeque<ControlFrame>,
     audio: VecDeque<Vec<u8>>,
-    video: VecDeque<VideoPacket>,
+    video: VecDeque<VideoItem>,
     emergency: Option<Emergency>,
     aborted: bool,
     incoming_ready: bool,
@@ -315,11 +323,12 @@ impl PrioritizedSender {
     }
 
     /// Enqueue a raw binary frame, automatically routing `ScreenFrame` (kind 1)
-    /// to the bounded video queue and `AudioIn` (kind 2) to the bounded audio
-    /// queue. Any other binary kind routes via the control queue.
+    /// and `DisplaySegment` (kind 4) to the bounded video queue (gated by
+    /// `allow_video()`) and `AudioIn` (kind 2) to the bounded audio queue.
     pub fn send_binary(&self, bytes: Vec<u8>) -> Result<(), String> {
         match bytes.first().copied().and_then(MediaKind::from_byte) {
             Some(MediaKind::ScreenFrame) => self.send_video_binary(bytes),
+            Some(MediaKind::DisplaySegment) => self.send_display_segment_binary(bytes),
             Some(MediaKind::AudioIn) => self.send_audio_binary(bytes),
             _ => {
                 let mut guard = self
@@ -399,10 +408,47 @@ impl PrioritizedSender {
             guard.video.pop_front();
             self.shared.metrics.dropped_video.fetch_add(1, Ordering::Relaxed);
         }
-        guard.video.push_back(VideoPacket {
+        guard.video.push_back(VideoItem::Frame(VideoPacket {
             binary: bytes,
             meta: None,
-        });
+        }));
+        self.shared.wake.notify_all();
+        Ok(())
+    }
+
+    /// Enqueue one `MediaKind::DisplaySegment` (kind 4) chunk into the bounded
+    /// video lane, grouping chunks of the same `(source_id, frame_seq)` into a
+    /// single logical frame so backpressure drops whole stale frames cleanly
+    /// and `DesktopGuard::Hold` withholds segments just like `ScreenFrame`.
+    pub fn send_display_segment_binary(&self, bytes: Vec<u8>) -> Result<(), String> {
+        let key = if bytes.len() >= 17 {
+            let frame_seq = u32::from_be_bytes(bytes[9..13].try_into().unwrap());
+            let source_id = u32::from_be_bytes(bytes[13..17].try_into().unwrap());
+            (source_id, frame_seq)
+        } else {
+            (0, 0)
+        };
+        let mut guard = self
+            .shared
+            .state
+            .lock()
+            .map_err(|_| "transport state poisoned".to_string())?;
+        guard.check_writable()?;
+        if let Some(VideoItem::Segments { key: back_key, packets }) = guard.video.back_mut()
+            && *back_key == key
+        {
+            packets.push_back(bytes);
+            self.shared.wake.notify_all();
+            return Ok(());
+        }
+        let cap = self.shared.cfg.max_in_flight_video;
+        while guard.video.len() >= cap {
+            guard.video.pop_front();
+            self.shared.metrics.dropped_video.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut packets = VecDeque::with_capacity(8);
+        packets.push_back(bytes);
+        guard.video.push_back(VideoItem::Segments { key, packets });
         self.shared.wake.notify_all();
         Ok(())
     }
@@ -417,7 +463,7 @@ impl PrioritizedSender {
             .lock()
             .map_err(|_| "transport state poisoned".to_string())?;
         guard.check_writable()?;
-        if let Some(last) = guard.video.back_mut()
+        if let Some(VideoItem::Frame(last)) = guard.video.back_mut()
             && last.meta.is_none()
         {
             last.meta = Some(text);
@@ -697,6 +743,7 @@ enum NextWork {
     Control(ControlFrame),
     Audio(Vec<u8>),
     Video(VideoPacket),
+    VideoSegment((u32, u32), Vec<u8>),
     PollInbound,
     Closed,
 }
@@ -773,8 +820,24 @@ fn run_io_loop<B: IoBackend>(mut backend: B, shared: Arc<Shared>, incoming_tx: S
                 NextWork::Control(ctrl)
             } else if let Some(audio) = guard.audio.pop_front() {
                 NextWork::Audio(audio)
-            } else if let Some(video) = guard.video.pop_front() {
-                NextWork::Video(video)
+            } else if let Some(front) = guard.video.front_mut() {
+                match front {
+                    VideoItem::Frame(_) => match guard.video.pop_front() {
+                        Some(VideoItem::Frame(video)) => NextWork::Video(video),
+                        _ => unreachable!(),
+                    },
+                    VideoItem::Segments { key, packets } => {
+                        let seg_key = *key;
+                        let seg = packets.pop_front();
+                        if packets.is_empty() {
+                            guard.video.pop_front();
+                        }
+                        match seg {
+                            Some(bytes) => NextWork::VideoSegment(seg_key, bytes),
+                            None => NextWork::PollInbound,
+                        }
+                    }
+                }
             } else if guard.incoming_ready {
                 guard.incoming_ready = false;
                 NextWork::PollInbound
@@ -813,6 +876,24 @@ fn run_io_loop<B: IoBackend>(mut backend: B, shared: Arc<Shared>, incoming_tx: S
             }
             NextWork::Audio(_) if !shared.allow_audio() => continue,
             NextWork::Video(_) if !shared.allow_video() => continue,
+            NextWork::VideoSegment(seg_key, _) if !shared.allow_video() => {
+                if let Ok(mut guard) = shared.state.lock()
+                    && let Some(VideoItem::Segments { key, .. }) = guard.video.front()
+                    && *key == seg_key
+                {
+                    guard.video.pop_front();
+                }
+                continue;
+            }
+            NextWork::VideoSegment(_, bytes) => match backend.send_binary(bytes) {
+                Ok(()) => {
+                    shared.metrics.sent_video.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(err) => {
+                    shared.fail(err, &incoming_tx);
+                    return;
+                }
+            },
             NextWork::Audio(bytes) => match backend.send_binary(bytes) {
                 Ok(()) => {
                     shared.metrics.sent_audio.fetch_add(1, Ordering::Relaxed);
@@ -1307,5 +1388,47 @@ mod tests {
         tx.send_video_binary(b"late-video".to_vec()).unwrap();
         assert!(peer.recv(Duration::from_millis(50)).unwrap().is_none());
         assert!(tx.is_closed());
+    }
+
+    #[test]
+    fn display_segments_route_through_bounded_video_lane_and_respect_hold_video() {
+        use crate::transport::mem_pair;
+        use std::sync::atomic::AtomicU8;
+        let mode = Arc::new(AtomicU8::new(1)); // HoldVideo
+        let probe = Arc::clone(&mode);
+
+        let (client, mut peer) = mem_pair();
+        let mut transport = PrioritizedTransport::from_transport(client, BackpressureConfig::default());
+        transport.set_media_guard_verdict(move || match probe.load(Ordering::Acquire) {
+            0 => MediaGuardVerdict::Allow,
+            _ => MediaGuardVerdict::HoldVideo,
+        });
+        let held_segs =
+            media::encode_display_segments(2, 3, 1, 1, 0.1, 1280, 720, 1.0, 0.1, &vec![0xAB; 60_000]).unwrap();
+        assert!(held_segs.len() >= 2, "expected multi-segment display frame");
+        // While HoldVideo is active, DisplaySegment packets are withheld rather than pushed
+        // onto the unbounded control lane.
+        for seg in held_segs {
+            transport.send_binary(seg).unwrap();
+        }
+        transport.send_text(r#"{"type":"ping"}"#.into()).unwrap();
+        let msg = peer.recv(Duration::from_secs(2)).unwrap();
+        assert!(matches!(msg, Some(Incoming::Text(ref t)) if t.contains("ping")));
+        assert!(peer.recv(Duration::from_millis(50)).unwrap().is_none());
+
+        // Switching to Allow delivers subsequent DisplaySegments in order.
+        mode.store(0, Ordering::Release);
+        let ok_segs =
+            media::encode_display_segments(2, 3, 2, 2, 0.2, 1280, 720, 1.0, 0.2, &vec![0xCD; 60_000]).unwrap();
+        assert!(ok_segs.len() >= 2);
+        for seg in &ok_segs {
+            transport.send_binary(seg.clone()).unwrap();
+        }
+        for expected in ok_segs {
+            assert_eq!(
+                peer.recv(Duration::from_secs(2)).unwrap(),
+                Some(Incoming::Binary(expected))
+            );
+        }
     }
 }
