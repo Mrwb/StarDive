@@ -35,13 +35,14 @@ _PAGE_VISIT_LIMIT = 64
 _VISIT_QUANTIZATION = bytes(b >> 2 for b in range(256))
 
 _CLICK_VERBS = frozenset({"click", "double_click", "right_click"})
-_INTERNAL_VERBS = frozenset({"note", "task"})
+_INTERNAL_VERBS = frozenset({"note", "task", "vfs_patch"})
 _PURE_OBSERVE_VERBS = frozenset({"inspect", "load_history"})
 
 DEFAULT_STALL_LIMIT = 5.0
 DEFAULT_WATCHDOG_THRESHOLD = 3.0
 DEFAULT_MAX_PRODUCTIVE_SCROLLS = 12
 DEFAULT_MAX_CONSECUTIVE_OBS = 2
+DEFAULT_MAX_CONSECUTIVE_VFS_WRITES = 3
 DEFAULT_MAX_REVISITS_WITHOUT_ARTIFACT = 3
 
 
@@ -62,6 +63,7 @@ class ClickZoneState:
     anchor_luma: bytes | None = None
     anchor_hash: str = ""
     prompted: bool = False
+    first_hit_charged: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -509,6 +511,7 @@ class TaskProgress:
         after_rgb: bytes | None = None,
         page_key: tuple[str, str] | None = None,
         novel_note_written: bool = False,
+        vfs_write_committed: bool = False,
         verified_write: bool = False,
         verified_pixel_change: bool = False,
         click_points: Sequence[tuple[int, int]] = (),
@@ -527,7 +530,10 @@ class TaskProgress:
         replan = (
             not had_failure
             and bool(statuses)
-            and all(s in ("stale_target", "stale_context") or s.startswith("skipped_roi_mutated(") for s in statuses)
+            and all(
+                s in ("stale_target", "stale_context", "skipped_roi_mutated") or s.startswith("skipped_roi_mutated(")
+                for s in statuses
+            )
         )
         if replan or is_pure_observe or (norm_verbs and all(v in _PURE_OBSERVE_VERBS for v in norm_verbs)):
             self.observe_steps += 1
@@ -547,8 +553,13 @@ class TaskProgress:
         self.action_steps += 1
         self.consecutive_obs = 0
 
-        # Case 1: Pure internal step (`note` / `task` only, no external desktop action).
+        # Case 1: Pure internal step (`note` / `task` / `vfs_patch` only, no external desktop action).
         if norm_verbs and all(v in _INTERNAL_VERBS for v in norm_verbs):
+            if vfs_write_committed and self.consecutive_internal < DEFAULT_MAX_CONSECUTIVE_VFS_WRITES:
+                self.consecutive_internal += 1
+                self.stall_score = 0.0
+                self.stall_reason = ""
+                return self._finalize_verdict(progressed=True, stall_delta=0.0, is_cycle=False, is_observe_only=False)
             if novel_note_written and self.consecutive_internal == 0 and self.had_external_since_note:
                 self.consecutive_internal = 1
                 self.had_external_since_note = False
@@ -651,8 +662,16 @@ class TaskProgress:
                 self.stall_reason = "scroll_no_progress"
             elif no_progress and zone is not None and zone.hits >= 2:
                 # observe_click already requested a full-screen inspection for this button.
+                # Refund only hit #1's +1.0 from this same zone on hit #2 (preserving any
+                # unrelated prior stall debt), and resume charging once hits exceed a
+                # legitimate multi-click sequence so dead buttons cannot spin forever.
                 self.stall_reason = "same_zone_click"
-                self.stall_score = 0.0
+                if zone.hits == 2:
+                    self.stall_score = max(0.0, self.stall_score - zone.first_hit_charged)
+                    zone.first_hit_charged = 0.0
+                elif zone.hits >= 12:
+                    stall_delta = 1.0
+                    self.stall_score += stall_delta
             elif (
                 no_progress
                 and background_animation
@@ -665,6 +684,8 @@ class TaskProgress:
                 stall_delta = 1.0
                 self.stall_score += stall_delta
                 self.stall_reason = "no_progress"
+                if zone is not None and zone.hits == 1:
+                    zone.first_hit_charged = stall_delta
             else:
                 if small_local_change and self._record_small_click_and_check_cycle(click_points):
                     stall_delta = 2.0
@@ -865,6 +886,7 @@ class TaskProgress:
                 # region is live; reset its streak instead of escalating to same-zone stall.
                 zone.hits = 1
                 zone.failed_hits = 0
+                zone.first_hit_charged = 0.0
                 zone.last_reason = receipt or ""
                 zone.anchor_jpeg = anchor_jpeg
                 zone.anchor_hash = hashlib.sha256(frame_jpeg).hexdigest()[:16]
