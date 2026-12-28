@@ -66,8 +66,7 @@ struct SettingsView: View {
     @ViewState var installStatus: AppInstallGuard.InstallStatus = .ok
     @ViewState var runningConflict: AppInstallGuard.RunningConflict = .none
     @ViewState var reportNote: String?
-    @ViewState var noteApp = ""
-    @ViewState var noteText = ""
+    @ViewState var newNote = AppNoteDraft()
     @ViewState var noteEdit = AppNoteEdit()
     @ViewState var pendingNoteRemoval: AppNoteRemoval?
     @ViewState var keyDraft = KeychainDraft()

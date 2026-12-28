@@ -70,6 +70,18 @@ final class AppNotesModel: ObservableObject {
     }
 }
 
+/// Keep any input made while the brain saves the previous note, even if
+/// the user switches back to the same app or retypes the same text.
+struct AppNoteDraft {
+    var app = "" { didSet { if app != oldValue { revision &+= 1 } } }
+    var text = "" { didSet { if text != oldValue { revision &+= 1 } } }
+    private(set) var revision: UInt = 0
+
+    mutating func didAdd(revision submitted: UInt, success: Bool) {
+        if success && revision == submitted { text = "" }
+    }
+}
+
 /// The draft stays on this Mac. Never reuse its index for a different list of notes.
 struct AppNoteEdit {
     var app: String?

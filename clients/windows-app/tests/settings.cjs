@@ -3,6 +3,11 @@ const {chromium}=require("playwright");
 const fs=require("node:fs"),path=require("node:path"),assert=require("node:assert/strict");
 const evidence=path.resolve(process.argv[2]);
 const assets=path.resolve(__dirname,"../ui");
+const windows=JSON.parse(fs.readFileSync(path.resolve(__dirname,"../src-tauri/tauri.conf.json"),"utf8")).app.windows;
+const main=windows.find(w=>w.label==="main");
+assert.deepEqual([main.title,main.width,main.height],["StarDive",862,622]);
+for(const flag of ["decorations","minimizable","maximizable","closable","resizable"])assert.equal(main[flag],true);
+for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,false);
 async function checkInlineComposition(page,selector){
   const field=page.locator(selector);
   await field.fill("未选定的拼音 zhong");
@@ -14,6 +19,20 @@ async function checkInlineComposition(page,selector){
   });
   assert.deepEqual(state,{allowed:[true,true,true],standalone:true,kept:true,calls:[]});
   assert.equal(await field.inputValue(),"未选定的拼音 zhong");
+}
+async function saveInlineEdit(page,selector,op){
+  const field=page.locator(selector);
+  const before=await page.evaluate(op=>{
+    window.holdInlineEdit=op;
+    return calls.filter(x=>x===op).length;
+  },op);
+  await field.press("Enter");
+  await page.waitForFunction(()=>typeof window.finishInlineEdit==="function");
+  assert.equal(await field.isDisabled(),true);
+  await field.dispatchEvent("keydown",{key:"Enter",repeat:true});
+  assert.equal(await page.evaluate(op=>calls.filter(x=>x===op).length,op),before+1);
+  await page.evaluate(()=>{window.finishInlineEdit();delete window.finishInlineEdit;});
+  await field.waitFor({state:"detached"});
 }
 (async()=>{
  const browser=await chromium.launch({channel:process.platform==="win32"?"msedge":"chrome",headless:true});
@@ -76,6 +95,14 @@ async function checkInlineComposition(page,selector){
         if(req.action==="remove")window.savedSpeaker=false;
         return {saved:window.savedSpeaker??true};
       }
+      if(req.op==="mic_profile"){
+        const profiles=window.profiles??={};
+        const data=profiles[req.micProfile]??={sensitivity_mode:"auto",calibrated:false};
+        if(req.action==="set-mode")data.sensitivity_mode=req.mode;
+        if(req.action==="delete")Object.assign(data,{sensitivity_mode:"auto",calibrated:false});
+        if(req.action==="calibrate")Object.assign(data,{calibrated:true,snr_db:16.4});
+        return {...data};
+      }
       if(req.op==="voice_profile"){
         const state=window.owner??={enrolled:false,enabled:false,broken:false,migrated:false};
         if(req.action==="prepare"){
@@ -95,6 +122,10 @@ async function checkInlineComposition(page,selector){
         return {...state,modelReady:window.modelReady};
       }
       if(window.denyStorage&&["memory","history"].includes(req.op))throw Error("没有权限访问");
+      if(window.holdInlineEdit&&req.op===window.holdInlineEdit){
+        delete window.holdInlineEdit;
+        await new Promise(resolve=>{window.finishInlineEdit=resolve;});
+      }
       if(req.op==="memory"){
         const m=window.memory??={enabled:true,tasks:["测试任务"],preferences:[]};
         if(req.action==="toggle")m.enabled=req.enabled;
@@ -379,10 +410,20 @@ async function checkInlineComposition(page,selector){
   assert.equal(await page.isVisible("#login"),true);
   // Official edition hides local ASR, speech mode/language pickers, and local TTS output.
   await page.click("#tabs button:last-child");
+  await page.waitForSelector('#micMode [data-mode="auto"][aria-pressed="true"]');
+  await page.click('#micMode [data-mode="nearfield"]');
+  await page.waitForSelector('#micMode [data-mode="nearfield"][aria-pressed="true"]');
   await page.selectOption("#micDevice","test-a");
+  await page.waitForSelector('#micMode [data-mode="auto"][aria-pressed="true"]');
+  await page.waitForSelector("#micCalibrate:enabled");
+  assert.equal(await page.locator("#micCalibrate").evaluate(b=>getComputedStyle(b).color!==getComputedStyle(b).backgroundColor),true);
+  assert.equal(await page.evaluate(()=>micRequests),0);
   assert.equal(await page.locator("#micDevice option").count(),2);
   assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).micDevice),"test-a");
   await page.selectOption("#micDevice","");
+  await page.waitForSelector('#micMode [data-mode="nearfield"][aria-pressed="true"]');
+  await page.click('#micMode [data-mode="auto"]');
+  await page.waitForSelector('#micMode [data-mode="auto"][aria-pressed="true"]');
   assert.equal(await page.isVisible("#speechService"),false);
   assert.equal(await page.isVisible("#speechModeRow"),false);
   assert.equal(await page.isVisible("#localAsr"),false);
@@ -390,12 +431,27 @@ async function checkInlineComposition(page,selector){
   assert.equal(await page.isVisible("#voiceOutputSection"),false);
   assert.equal(await page.evaluate(()=>calls.includes("asr_model")),false);
   await snap("voice-official");
-  assert.match(await page.innerText("#speechHint"),/按句/);
+  // Cancelling while access is pending must also release a late microphone track.
+  await page.evaluate(()=>{
+    window.oldMic=navigator.mediaDevices.getUserMedia;
+    navigator.mediaDevices.getUserMedia=()=>new Promise(resolve=>window.resolveCalMic=resolve);
+  });
+  await page.click("#micCalibrate");
+  await page.waitForFunction(()=>!!window.resolveCalMic);
+  await page.click("#micCancel");
+  await page.evaluate(()=>{
+    resolveCalMic({getTracks:()=>[{stop(){window.calStopped=true;}}]});
+    navigator.mediaDevices.getUserMedia=oldMic;
+  });
+  await page.waitForFunction(()=>window.calStopped);
+  assert.equal(await page.isEnabled("#micDevice"),true);
+  assert.equal(await page.isVisible("#micCancel"),false);
+  assert.match(await page.innerText("#liveKind"),/按句/);
   await page.evaluate(()=>window.account={signed:true,name:"示例账号",credits:123,debt:0,realtime:true});
   await page.click("#tabs button:first-child");
   await page.click("#whoami");
   await page.click("#tabs button:last-child");
-  assert.match(await page.innerText("#speechHint"),/实时音视频/);
+  assert.match(await page.innerText("#liveKind"),/实时音视频/);
   assert.match(await page.innerText("#liveDisclosure"),/按时长计费/);
   await snap("voice-hosted");
   await page.evaluate(()=>window.account.qwenRealtime=true);
@@ -429,6 +485,15 @@ async function checkInlineComposition(page,selector){
   await page.selectOption("#speaker","session");
   assert.match(await page.innerText("#speakerHint"),/通话结束即清除/);
   await snap("speaker-session");
+  await page.evaluate(()=>{window.modelReady=false;window.finishModel=null;});
+  await page.click("#tabs button:first-child");
+  await page.click("#tabs button:last-child");
+  await page.click("#sessionModel",{timeout:4000});
+  await page.waitForFunction(()=>!!window.finishModel);
+  await page.evaluate(()=>window.finishModel());
+  await page.waitForSelector("#sessionModel",{state:"hidden"});
+  assert.equal(await page.evaluate(()=>owner.enrolled),false);
+  assert.equal(await page.inputValue("#speaker"),"session");
   assert.equal(await page.isVisible("#personalVoice"),true);
   assert.equal(await page.locator("#speakerSetup").count(),0);
   await page.selectOption("#speaker","saved");
@@ -453,6 +518,7 @@ async function checkInlineComposition(page,selector){
     };
   });
   assert.equal(await page.isVisible("#personalVoice"),true);
+  await page.click("#personalVoice summary");
   await page.click("#voiceRecord");
   await page.waitForSelector("#voiceWizardModal[open]");
   await page.click("#vwStart");
@@ -470,7 +536,7 @@ async function checkInlineComposition(page,selector){
   await page.click("#vwStart");
   assert.equal(await page.isChecked("#ownerOnly"),true);
   assert.equal(await page.inputValue("#speaker"),"saved");
-  assert.equal(await page.evaluate(()=>Number(sessionStorage.prepareCount)),2,"no new download after the initial failure and retry");
+  assert.equal(await page.evaluate(()=>Number(sessionStorage.prepareCount)),3,"saved enrollment reuses the model downloaded for session lock");
   await snap("voice-profile");
   await page.click("#voiceRecord");
   await page.click("#vwCancel");
@@ -572,8 +638,15 @@ async function checkInlineComposition(page,selector){
   assert.deepEqual(await page.evaluate(()=>window.shortcutCalls),["LeftShift+Z"]);
   assert.equal(await page.innerText("#voiceShortcutCap"),"左 Shift + Z");
   await page.setViewportSize({width:750,height:550});
+  assert.deepEqual(await page.locator("nav button").allTextContents(),["通用与快捷键","账号与语音","隐私与安全","关于"]);
+  await page.click("#sideFeedback");
+  assert.equal(await page.evaluate(()=>document.activeElement.id),"feedbackHeading");
+  assert.equal(await page.isVisible("#officialFeedbackCard"),true);
+  assert.equal(await page.isVisible("#open"),false);
   for(const i of [0,1,2,3]){
     await page.click('[data-page="'+i+'"]');
+    assert.equal(await page.isVisible("#stop"),i===0||i===2);
+    assert.equal(await page.locator('nav [aria-current="page"]').getAttribute("data-page"),String(i));
     const buttons=page.locator("#tabs button");
     for(let j=0;j<Math.max(1,await buttons.count());j++){
       if(await buttons.count())await buttons.nth(j).click();
@@ -603,7 +676,7 @@ async function checkInlineComposition(page,selector){
   await page.click('#memoryList button[aria-label="编辑这条偏好"]');
   await checkInlineComposition(page,"#memoryList .inlineEdit");
   await page.fill("#memoryList .inlineEdit","默认用简明中文回复");
-  await page.press("#memoryList .inlineEdit","Enter");
+  await saveInlineEdit(page,"#memoryList .inlineEdit","memory");
   assert.match(await page.innerText("#memoryList"),/默认用简明中文回复/);
   await page.click('#memoryList button[aria-label="删除这条偏好"]');
   assert.doesNotMatch(await page.innerText("#memoryList"),/默认用简明中文回复/);
@@ -723,7 +796,7 @@ async function checkInlineComposition(page,selector){
   await page.click('#noteList button[aria-label="编辑这条备注"]');
   await checkInlineComposition(page,"#noteList .inlineEdit");
   await page.fill("#noteList .inlineEdit","只在这个应用里改过一次");
-  await page.press("#noteList .inlineEdit","Enter");
+  await saveInlineEdit(page,"#noteList .inlineEdit","notes");
   assert.match(await page.innerText("#noteList"),/只在这个应用里改过一次/);
   const removeNote='#noteList button[aria-label="删除这条备注"]';
   await page.click('#noteList button[aria-label="编辑这条备注"]');
@@ -732,6 +805,7 @@ async function checkInlineComposition(page,selector){
   await page.press("#noteList .inlineEdit","Enter");
   assert.match(await page.innerText("#noteStatus"),/刷新会丢弃.*未保存的编辑/);
   assert.equal(await page.inputValue("#noteList .inlineEdit"),"未保存的草稿");
+  assert.equal(await page.isEditable("#noteList .inlineEdit"),true);
   assert.equal(await page.evaluate(()=>window.noteWrites.length),2);
   await page.click("#noteStatus button");
   assert.match(await page.innerText("#noteList"),/其他窗口的新内容/);
@@ -755,17 +829,33 @@ async function checkInlineComposition(page,selector){
   await page.click("#tabs button:last-child");
   assert.equal(await page.isVisible("#speechService"),true);
   assert.equal(await page.isVisible("#voiceOutputSection"),true);
-  const ossSpeechOptions=await page.locator("#speech option").evaluateAll(els=>els.map(e=>e.value));
-  assert.deepEqual(ossSpeechOptions,["local","whisper-local","raixis"]);
-  await page.selectOption("#speech","whisper-local");
-  assert.match(await page.innerText("#speechHint"),/127\.0\.0\.1:8178/);
+  assert.equal(await page.inputValue("#micDevice"),"");
+  assert.equal(await page.inputValue("#idlePause"),"5");
+  assert.equal(await page.inputValue("#speechLanguage"),"");
+  assert.equal(await page.isChecked("#voiceLocal"),false);
+  assert.equal(await page.isChecked("#read"),false);
+  assert.equal(await page.inputValue("#voiceName"),"");
+  assert.equal(await page.inputValue("#speech"),"sensevoice:small");
+  assert.equal(await page.isVisible("#gatewayVoice"),false);
+  await page.check("#voiceLocal");
+  assert.match(await page.innerText("#whisperHint"),/优先使用/);
+  await page.selectOption("#speech","");
+  assert.match(await page.innerText("#whisperHint"),/127\.0\.0\.1:8178/);
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage["prefs-oss"]).speech),"whisper-local");
   await page.selectOption("#speechLanguage","zh");
-  await page.selectOption("#speech","local");
-  assert.equal(await page.inputValue("#asrModel"),"sensevoice:small");
-  await page.selectOption("#asrModel","qwen3-asr:0.6b");
-  await page.waitForSelector("#asrInstall:visible");
-  await page.click("#asrInstall");
+  await page.uncheck("#voiceLocal");
+  assert.equal(await page.inputValue("#speech"),"sensevoice:small");
+  await page.locator("#speechModels button").first().click();
   await page.waitForFunction(()=>document.querySelector("#asrStatus").textContent.includes("已安装"));
+  assert.equal(await page.inputValue("#speech"),"qwen3-asr:0.6b");
+  assert.equal(await page.isDisabled("#speechLanguage"),true);
+  await page.selectOption("#speech","sensevoice:small");
+  await page.locator("article").evaluate(el=>el.scrollTop=0);
+  await snap("voice-oss");
+  const viewport=page.viewportSize();
+  await page.setViewportSize({width:900,height:1800});
+  await page.locator("#voicePreferences").screenshot({path:path.join(evidence,"voice-oss-full.png")});
+  await page.setViewportSize(viewport);
   await page.check("#read");
   await page.selectOption("#voiceName","two");
   await page.click("#previewVoice");
@@ -802,8 +892,8 @@ async function checkInlineComposition(page,selector){
     await page.fill("#providerKey","unsaved");
     await page.click("#tabs button:last-child");
     assert.equal(await page.inputValue("#providerKey"),"");
-    assert.equal(await page.isDisabled("#speechMode"),true);
-    assert.equal(await page.inputValue("#speech"),"local");
+    assert.equal(await page.isVisible("#gatewayVoice"),false);
+    assert.equal(await page.inputValue("#speech"),"sensevoice:small");
     await page.click("#tabs button:first-child");
   }
   assert.equal(await page.evaluate(()=>document.querySelector("article").scrollWidth<=document.querySelector("article").clientWidth),true);
@@ -835,6 +925,32 @@ async function checkInlineComposition(page,selector){
   await security();
   assert.equal(await page.isChecked("#confirmRisky"),false);
   assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).confirmRisky),true);
+  await page.click("#sideFeedback");
+  assert.equal(await page.isVisible("#ossFeedbackCard"),true);
+  assert.deepEqual(await page.locator("nav button").allTextContents(),["通用与快捷键","模型与语音","隐私与安全","高级与关于"]);
+  await page.evaluate(()=>localStorage["prefs-oss"]=JSON.stringify({provider:"raixis"}));
+  await page.reload();
+  await page.click('[data-jump="3"]');
+  assert.equal(await page.locator("#speech option:checked").textContent(),"云端");
+  await page.waitForSelector('#micMode [data-mode="auto"][aria-pressed="true"]');
+  await page.setViewportSize({width:900,height:1900});
+  await page.locator("#voicePreferences").screenshot({path:path.join(evidence,"voice-cloud-defaults.png")});
+  await page.setViewportSize(viewport);
+  assert.equal(await page.isChecked("#voiceLocal"),false);
+  await page.evaluate(()=>localStorage["prefs-oss"]=JSON.stringify({provider:"raixis",speech:"local-live",asrModel:"qwen3-asr:1.7b"}));
+  await page.reload();
+  await page.click('[data-jump="3"]');
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage["prefs-oss"]).speech),"local");
+  assert.equal(await page.inputValue("#speech"),"qwen3-asr:1.7b");
+  assert.equal(await page.isDisabled("#useLive"),true);
+  await page.selectOption("#speech","");
+  assert.equal(await page.isEnabled("#useLive"),true);
+  await page.check("#useLive");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage["prefs-oss"]).speech),"raixis-live");
+  await page.check("#voiceLocal");
+  assert.equal(await page.isChecked("#useLive"),false);
+  assert.equal(await page.isDisabled("#useLive"),true);
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage["prefs-oss"]).speech),"whisper-local");
   await page.evaluate(()=>localStorage.edition="official");
   await page.reload();
   await security();
@@ -961,10 +1077,43 @@ async function checkInlineComposition(page,selector){
   await page.evaluate(()=>{window.account={signed:true,name:"示例账号",credits:123,debt:0,realtime:true,qwenRealtime:true};});
   await page.click('[data-page="1"]');
   await page.click("#whoami");
-  await page.waitForFunction(()=>document.querySelector("#speechHint").textContent.includes("千问"));
+  await page.waitForFunction(()=>document.querySelector("#liveKind").textContent.includes("千问"));
+  await page.setViewportSize({width:main.width,height:main.height});
   for(const [group,tab,name] of [[0,0,"general"],[0,1,"shortcuts"],[1,0,"models"],[1,1,"voice"],[2,0,"privacy"],[2,1,"safety"],[3,0,"about"],[4,0,"history"]]){
-    await page.click('[data-page="'+group+'"]');
+    if(group===4)await page.click("#showHistory");
+    else await page.click('[data-page="'+group+'"]');
     if(tab)await page.click("#tabs button:last-child");
+    if(group===0&&tab)assert.equal(await page.isVisible("#open"),true);
+    if(group===1&&tab){
+      assert.equal((await page.locator("aside").boundingBox()).width,217);
+      assert.equal((await page.locator("#tabs").boundingBox()).width,248);
+      // Mac Theme.Palette's default paper variant, checked after the CSS cascade.
+      const samples=[
+        ["#settings","backgroundColor","#ffffff","#16181d"],
+        ["aside","backgroundColor","#f5f6f8","#1e2128"],
+        ["nav .active","backgroundColor","#ffffff","#2b303b"],
+        ["nav .active svg","color","#0055d4","#6ba6ff"],
+        ["h1","color","#111318","#f5f6fa"],
+        ["#tabs","backgroundColor","#e8ebf1","#12141a"],
+        ["#tabs .active","backgroundColor","#ffffff","#2b303b"],
+        ["#voicePreferences .voiceCard","backgroundColor","#f5f6f8","#1e2128"],
+        ["#voicePreferences .voiceCard","borderTopColor","#e7e9ee","#2a2e38"],
+        ["#micDevice","backgroundColor","#ffffff","#2b303b"],
+        ["#micDevice","borderTopColor","#d2d6df","#3d4352"],
+        ["#micGuide","color","#525866","#b4bac6"],
+        ["#micMode","backgroundColor","#e8ebf1","#12141a"],
+        ["#pace","accentColor","#0066ff","#0d62e6"],
+      ];
+      for(const colorScheme of ["dark","light"]){
+        await page.emulateMedia({colorScheme});
+        const colors=await page.evaluate(rows=>rows.map(([selector,key])=>{
+          const rgb=getComputedStyle(document.querySelector(selector))[key];
+          return "#"+rgb.match(/[0-9]+/g).map(n=>Number(n).toString(16).padStart(2,"0")).join("");
+        }),samples);
+        assert.deepEqual(colors,samples.map(row=>row[colorScheme==="dark"?3:2]),colorScheme+" paper palette");
+        if(colorScheme==="dark")await snap("page-voice-dark");
+      }
+    }
     if(group===2&&!tab)await page.waitForSelector("#memoryOn:enabled");
     if(group===3)await page.waitForSelector("#feedbackQrStatus:not(:empty)");
     if(group===4){
@@ -984,11 +1133,13 @@ async function checkInlineComposition(page,selector){
     await snap("page-"+name);
     const extra=await page.evaluate(()=>{const a=document.querySelector("article");return a.scrollHeight-a.clientHeight;});
     if(extra>0){
-      await page.setViewportSize({width:900,height:650+extra+12});
+      await page.setViewportSize({width:main.width,height:main.height+extra+12});
       await snap("full-"+name);
-      await page.setViewportSize({width:900,height:650});
+      await page.setViewportSize({width:main.width,height:main.height});
     }
   }
+  await page.click("#historyBack");
+  assert.equal(await page.textContent("h1"),"关于");
   assert.deepEqual(errors,[]);
  }finally{await browser.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});

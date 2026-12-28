@@ -54,3 +54,31 @@ import FreefallCore
     edit.didClear(app: pending.app, success: true)
     #expect(edit.app == nil && edit.draft.isEmpty)
 }
+
+@Test func addingANoteOnlyClearsTheSubmittedDraft() {
+    var draft = AppNoteDraft()
+    draft.app = "Mail"
+    draft.text = "First"
+    let first = draft.revision
+    draft.didAdd(revision: first, success: false)
+    #expect(draft.text == "First")
+    draft.text = "Second"
+    draft.didAdd(revision: first, success: true)
+    #expect(draft.text == "Second")
+
+    let second = draft.revision
+    draft.app = "Calendar"
+    draft.didAdd(revision: second, success: true)
+    #expect(draft.text == "Second")
+    draft.app = "Mail"
+    draft.didAdd(revision: second, success: true)
+    #expect(draft.text == "Second")
+
+    let retyped = draft.revision
+    draft.text = ""
+    draft.text = "Second"
+    draft.didAdd(revision: retyped, success: true)
+    #expect(draft.text == "Second")
+    draft.didAdd(revision: draft.revision, success: true)
+    #expect(draft.app == "Mail" && draft.text.isEmpty)
+}

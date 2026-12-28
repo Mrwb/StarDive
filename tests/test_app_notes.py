@@ -45,6 +45,39 @@ def test_notes_are_saved_per_app_and_found_by_name(store):
     }
 
 
+def test_switch_to_an_unlisted_app_skips_unrelated_line_checks_without_caching(store, monkeypatch):
+    from freefall import app_notes
+
+    table = {"Mail": ["Use a short greeting"]}
+    monkeypatch.setattr(app_notes, "read_app_table", lambda _: table)
+    checked = []
+    validate = app_notes._check_line
+
+    def counted(line):
+        checked.append(line)
+        return validate(line)
+
+    monkeypatch.setattr(app_notes, "_check_line", counted)
+    assert store.for_app("Mailbox.exe") is None
+    assert not checked
+    table["Mailbox"] = ["  New preference  ", "two\nlines"]
+    assert store.for_app(" MAILBOX.app ") == ("Mailbox", ["New preference"])
+    assert checked == table["Mailbox"]
+    del table["Mailbox"]
+    assert store.for_app("Mailbox") is None
+    assert store.for_app("MAIL.EXE") == ("Mail", ["Use a short greeting"])
+
+    # A rejected row under one name must not hide the next matching alias.
+    table.clear()
+    table.update({"Mail.app": ["two\nlines"], "MAIL.exe": ["First"], "mail": ["Second"]})
+    assert store.for_app("Mail") == ("MAIL.exe", ["First"])
+
+    table.clear()
+    table.update({f"App{i}": ["Note"] for i in range(MAX_APPS)})
+    table["Mailbox"] = ["Outside the limit"]
+    assert store.for_app("Mailbox") is None
+
+
 def test_notes_never_reach_a_different_app_with_a_similar_name(store):
     store.add("Mail", MAIL_NOTE)
     for other in ("Mailspring", "Gmail", "Mai", "", None):

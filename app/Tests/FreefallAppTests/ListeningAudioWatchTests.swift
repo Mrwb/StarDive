@@ -1363,6 +1363,93 @@ func queuedTextStartsReplyWaitAfterTheFirstFrameOnly() throws {
     #expect(submitted == 1 && timers.count == 1)
 }
 
+@MainActor @Test(arguments: [false, true])
+func retryReplacesOnlyThePreviousProblemAfterDelivery(waitForFrame: Bool) throws {
+    let mic = FakeMic()
+    let island = doubaoIsland(mic)
+    let state = island.state
+    let client = try #require(state.session)
+    state.arkFrameReady = !waitForFrame
+    var submitted = 0
+    client.connection.sentTap = { if $0.type == EventType.inputTextAppend { submitted += 1 } }
+    client.events.error(ErrorEvent(code: "timeout", message: "Task exceeded its time limit"))
+    state.lastFailedRequest = "Read the label"
+    state.draft = "unrelated draft"
+    let previous = state.answerRevision
+    try #require(state.canRetryLastRequest && state.answerIsProblem && !state.offersReconnect)
+
+    state.retryLastFailedRequest()
+    #expect(state.draft == "unrelated draft")
+    if waitForFrame {
+        #expect(submitted == 0 && state.answerRevision == previous && state.answerIsProblem)
+        state.draft = "later edit"
+        deliverWakeFrame(client)
+        deliverWakeFrame(client)
+        #expect(state.draft == "later edit")
+    }
+    #expect(submitted == 1 && state.pendingText.isEmpty && mic.starts == 0)
+    #expect(!state.answerIsProblem && state.answer == nil && state.lastFailedRequest == nil)
+
+    let failure = ErrorEvent(code: "error", message: "Task failed: the app stopped sending the screen: screen capture failed")
+    client.events.error(failure)
+    let expected = try #require(CompanionNotice.screenFailure(code: failure.code, message: failure.message))
+    #expect(state.answer == expected.full && state.offersReconnect && state.problemPane == .privacy)
+}
+
+@MainActor @Test
+func retryCannotDismissANewerProblemWithTheSameText() throws {
+    let island = doubaoIsland(FakeMic())
+    let state = island.state
+    let client = try #require(state.session)
+    state.showProblem("first notice")
+    state.lastFailedRequest = "Read the label"
+    let before = state.answerRevision
+    client.connection.sentTap = { [weak state] event in
+        if event.type == EventType.inputTextAppend { state?.showProblem("first notice") }
+    }
+    state.retryLastFailedRequest()
+    #expect(state.answerRevision != before && state.answerIsProblem && state.answer == "first notice")
+}
+
+@MainActor @Test
+func retryBlockedByReadinessKeepsTheRequestAndPermissionNotice() throws {
+    let island = doubaoIsland(FakeMic())
+    let state = island.state
+    let client = try #require(state.session)
+    var submitted = 0
+    client.connection.sentTap = { if $0.type == EventType.inputTextAppend { submitted += 1 } }
+    state.showProblem("first notice")
+    state.lastFailedRequest = "Read the label"
+    state.readPermissions = { .init(screenRecording: false, accessibility: false, microphone: .denied) }
+    state.retryLastFailedRequest()
+    #expect(submitted == 0 && state.pendingText.isEmpty)
+    #expect(state.answerIsProblem && state.answer != "first notice")
+    #expect(state.lastFailedRequest == "Read the label")
+}
+
+@MainActor @Test(arguments: ["dismiss", "later", "same title"])
+func queuedRetryRetiresOnlyItsOwnFailure(change: String) throws {
+    let island = doubaoIsland(FakeMic())
+    let state = island.state
+    let client = try #require(state.session)
+    var submitted = 0
+    client.connection.sentTap = { if $0.type == EventType.inputTextAppend { submitted += 1 } }
+    state.arkFrameReady = false
+    state.showProblem("previous problem")
+    state.lastFailedRequest = "Read the label"
+    state.retryLastFailedRequest()
+    try #require(state.pendingText.count == 1 && submitted == 0)
+    if change == "dismiss" {
+        state.dismissProblemNotice()
+    } else {
+        state.lastFailedRequest = change == "later" ? "Check the date" : "Read the label"
+    }
+    let expected = change == "dismiss" ? nil : state.lastFailedRequest
+    deliverWakeFrame(client)
+    #expect(submitted == 1 && state.lastFailedRequest == expected)
+    #expect(state.answerIsProblem == (change != "dismiss"))
+}
+
 @MainActor @Test
 func sameTextFromTwoIslandsHasOneCurrentReplyTimer() throws {
     let first = doubaoIsland(FakeMic())

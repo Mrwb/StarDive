@@ -1345,7 +1345,11 @@ final class AppState: ObservableObject {
     @Published var awaitingTargetRequest: PendingText?
     private var awaitingTargetTicket = UUID()
     /// Most recent failed or unsent user request in the current scope, for one-click retry.
-    @Published var lastFailedRequest: String?
+    @Published var lastFailedRequest: String? {
+        // Even an identical title may belong to a later failure.
+        didSet { retryNotice = nil }
+    }
+    private var retryNotice: (ticket: UUID, revision: UInt64)?
     private var userInitiatedStop = false
 
     var canRetryLastRequest: Bool {
@@ -1354,9 +1358,20 @@ final class AppState: ObservableObject {
     }
 
     func retryLastFailedRequest() {
-        guard let req = lastFailedRequest, !req.isEmpty else { return }
+        guard canRetryLastRequest, let req = lastFailedRequest else { return }
+        let ticket = UUID()
+        retryNotice = (ticket, answerRevision)
+        submitText(req, feedbackTicket: ticket)
+    }
+
+    private func textSent(_ ticket: UUID?) {
+        sentTextTicket = ticket
+        guard let retry = retryNotice, ticket == retry.ticket else { return }
         lastFailedRequest = nil
-        ask(req)
+        // While waiting for the first frame, the card may have changed or closed.
+        guard retry.revision == answerRevision, answerIsProblem, inputProblem == nil,
+              problemPane == nil, !waitingForDecision, overlay.model.confirm == nil else { return }
+        dismissProblemNotice()
     }
 
     func clearAwaitingTarget(restoreDraft: Bool = false) {
@@ -1384,7 +1399,7 @@ final class AppState: ObservableObject {
         if let session, status == .connected, disclosureAccepted, !usesSeedModel || arkFrameReady || quietSessions {
             let sent = session.sendText(request.text, replay: request.replay,
                                         liveProvider: request.replay ? nil : textLiveProvider)
-            if sent { sentTextTicket = request.feedbackTicket }
+            if sent { textSent(request.feedbackTicket) }
             return
         }
         if usesSeedModel && !quietSessions && !firstLook {
@@ -1476,8 +1491,10 @@ final class AppState: ObservableObject {
     @Published var raixisSigningOut = false
     private var raixisSignInCancel: (() -> Void)?
     @Published private var raixisRefreshCancel: (() -> Void)?
+    @Published private var raixisRechargeCancel: (() -> Void)?
     @Published private(set) var creditRefreshFailed = false
     var refreshingRaixisAccount: Bool { raixisRefreshCancel != nil }
+    var openingRaixisRecharge: Bool { raixisRechargeCancel != nil }
     var lowCreditProfile: RaixisAccount.Profile? {
         guard case .signedIn(let profile) = raixisStatus,
               profile.hasLowCredits else { return nil }
@@ -1494,6 +1511,8 @@ final class AppState: ObservableObject {
         arguments, timeout, done in
         AppState.runBrainTool(arguments: arguments, timeout: timeout, done: done)
     }
+    /// Brings StarDive back to the front once browser sign-in succeeds; wired by AppDelegate.
+    var activateAfterRaixisSignIn: () -> Void = {}
     /// Runs `stardive feedback --stdin --json` with a UTF-8 JSON payload on stdin; replaced in tests.
     lazy var runRaixisFeedbackCLI: ([String], Data, TimeInterval, @escaping (Int32?, Data, Data, Bool) -> Void) -> () -> Void = {
         arguments, stdin, timeout, done in
@@ -3071,7 +3090,7 @@ final class AppState: ObservableObject {
             let sent = client.sendText(request.text, replay: request.replay,
                                        liveProvider: request.replay ? nil : textLiveProvider)
             if sent && !request.replay && !firstLook && demo != .running {
-                sentTextTicket = request.feedbackTicket
+                textSent(request.feedbackTicket)
                 reportActivationFunnel("first_command_sent", mode: mode.rawValue)
             }
         }
@@ -3089,7 +3108,8 @@ final class AppState: ObservableObject {
         userInitiatedStop = false
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return }
-        lastFailedRequest = nil
+        let isRetry = feedbackTicket != nil && feedbackTicket == retryNotice?.ticket
+        if !isRetry { lastFailedRequest = nil }
         clearAwaitingTarget()
         // Name a missing permission now, instead of sending a request no frame can follow.
         if let problem = checkReadiness(for: .typed) {
@@ -3099,7 +3119,7 @@ final class AppState: ObservableObject {
         if needsTarget {
             var request = PendingText(text: t, replay: replay)
             request.feedbackTicket = feedbackTicket
-            if !replay {
+            if !replay && (!isRetry || draft == text) {
                 if text == draft && text != t { request.originalDraft = text }
                 draft = ""
                 editedWhilePending = false
@@ -3126,9 +3146,9 @@ final class AppState: ObservableObject {
         }
         if let session, status == .connected, disclosureAccepted, !usesSeedModel || arkFrameReady || quietSessions {
             let sent = session.sendText(t, replay: replay, liveProvider: replay ? nil : textLiveProvider)
-            if !replay { draft = "" }
+            if !replay && (!isRetry || (sent && draft == text)) { draft = "" }
             if !replay && !firstLook && demo != .running {
-                if sent { sentTextTicket = feedbackTicket }
+                if sent { textSent(feedbackTicket) }
                 reportActivationFunnel("first_command_sent", mode: mode.rawValue)
             }
         } else {
@@ -3145,7 +3165,7 @@ final class AppState: ObservableObject {
             // failPending can restore an unsent request without losing new edits.
             var request = PendingText(text: t, replay: replay)
             request.feedbackTicket = feedbackTicket
-            if !replay {
+            if !replay && (!isRetry || draft == text) {
                 if text == draft && text != t { request.originalDraft = text }
                 draft = ""
                 editedWhilePending = false
@@ -4455,6 +4475,9 @@ final class AppState: ObservableObject {
                     && self.session == nil && !self.brainIsRunning() {
                     self.connect()
                 }
+                if self.testRun == nil {
+                    self.activateAfterRaixisSignIn()
+                }
                 return
             }
             if timedOut {
@@ -4487,6 +4510,31 @@ final class AppState: ObservableObject {
         raixisRefreshCancel = nil
     }
 
+    /// Requests a short-lived one-time web handoff URL via `stardive recharge-url --json`
+    /// so the user lands directly on the StarDive recharge page already signed in; falls
+    /// back silently to `fallback` on any error or timeout.
+    func openRaixisRecharge(fallback: URL) {
+        guard !raixisSigningOut, raixisRechargeCancel == nil else { return }
+        let safeFallback = RaixisAccount.validatedRechargeURL(fallback.absoluteString)
+        var finished = false
+        let cancel = runRaixisCLI(
+            ["recharge-url", "--json", "--fallback-url", safeFallback.absoluteString],
+            5
+        ) { [weak self] code, stdout, _, timedOut in
+            finished = true
+            guard let self else { return }
+            self.raixisRechargeCancel = nil
+            guard !self.raixisSigningOut else { return }
+            let target = (!timedOut && code == 0)
+                ? RaixisAccount.parseRechargeURL(stdout, fallback: safeFallback)
+                : safeFallback
+            _ = self.openExternalURL(target)
+        }
+        if !finished {
+            raixisRechargeCancel = cancel
+        }
+    }
+
     /// Signs out via `stardive logout --json` and stops any active Raixis brain/session/reconnect.
     func signOutRaixis() {
         guard !raixisSigningOut else { return }
@@ -4494,6 +4542,8 @@ final class AppState: ObservableObject {
         raixisSignInCancel = nil
         raixisRefreshCancel?()
         raixisRefreshCancel = nil
+        raixisRechargeCancel?()
+        raixisRechargeCancel = nil
         let token = UUID()
         raixisOpToken = token
         raixisSigningOut = true

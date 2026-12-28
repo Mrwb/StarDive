@@ -240,13 +240,17 @@ class AppNotes:
     def for_app(self, name: str | None) -> tuple[str, list[str]] | None:
         """(stored app name, its notes) for `name`, or None. Never raises: a
         broken file means no notes, not a failed task."""
-        if not name or not app_key(name):
+        if not name or not (key := app_key(name)):
             return None
         try:
-            notes = self._read()
+            apps = self._table()
+            # Only an oversized hand-edited table can exhaust the app limit
+            # before this name. Keep every matching alias in its original order.
+            if len(apps) <= MAX_APPS:
+                apps = {app: rows for app, rows in apps.items() if app_key(app) == key}
+            notes = self._read(apps)
         except AppNotesError:
             return None
-        key = app_key(name)
         for app, lines in notes.items():
             if app_key(app) == key:
                 return app, lines
