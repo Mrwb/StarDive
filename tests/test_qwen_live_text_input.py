@@ -292,11 +292,13 @@ def test_typed_command_exceptions_and_official_boundary(monkeypatch):
         s3.cfg.provider = RAIXIS_SEED
 
         from freefall.audio.silero import SileroDetector
+        from freefall.stardive.audio import SpectralSileroVAD
 
         def no_voice_model(self, *args, **kwargs):
             pytest.fail("a typed command should not initialize speech detection")
 
         monkeypatch.setattr(SileroDetector, "__init__", no_voice_model)
+        monkeypatch.setattr(SpectralSileroVAD, "_try_load_silero", no_voice_model)
 
         def account(request):
             return httpx.Response(200, json={"realtime_models": ["qwen3.8-omni-flash-realtime"]})

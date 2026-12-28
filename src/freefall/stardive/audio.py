@@ -121,6 +121,7 @@ class SpectralSileroVAD:
         silence_ms: int = 650,
         max_speech_ms: int = 20_000,
         onnx_path: str | Path | None = None,
+        load_silero: bool = True,
     ) -> None:
         self.sample_rate = sample_rate
         self.chunk_ms = chunk_ms
@@ -132,7 +133,8 @@ class SpectralSileroVAD:
         self.backend = "spectral"
         self._ort_session = None
         self._silero_state = None
-        self._try_load_silero(onnx_path)
+        if load_silero:
+            self._try_load_silero(onnx_path)
 
         self._active = False
         self._voiced_run = 0
@@ -594,13 +596,13 @@ class _Receiver(Protocol):
 
 async def wait_for_qwen_session(
     ws: _Receiver, expected: str, timeout_s: float = 8, *, on_error: Callable[[object], None] | None = None
-) -> None:
+) -> dict[str, object]:
     """Only the expected acknowledgement opens the next stage of the uplink."""
     async with asyncio.timeout(timeout_s):
         while True:
             event = json.loads(await ws.recv())
             if event.get("type") == expected:
-                return
+                return event
             if event.get("type") == "error":
                 if on_error:
                     on_error(event.get("error"))
