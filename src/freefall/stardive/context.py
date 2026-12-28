@@ -77,6 +77,9 @@ _VFS_RESERVED_WRITE_PATHS = frozenset({"vfs/compacted.md"})
 _VFS_SEGMENT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _VFS_FENCE_RUN_RE = re.compile(r"<{3,}|>{3,}")
 _ENC_MAGIC = b"SDENC1"
+# Pre-encryption receipts are arbitrary text, including literal "ENC:"
+# labels. Only treat our existing binary envelope as a sealed receipt.
+_RECEIPT_ENVELOPE = "ENC:" + base64.b64encode(_ENC_MAGIC).decode("ascii")
 _GC_INTERVAL_WRITES = 16
 _ARCHIVE_ID_LIMIT = 128
 STARDIVE_KEYCHAIN_SERVICE = "com.starixs.StarDive"
@@ -1052,7 +1055,7 @@ class ColdMemoryStore:
     """Local 4-table SQLite cold store matching the StarDive memory schema.
 
     Optionally encrypts sensitive payloads at rest (`tasks.title`, `tasks.meta_json`,
-    VFS `files.content`, `history_items.summary`, and `history_blobs.data`) using
+    VFS `files.content`, history summaries and receipt details, and `history_blobs.data`) using
     authenticated local encryption (`SDENC1`), and enforces bounded `:memory:`
     frame rings, disk quota, 4-table TTL expiry, shared-blob-safe orphan GC, and VACUUM.
     """
@@ -2075,6 +2078,11 @@ class ColdMemoryStore:
             sanitize_action_for_memory(line, scrub=scrub) for line in safe_assistant.splitlines() if line.strip()
         )[:200]
         safe_receipt = redact_memory_text(turn.receipt, limit=200, scrub=scrub)
+        # A receipt may include a provider response or a local window title.
+        # Preserve only the legacy empty/success flags and a redundant logical
+        # step label in the clear. Anything else can carry user content.
+        if safe_receipt and safe_receipt not in ("ok", f"step-{turn.step_id}"):
+            safe_receipt = self._seal_text(safe_receipt)
         with self._lock, self.db:
             if frame is not None:
                 size = (frame.width, frame.height, frame.src_width, frame.src_height)
@@ -2174,7 +2182,7 @@ class ColdMemoryStore:
                 "has_frame": bool(r[4]),
                 "frame_blob_id": r[4],
                 "audio_blob_id": r[5],
-                "receipt": r[6],
+                "receipt": self._open_text(r[6]) if r[6].startswith(_RECEIPT_ENVELOPE) else r[6],
                 "logical_step": r[7] if r[7] > 0 else abs(r[0]),
                 "archived_at": r[8],
             }
