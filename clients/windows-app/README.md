@@ -32,12 +32,14 @@
 
 官方版默认使用锐识连续语音。连续通话优先使用原生 WASAPI 采集，每 20 毫秒通过本机 WebSocket 发送一帧音频。WebView2 回退采集也使用这条连接。校准、声纹管理和模型下载通过独立的本机工具完成。
 
-在「语音」中打开「收音灵敏度与校准」，可为不同麦克风分别保存「安静独处」「自动」或「近场抗扰」设置。
+官方版打开「账号与语音 → 语音」，自编译版打开「模型与语音 → 语音」。先在「麦克风」下选择设备，再到「收音灵敏度与校准」选择「安静独处」「自动」或「近场抗扰」。设置按麦克风保存，下次通话生效。
+
+结束小岛任务或通话后，点击「校准当前麦克风」（已校准时为「重新校准」）。先保持环境原样 3 秒，再自然朗读 10 秒。声纹模型就绪后，可选「校准时同步更新个人声纹（不自动开启）」。同步更新沿用原来的开关状态。要恢复自动档，点击「清除校准」，再点「确认清除校准」。
 
 自编译版选择本机转写时只能单次录音。旧版本的本机连续转写设置会转为本机单次转写。录音通过本机 WebSocket 交给本机服务，识别失败不会改发云端。转写完成后，客户端会重新核对共享范围和模型设置，再决定是否提交文字任务。
 单次转写时，在「正在连接麦克风」阶段再次点麦克风即可取消。看到「正在听」后再次点击会结束录音并转写。要丢弃录音，请点「停止」。
 连续语音等待麦克风授权时，点「停止」即可改用文字或重新发起通话。之后再允许上一次的麦克风请求，也不会启动已取消的通话。
-客户端使用本机 FireRedVAD 检测人声。所选麦克风断开时，请重新连接设备或在语音设置中改选「系统默认」。
+客户端使用本机 FireRedVAD 检测人声。若无法录音，请在 Windows 隐私设置中检查是否允许桌面应用访问麦克风。所选麦克风断开时，请重新连接设备或在语音设置中改选「系统默认」。
 
 选择锐识云端转写和连续语音后，客户端根据登录账号返回的实时权限自动选择通道。未开通时按句处理。已开通时本机检测到说话后才连接锐识，转发声音和所选画面，包括开口前最多半秒的声音。实时通话按时长计费，语音回复结束后静默约 5 秒断开语音连接，进行中的任务继续。停用朗读不会停止计费，要结束共享请停止通话。
 
@@ -48,19 +50,16 @@
 
 ### 录制和管理个人声纹
 
-官方版打开「账号与语音 → 语音」，自编译版打开「模型与语音 → 语音」。展开「个人声纹（可选）」。声纹校验默认关闭。
+在同一「语音」页展开「个人声纹（可选）」。声纹校验默认关闭。
 
-1. 点击「录制声纹（10 秒）」。客户端先校验本机模型。缺失或校验失败时，点击「下载模型」查看实际下载量和进度。再次录制会复用已校验的模型。
-2. 模型就绪后，点击「开始录制（10 秒）」开启麦克风，独自朗读 10 秒。取消或离开页面会释放麦克风。录制成功后自动开启「仅响应我的声音」。旧版或无法读取的声纹会提示重录。在重录提示中选择「稍后再录」会保留原有文件和设置。有效声纹可继续使用。
-3. 关闭「仅响应我的声音」可保留档案。要移除当前声纹，点击「删除声纹」，再点「确认删除」。客户端也会清理历史旧档案。
+1. 点击「录制声纹（10 秒）」。客户端会校验本机模型。模型缺失或校验失败时，点击「下载模型」即可查看进度。再次录制会复用已校验的模型。
+2. 结束小岛任务或通话，等模型就绪后点击「开始录制（10 秒）」，独自朗读 10 秒。取消录制或离开页面会释放麦克风。录制成功后自动开启「仅响应我的声音」。
+3. 已有声纹时，可点「重新录制声纹（10 秒）」。如果提示「当前声纹不可用，请重新录制」，可在重录提示中选择「稍后再录」，保留原有文件和设置。首次设置时可选「暂不录制」。
+4. 关闭「仅响应我的声音」会保留档案。要删除当前声纹，点击「删除声纹」，再点「确认删除」。客户端也会清理旧版档案。
 
-本机使用 `ERes2NetV2`（约 68.1 MB）比对声纹。模型保存在用户目录的 `models/speaker-eres2netv2-v1`，校验值见 `src/freefall/audio/speaker_embedding.py`。流式人声检测使用安装包内的 `FireRedVAD`（`brain/models/firered-vad/`）。
+本机使用 `ERes2NetV2`（约 68.1 MB）比对声纹。模型默认保存在本机服务数据目录的 `models/speaker-eres2netv2-v1`，校验值见 `src/freefall/audio/speaker_embedding.py`。流式人声检测使用安装包内的 `FireRedVAD`（`brain/models/firered-vad/`）。
 
-声纹向量由当前 Windows 用户的 DPAPI 加密，保存在 `%LOCALAPPDATA%\StarDive\Service\.stardive` 下。通用档案为 `speaker-eres2netv2-v1.bin`，指定麦克风的档案名带有麦克风标识的摘要。单次转写和连续语音可以共用个人声纹。同一 Windows 用户切换锐识账号后也会共用本机档案。录入声纹的原始样本不写入文件，录入音频和声纹特征不发往云端。
-
-声纹校验不影响键盘输入。开启「仅响应我的声音」后，按原语音服务的共享范围发送通过核对的语音。多人或过短的片段可能被漏听，混音和录音回放可能被误接受。声纹不能用来授权，紧急停止仍可点停止或连按两次 Esc。
-
-离线检查中，`clients/windows-app/tests/settings.cjs` 使用模拟设置页，`clients/windows-app/tests/voice_models.py` 检查声纹模型准备和缓存复用。仓库根目录下的 `tests/test_windows_speaker_profile.py` 包含 Windows 声纹与语音过滤测试，`tests/test_ark_live.py` 覆盖模拟转写与任务。这些检查不能替代真人麦克风和云端语音验收。
+声纹向量由当前 Windows 用户的 DPAPI 加密，默认保存在 `%LOCALAPPDATA%\StarDive\Service\.stardive` 下。通用档案为 `speaker-eres2netv2-v1.bin`，按麦克风保存的档案名带有麦克风标识的摘要。录入时的原始样本不写入文件，录入音频和声纹特征不发往云端。单次转写和连续语音可以共用个人声纹。同一 Windows 用户切换锐识账号后仍共用本机档案。
 
 ## 任务模型与语音服务
 
@@ -80,11 +79,7 @@
 
 ### 说话人校验的限制
 
-在[个人声纹](#录制和管理个人声纹)中管理校验。连续语音设置变更在新通话中生效。等待校验时会暂缓下一次键鼠操作，并在继续前核对画面。若助手响应了旁人的声音，请停止并重开通话。
-
-旧版试用流程以首条有效指令建立临时声纹。锁定前，足够长的候选语音会交给网关转写，旁人先说话也可能被锁定。锁定后，不匹配的独立语句不送网关。临时声纹挂断后清除，不覆盖个人声纹，也不用于单次转写。旧版说明中的“最多合并四段”仅指转写期间追加的有效指令。连续说出多条指令时，请逐条核对执行结果。
-
-此功能不能验证真实身份或分离同时说话的声音。短句、回放、重叠说话和环境噪声都可能误判。语音停止也受识别影响，紧急停止请连按两次 Esc 或点停止。原有共享、授权及任务执行规则不变。
+[个人声纹](#录制和管理个人声纹)只用于过滤语音，不影响键盘输入，不能验证真实身份或代替操作授权。仍请核对语音服务和共享范围。短句可能漏听，混音、噪声或录音回放可能造成误判。若助手响应了旁人的声音，请先停止通话并核对执行结果。语音停止也可能漏听，紧急时请点「停止」或在 1 秒内连按两次 Esc。
 
 ### 前台应用启动和操作复查
 
@@ -96,7 +91,7 @@
 
 ### 高风险确认与屏幕标注
 
-开启敏感操作确认后，整屏前台模式下若本机发现高风险目标、组合键或敏感目标核验超时，小岛会显示一次性确认条。请先核对目标，再点「确认」或「取消」。支持语音确认的连续会话中，也可以说「确认」或「取消」。本机未能核实语音时，请使用按钮。30 秒内未批准、焦点变化或局部画面变化都会使本次授权失效。
+在「隐私与安全 → 安全」中可复核「执行敏感操作前询问」。需要确认时，只有本次请求支持语音确认且连续通话正在收音，才可核对提示后说「确认」或「取消」。小岛显示「等待确认」时也可在小岛按 Esc 拒绝。界面没有点击批准按钮。无法通过语音确认时，这一步不会执行，请核对目标后在原应用中手动完成。超时未确认会自动拒绝。
 
 在任务中可要求画框、加箭头、标步骤或显示回答卡。小岛的更多菜单可以关闭最近一条标注，按一次 Esc 清屏，连按两次仍会紧急停止。标注最多同时显示 24 条，其中最多 8 条常驻。安全输入区域附近可能拒画。区域截图复制会替换剪贴板内容，成功时会尝试用绿框标出所选区域。
 
@@ -125,8 +120,9 @@
 ## 结构
 
 - Tauri 2 独立工作区、WebView2 本地页面、托盘和快捷键放在 `src-tauri` 与 `ui`。结构参考 [freefall-windows](https://github.com/lingdujieshuo/freefall-windows/tree/c82914b05135a308e14cb09ea63f05deb3792c80/clients/windows-app)。图标来自本仓库。图形入口不加载 WPF。
-- 桌面程序通过 `src-tauri/src/session_host.rs` 内的 Rust 客户端连接常驻 Python 服务。任务、画面和语音共用本机 WebSocket，连接时检查一次性所有者证明和接收方。操作确认沿用本机安全设置。模型输出作为数据呈现。子进程继承的模型配置由 Rust 启动器清理。
-- `bridge.py` 仍负责麦克风校准、声纹管理和模型准备等本机操作。桌面界面通过 `src-tauri/src/desktop_enum.rs` 枚举物理显示器。所选显示器绑定句柄和边界，多屏环境下严格隔离未共享显示器。
+- `src-tauri/src/session_host.rs` 中的 Rust 客户端连接常驻 Python 服务。任务、画面和语音共用一条本机 WebSocket 连接。建立连接时双方核验所有者证明，客户端再核对模型与接收方声明。操作确认沿用本机安全设置。模型输出作为数据呈现。Rust 启动器会清理子进程继承的模型配置。
+- `bridge.py` 处理麦克风校准、声纹管理和模型准备等本机操作。`src-tauri/src/desktop_enum.rs` 枚举物理显示器，每次只共享一个屏幕。
+
 - 旧版 `windows-ui` WPF 代码与 `DesktopUpdate.py` 已彻底清理下线；`windows-ui/` 仅保留现行 Tauri 桌面端的 NSIS 安装脚本（`Setup.nsi` / `package.ps1`）与共享资源。
 
 ## 本地构建与验证
@@ -146,32 +142,37 @@ $out = 'dist/StarDive-Windows'
 
 可用 `-SpeakerModels` 指定上述两个文件的缓存目录。默认目录为 `.scratch/voice-tests`。只传 `-CacheDir` 时，脚本会使用该目录下的 `speaker-models` 子目录。构建时无需预先准备声纹模型或测试录音。`ERes2NetV2` 在录制个人声纹时按需下载。
 
-以下离线检查沿用同一 PowerShell 窗口中的 `$out`。
+### 检查与故障诊断
+
+麦克风或语音服务仍不可用时，在官方版「关于」或自编译版「高级与关于」中找到「故障诊断」。点「包含哪些内容？」查看报告范围，再按需点「复制诊断报告」。分享前请复查剪贴板内容。
+
+以下命令沿用同一 PowerShell 窗口中的 `$out`。先准备好 Rust 依赖和 Node.js。`voice_models.py` 在临时目录用内存数据模拟下载，检查进度、缓存复用与损坏恢复，无需真人录音。
 
 ```powershell
 & "$out/brain/python/python.exe" -I -B -X utf8 -u clients/windows-app/tests/offline.py
+& "$out/brain/python/python.exe" -I -B -X utf8 -u clients/windows-app/tests/voice_models.py
 cargo test --manifest-path clients/Cargo.toml --locked -p freefall-windows -p freefall-client-core --lib
 cargo test --manifest-path clients/windows-app/src-tauri/Cargo.toml --locked --bin StarDiveDesktop -- confirmation:: live_mic:: funnel::
 node clients/windows-app/tests/compose.cjs
-# 以下界面检查需要 Playwright。如需保留截图，先将 $evidence 设为便携目录外已有的验收目录。
+node clients/windows-app/tests/surface.cjs
+```
+
+以下界面检查需要 Playwright 和 Microsoft Edge。`settings.cjs` 需要截图目录。这里在便携目录外新建一个专用目录。
+
+```powershell
+$evidence = Join-Path $env:TEMP ("StarDive-check-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $evidence | Out-Null
 node clients/windows-app/tests/settings.cjs $evidence
 node clients/windows-app/tests/confirmation.cjs $evidence
 node clients/windows-app/tests/answer.cjs $evidence
 node clients/windows-app/tests/gateway_live.cjs
 node clients/windows-app/tests/desktop_guard.cjs $evidence
-node clients/windows-app/tests/surface.cjs
 node clients/windows-app/tests/pinned.cjs
 ```
 
-下面的命令使用内置 Python 和临时目录，检查声纹模型下载进度、缓存复用与损坏恢复。下载由内存数据模拟，检查时无需真人录音。
+`settings.cjs` 使用模拟设置页。仓库根目录下的 `tests/test_windows_speaker_profile.py` 覆盖 Windows 声纹与语音过滤，`tests/test_ark_live.py` 覆盖模拟转写与任务。这些检查不能替代真人麦克风和云端语音验收。
 
-```powershell
-& "$out/brain/python/python.exe" -I -B -X utf8 -u clients/windows-app/tests/voice_models.py
-```
-
-`clients/windows-app/tests/webview.cjs` 使用本机 Playwright 和临时 WebView2 用户目录。传入便携目录、尚不存在的配置目录、截图输出目录。仅在没有其他 Tauri 实例时运行。它只操作测试界面。
-
-`clients/windows-app/tests/vision.py` 仅在用户授权的空闲桌面上运行。先在专门的测试副本中把内嵌 python.exe 复制成同目录的 VisionSample0.exe 和 VisionSample1.exe，设置进程级 STARDIVE_TEST_BACKGROUND=1。用该副本内嵌 Python 加 -I -B 运行脚本并分别传入 full、stop。样例会短暂覆盖主屏。测试专用本地颜色检测器只读内存帧，不依赖云模型。不要把这个测试当作锐识模型验收。
+需要实测 WebView2 时，请在获准使用的测试桌面上退出其他 Tauri 实例。`clients/windows-app/tests/webview.cjs` 会启动便携版并通过 Playwright 操作测试界面。依次传入便携目录、尚不存在的临时配置目录和截图输出目录。
 
 ## 本地安装包
 
