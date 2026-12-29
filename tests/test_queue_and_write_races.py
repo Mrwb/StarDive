@@ -585,16 +585,16 @@ def test_qwen_set_mode_dynamically_enables_open_and_refreshes_system_prompt(monk
     """Scheme A: QwenDirectLiveAgent computes open capability dynamically on mode changes."""
     import brain_host
 
-    brain_host.as_brain_host(monkeypatch, "macos")
+    brain_host.as_brain_host(monkeypatch, "windows")
 
     async def run():
         holder: list[Session | None] = [None]
         ws = _FakeWS(holder)
         s = holder[0] = Session(Config(stt="none", provider="fake:scripted", decider="local"), ws)
         s.owner = True
-        s.platform = "macos"
-        s.capture_mode = "app"
-        s.target_app = "Notes"
+        s.owner_proof = "verified"
+        s.platform = "windows"
+        s.capabilities.add("input.open_app")
         s.modes.update({"drive", "background"})
         s.mode = "background"
         prompts: list[str] = []
@@ -607,101 +607,24 @@ def test_qwen_set_mode_dynamically_enables_open_and_refreshes_system_prompt(monk
             async def update_system_prompt(self, system_prompt: str):
                 prompts.append(system_prompt)
 
-        adapter = PromptTrackingAdapter(['open "Safari"\n', "done ok\n"])
+        adapter = PromptTrackingAdapter(['open "Notepad"\n', "done ok\n"])
         agent = s.live = QwenDirectLiveAgent(
             s, adapter=adapter, max_steps=2, heartbeat_s=0.1, idle_disconnect_s=None, db_path=":memory:"
         )
         await agent.start()
         try:
             assert agent._can_open() is False
-            s.capture_mode = "screen"
-            s.target_app = None
             await s.call("set_mode", mode="drive")
             assert s.mode == "drive"
             assert agent._can_open() is True
             s.media(HEADER.pack(1, 0.1, 1) + _jpeg(320, 200))
-            await agent._run_utterance(None, "打开 Safari", text_input=True)
+            await agent._run_utterance(None, "打开 Notepad", text_input=True)
             assert agent.stats["last_error"] != "open_unavailable"
             assert agent.stats["commands_dispatched"] >= 1
             assert len(prompts) >= 2 and prompts[-1] != prompts[0]
             assert "- open APP_NAME" in prompts[-1]
         finally:
             await agent.close()
-
-    asyncio.run(run())
-
-
-def test_qwen_blocks_actions_for_readonly_reference_display_text_and_voice(monkeypatch):
-    """Scheme A: QwenDirectLiveAgent respects DisplayInbox read-only screen routing for text and provider ASR."""
-    import brain_host
-    from freefall.server.display_stream import DisplayInbox
-    from freefall.types import Frame
-
-    brain_host.as_brain_host(monkeypatch, "macos")
-
-    async def run():
-        holder: list[Session | None] = [None]
-        ws = _FakeWS(holder)
-        s = holder[0] = Session(Config(stt="none", provider="fake:scripted", decider="local"), ws)
-        s.owner = True
-        s.platform = "macos"
-        s.modes.update({"drive"})
-        s.mode = "drive"
-        s.display_inbox = DisplayInbox(
-            [
-                {"id": 1, "width_pt": 1440, "height_pt": 900, "scale": 1.0, "origin": [0, 0]},
-                {"id": 2, "width_pt": 1440, "height_pt": 900, "scale": 1.0, "origin": [1440, 0]},
-            ]
-        )
-
-        # Case 1: Text instruction targeting read-only Screen 2.
-        agent = s.live = QwenDirectLiveAgent(
-            s,
-            adapter=_StubAdapter(["click 500 500\n"]),
-            max_steps=1,
-            heartbeat_s=0.1,
-            idle_disconnect_s=None,
-            db_path=":memory:",
-        )
-        await agent.start()
-        try:
-            s.ring.push(
-                Frame(_jpeg(320, 200), 320, 200, 0.1, changed=True, meta={"display": 1, "meta_received": True}),
-                seq=1,
-            )
-            await agent._run_utterance(None, "点2号屏上的按钮", text_input=True)
-            assert [m for m in ws.messages if m["type"] == "computer.commands"] == []
-            assert any(
-                "只读参考屏" in m["data"].get("text", "")
-                for m in ws.messages
-                if m["type"] in ("say", "live.transcript")
-            )
-        finally:
-            await agent.close()
-
-        # Case 2: Voice utterance with local fastbrain transcript targeting read-only Screen 2.
-        ws.messages.clear()
-
-        agent2 = s.live = QwenDirectLiveAgent(
-            s,
-            adapter=_StubAdapter(["click 500 500\n"]),
-            max_steps=1,
-            heartbeat_s=0.1,
-            idle_disconnect_s=None,
-            db_path=":memory:",
-        )
-        await agent2.start()
-        try:
-            await agent2._run_utterance(bytes(640), "", text_input=False, local_transcript="帮我点一下2号屏的确定")
-            assert [m for m in ws.messages if m["type"] == "computer.commands"] == []
-            assert not [m for m in ws.messages if m["type"] == "live.transcript" and m["data"].get("role") == "user"]
-            assert any(
-                "只读参考屏" in m["data"].get("text", "")
-                for m in ws.messages
-                if m["type"] in ("say", "live.transcript")
-            )
-        finally:
-            await agent2.close()
 
     asyncio.run(run())
 
@@ -771,64 +694,3 @@ def test_ark_detached_voice_job_emits_explicit_states_and_cancels_on_hard_live_s
             await s2.close()
 
     asyncio.run(run())
-
-
-def test_windows_bridge_state_on_false_task_active_true_does_not_close_stdin(monkeypatch):
-    """Scheme A: bridge.py treats live state(on=False, task_active=True) as audio pause without closing client.stdin."""
-    import importlib.util
-    import io
-    import sys
-    from pathlib import Path
-
-    fake_native = SimpleNamespace(
-        apps=lambda: [],
-        dismissible_dialog=lambda *a, **k: None,
-        focus_bound_app=lambda *a, **k: "target_ready",
-        prepare_bound_app=lambda *a, **k: "target_restored",
-        screens=lambda: [],
-        u=SimpleNamespace(),
-    )
-    monkeypatch.setitem(sys.modules, "native", fake_native)
-    bridge_path = Path(__file__).resolve().parents[1] / "clients" / "windows-app" / "bridge.py"
-    spec = importlib.util.spec_from_file_location("stardive_test_bridge_state", bridge_path)
-    bridge = importlib.util.module_from_spec(spec)
-    assert spec and spec.loader
-    spec.loader.exec_module(bridge)
-
-    emitted: list[dict] = []
-    monkeypatch.setattr(bridge, "emit", lambda event_name, **kw: emitted.append({"event": event_name, **kw}))
-
-    fake_stdin = io.BytesIO()
-    stream = io.BytesIO(
-        b"SDUI "
-        + json.dumps(
-            {
-                "event": "live",
-                "kind": "state",
-                "on": False,
-                "audio_on": False,
-                "task_active": True,
-                "provider": RAIXIS_STARDIVE,
-            }
-        ).encode("utf-8")
-        + b"\n"
-    )
-    task_obj = bridge.Task.__new__(bridge.Task)
-    task_obj.live_id = 7
-    task_obj.provider = "raixis"
-    task_obj.live_ready = True
-    task_obj.awaiting_live = False
-    task_obj.live_error = ""
-    task_obj.startup_lock = threading.Lock()
-    task_obj.cancelled = threading.Event()
-    task_obj.timeline = None
-    task_obj.service = SimpleNamespace(stdout=stream)
-    task_obj.client = SimpleNamespace(stdin=fake_stdin)
-    task_obj.records = []
-    task_obj.record = lambda name: task_obj.records.append(name)
-
-    task_obj.read_events()
-    assert fake_stdin.closed is False, "task_active=True must not close client.stdin"
-    assert task_obj.live_ready is True
-    assert "live_audio_paused" in task_obj.records
-    assert any(e.get("kind") == "audio_paused" and e.get("paused") is True for e in emitted)

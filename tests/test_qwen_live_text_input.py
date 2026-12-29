@@ -432,7 +432,9 @@ def test_typed_successor_waits_for_only_the_completed_turn(monkeypatch, during_c
                     await _send(s, "client.state", frames_held="paused")
                     await _send(s, "client.state")
                 elif during_close == "scope":
-                    s.capture_mode, s.target_app = "app", "Other"
+                    # The selected screen changed while the previous socket was closing.
+                    s.display = 2
+                    s.displays = {2: {"origin": [-1280, 0], "width_pt": 1280, "height_pt": 800}}
                 elif during_close == "close":
                     await s.close()
                 elif during_close == "retire":
