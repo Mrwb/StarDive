@@ -2746,14 +2746,20 @@ function island(){
         sustainedVoiceFrames=0;
       }
     }
+    function pendingMicHint(){
+      return call.pendingAudio==="pause"?"正在暂停收音":call.pendingAudio==="resume"?"正在恢复收音":"";
+    }
+    function nextMicHint(){
+      return pendingMicHint()||(muted?(pausedByIdleSilence?idleResumeSubtitle():"点麦克风恢复收音"):"正在听下一句");
+    }
     function syncMicButton(){
       if(live!==call)return;
-      view?.render();
       $("mic").disabled=busy&&(!connected||!!call.pendingAudio);
       $("mic").classList.toggle("listening",connected&&!muted&&!call.pendingAudio);
       if(connected){
-        $("mic").title=muted?(pausedByIdleSilence?"静默超时已静音 · 点击恢复收音":"麦克风已关（任务继续执行）· 点击恢复收音"):"暂停聆听（关闭麦克风，不影响当前任务继续执行）";
+        $("mic").title=pendingMicHint()||(muted?(pausedByIdleSilence?"静默超时已静音 · 点击恢复收音":"麦克风已关（任务继续执行）· 点击恢复收音"):"暂停聆听（关闭麦克风，不影响当前任务继续执行）");
       }
+      view?.render();
     }
     function stopMicCapture(){
       sustainedVoiceFrames=0;
@@ -2976,7 +2982,7 @@ function island(){
       live.working=false;
       scheduleIdlePause(true);
       if(state==="done"){clearChoices();if(live.lastAnswer)view?.completed();}
-      const result=[state==="asked"?(choicesActive?"直接说或点选 · "+(live.lastAnswer||"请选择"):"需要补充"):"本句已结束",live.lastAnswer||(muted?(pausedByIdleSilence?idleResumeSubtitle():"点麦克风恢复收音"):"正在听下一句")];
+      const result=[state==="asked"?(choicesActive?"直接说或点选 · "+(live.lastAnswer||"请选择"):"需要补充"):"本句已结束",live.lastAnswer||nextMicHint()];
       if(live.hearing)live.before=result;else say(...result,live.lastAnswer?"answer_visible":"",state==="asked");
       view?.render();
       // Agent text may arrive before execution finishes. Consume it once at the turn boundary.
@@ -3045,7 +3051,7 @@ function island(){
           say("任务已提交",muted?"麦克风已关 · 任务继续":"正在规划操作");
         }else{
           scheduleIdlePause(true);
-          const next=muted?(pausedByIdleSilence?idleResumeSubtitle():"点麦克风恢复收音"):"正在听下一句";
+          const next=nextMicHint();
           if(m.state==="stopped"){
             reply="";live.lastAnswer="";clearChoices();stopSpeech();
             if(!live.problem)say("任务已停止",next);

@@ -267,6 +267,12 @@ function createIslandView({snapshot,edit,send,submit,changeMode,pause,close}){
       if(card?.question)sub.textContent="等你回答";
       else if(done)sub.textContent="已完成";
     }
+    // The shortcut and button are both unavailable until the host acknowledges this change.
+    if(connected&&live.pendingAudio&&!approval&&!editing&&!stage&&!live.stale&&!live.problem&&!live.hearing&&
+       (task||resting||title.startsWith("正在聆听"))){
+      sub.textContent=mic.title;
+      $("caption").title=head.textContent+"　"+sub.textContent;
+    }
     wave.hidden=!unified||!!approval||!!editing||!!live&&!connected;
     const signal=approval||card?.question?"waiting":card?.kind==="problem"?"error":done?"done":
       task?(stage==="action_visible"||live?.working?"working":"thinking"):live&&!connected?"waiting":
