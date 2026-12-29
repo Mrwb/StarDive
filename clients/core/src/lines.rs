@@ -15,7 +15,7 @@
 //! `type hello` arrive like that and must mean here what the brain checked.
 //! Element lines always arrive in the form above.
 //!
-//! Command-stream drawings and copy (including Windows point X Y and point #N) are parsed in session/annotations.rs
+//! Command-stream drawings (including Windows point X Y) and copy are parsed in session/annotations.rs
 //! by freefall-lines after checking the native overlay and frame mapping.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,7 +83,7 @@ pub enum Line {
     Open {
         target: String,
     },
-    /// No input is posted. Windows handles coordinate and element points on the overlay.
+    /// No input is posted. Windows handles coordinate points on the overlay.
     NoInput {
         verb: String,
     },
@@ -244,7 +244,7 @@ fn canonical(verb: &str) -> &str {
     }
 }
 
-// Text-only point requests are delegated by the brain. Keep the distinction
+// Text-only point requests stay no-ops. Keep the distinction
 // in the shared grammar, including quoted numbers and Unicode coordinates.
 pub(crate) fn point_instruction(line: &str) -> bool {
     use freefall_lines::{Parsed, parse_line};

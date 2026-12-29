@@ -1,6 +1,6 @@
 use super::*;
 use crate::ax_guard::{AxReadOutcome, AxTargetSnapshot};
-use crate::backend::{Accessibility, Capture, Frame, Overlay};
+use crate::backend::{Accessibility, AxAction, Capture, Frame, Overlay};
 use crate::fakes::{self, FakeHandles};
 use crate::transport::{MemTransport, mem_pair};
 use std::{
@@ -20,11 +20,8 @@ impl Capture for Desktop {
     fn displays(&self) -> Vec<DisplayInfo> {
         vec![]
     }
-    fn display_bounds(&self, _: u32) -> Option<[f64; 4]> {
-        None
-    }
-    fn windows(&self) -> Vec<privacy::WindowInfo> {
-        vec![]
+    fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+        (display == 1).then_some([0., 0., 800., 600.])
     }
     fn grab(&mut self, _: u32, _: &privacy::CapturePlan) -> Result<Frame, String> {
         unreachable!()
@@ -85,7 +82,7 @@ impl Overlay for Desktop {
 
 fn fixture() -> (Client<MemTransport>, MemTransport, Desktop, FakeHandles) {
     let (tx, rx) = mem_pair();
-    let (mut b, h) = fakes::backends(None);
+    let (mut b, h) = fakes::backends();
     let d = Desktop::default();
     b.capture = Box::new(d.clone());
     b.ax = Box::new(d.clone());
@@ -112,7 +109,7 @@ fn cmd(line: &str) -> WireCommand {
 }
 
 #[test]
-fn point_coordinates_use_the_overlay_and_text_stays_delegated() {
+fn point_coordinates_use_the_overlay_and_text_stays_noop() {
     let (mut c, _, d, h) = fixture();
     for line in [
         r#"point 60 35 "Sample""#,
@@ -141,6 +138,12 @@ fn point_refusals_are_not_successful_noops() {
     for line in ["point 800 10", "point 0 -1", "point 10", "point 10 20 7", "point #1"] {
         assert!(!c.execute(&cmd(line)).ok, "{line}");
     }
+    let mut element = cmd("point #1");
+    element.element = Some(ElementRef {
+        table: "t1".into(),
+        n: 1,
+    });
+    assert_eq!(c.execute(&element).error.as_deref(), Some("no_target_app"));
     let mut lost = cmd("point 0 0");
     lost.frame_seq = Some(99);
     assert_eq!(c.execute(&lost).error.as_deref(), Some("no_frame_mapping"));
@@ -163,53 +166,6 @@ fn point_routing_does_not_change_other_clients() {
     }
     assert!(d.drawn.borrow().is_empty());
     assert!(h.posted.borrow().is_empty() && h.acted.borrow().is_empty());
-}
-
-#[test]
-fn point_at_element_rechecks_the_bound_table_without_posting_input() {
-    let app = TargetBinding { pid: 7, start_time: 1 };
-    let (mut b, h) = fakes::backends(Some(app));
-    let d = Desktop::default();
-    b.overlay = Some(Box::new(d.clone()));
-    let mut cfg = ClientConfig::new("stardive-windows/0.0");
-    cfg.mode = Mode::Background;
-    cfg.scope = CaptureScope::Private {
-        display: 1,
-        binding: app,
-        name: "Fixture".into(),
-    };
-    let (wire, _peer) = mem_pair();
-    let mut c = Client::new(cfg, wire, b);
-    h.tree.borrow_mut().push(privacy::AxNode {
-        role: "button".into(),
-        title: Some("Preview".into()),
-        enabled: true,
-        owner: Some(app),
-        rect: [32, 24, 60, 22],
-        ..Default::default()
-    });
-    assert!(c.capture_once().unwrap());
-    let mut point = cmd(r#"point #1 "7""#);
-    point.mode = Some(Mode::Background);
-    point.readonly_mode = Some(true);
-    point.element = Some(ElementRef {
-        table: "t1".into(),
-        n: 1,
-    });
-    let shown = c.execute(&point);
-    assert!(shown.ok, "{shown:?}");
-    assert_eq!(shown.observed.unwrap()["via"], "overlay");
-    assert_eq!(d.drawn.borrow().as_slice(), ["point"]);
-    assert_eq!(d.args.borrow()["label"], "7");
-    assert_eq!(d.args.borrow()["element"]["x"], 32);
-
-    h.tree.borrow_mut()[0].rect[0] += 1;
-    point.cmd_id = "c2".into();
-    assert_eq!(c.execute(&point).error.as_deref(), Some("stale_target"));
-    assert_eq!(d.drawn.borrow().len(), 1);
-    assert_eq!(h.ax_reads.borrow().as_slice(), [app; 3]);
-    assert!(h.acted.borrow().is_empty());
-    assert!(h.posted.borrow().is_empty());
 }
 
 #[test]
@@ -415,16 +371,11 @@ impl Capture for InspectCap {
     fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
         (display == 1).then_some([0.0, 0.0, 3840.0, 2160.0])
     }
-    fn windows(&self) -> Vec<privacy::WindowInfo> {
-        vec![]
-    }
     fn grab(&mut self, _: u32, _: &privacy::CapturePlan) -> Result<Frame, String> {
         self.grab_with_options(
             1,
             &privacy::CapturePlan {
                 region: [0.0, 0.0, 3840.0, 2160.0],
-                keep: None,
-                windows: None,
             },
             crate::backend::GrabOptions::default(),
         )
@@ -449,7 +400,6 @@ impl Capture for InspectCap {
                 jpeg: fakes::FIXTURE_JPEG.to_vec(),
                 width,
                 height,
-                owner: None,
             },
             crate::backend::FrameCaptureTime::Unsupported,
         ))
@@ -459,7 +409,7 @@ impl Capture for InspectCap {
 #[test]
 fn frame_inspect_advertises_capability_coalesces_requests_and_keeps_display_scale_constant() {
     let (tx, mut peer) = mem_pair();
-    let (mut b, _) = fakes::backends(None);
+    let (mut b, _) = fakes::backends();
     let requests = Rc::new(RefCell::new(Vec::new()));
     b.capture = Box::new(InspectCap {
         requests: Rc::clone(&requests),
@@ -616,103 +566,6 @@ fn frame_inspect_advertises_capability_coalesces_requests_and_keeps_display_scal
     assert!(!c.has_pending_inspect(), "Esc twice KillAll must clear pending inspect");
 }
 
-struct PrivateClickInput;
-impl crate::backend::Input for PrivateClickInput {
-    fn supports_private_click(&self) -> bool {
-        true
-    }
-    fn name(&self) -> &'static str {
-        "win32"
-    }
-    fn post(&mut self, _: &[plan::PlannedEvent], _: Mode, _: Option<TargetBinding>) -> Result<&'static str, String> {
-        Ok("win32")
-    }
-}
-
-#[test]
-fn windows_private_click_session_omits_frame_inspect_to_protect_proof_chain() {
-    let token = "0123456789abcdef".repeat(4);
-    let (tx, mut peer) = mem_pair();
-    let (mut b, _) = fakes::backends(None);
-    b.capture = Box::new(InspectCap {
-        requests: Rc::new(RefCell::new(Vec::new())),
-        display_scale: 1.0,
-    });
-    b.input = Box::new(PrivateClickInput);
-    let mut cfg = ClientConfig::new("stardive-windows/0.1");
-    cfg.mode = Mode::Background;
-    cfg.scope = CaptureScope::Private {
-        display: 1,
-        binding: TargetBinding { pid: 42, start_time: 7 },
-        name: "notepad".into(),
-    };
-    cfg.owner_token = Some(token.clone());
-    let mut c = Client::new(cfg, tx, b);
-
-    // Reply with a valid brain owner_proof matching the nonce in session.create.
-    let t = std::thread::spawn(move || {
-        let mut created_caps = None;
-        for _ in 0..50 {
-            if let Ok(Some(Incoming::Text(txt))) = peer.recv(Duration::from_millis(10)) {
-                let v: Value = serde_json::from_str(&txt).unwrap();
-                if v["type"] == ev::SESSION_CREATE {
-                    let nonce = v["data"]["owner_nonce"].as_str().unwrap();
-                    created_caps = Some(v["data"]["capabilities"].clone());
-                    let proof = crate::owner::proof(&token, crate::owner::Role::Brain, nonce);
-                    peer.send_text(
-                        json!({
-                            "type": "session.created",
-                            "id": "b1",
-                            "session": "s1",
-                            "ts": 0.1,
-                            "data": {
-                                "session": "s1",
-                                "brain": "test",
-                                "mode": "background",
-                                "modes": ["background"],
-                                "owner_proof": proof
-                            }
-                        })
-                        .to_string(),
-                    )
-                    .unwrap();
-                    break;
-                }
-            }
-        }
-        (peer, created_caps.unwrap())
-    });
-    c.start(Duration::from_secs(2)).unwrap();
-    let (mut peer, caps_val) = t.join().unwrap();
-    let caps = caps_val.as_array().unwrap();
-    assert!(caps.iter().any(|v| v == "input.private_click"));
-    assert!(
-        !caps.iter().any(|v| v == "frame.inspect"),
-        "private_click session must not advertise frame.inspect"
-    );
-    assert!(
-        !caps.iter().any(|v| v == "frame.inspect.region"),
-        "private_click session must not advertise frame.inspect.region"
-    );
-    // Even if a peer sends `frame.request` during active Raixis-Qwen private_click,
-    // it must be ignored so private_chain & bound_text stay intact.
-    c.start_live(Some("raixis-realtime:qwen3.8-omni-flash-realtime"), false)
-        .unwrap();
-    peer.send_text(
-        json!({
-            "type": "frame.request",
-            "id": "r_priv",
-            "session": "s1",
-            "ts": 0.2,
-            "data": {"max_edge": 2048}
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let _ = c.pump(Duration::ZERO).unwrap();
-    assert!(!c.has_pending_inspect());
-}
-
 struct InspectRegionCap {
     regions: Rc<RefCell<Vec<Option<[u32; 4]>>>>,
     last_crop: Option<[f64; 4]>,
@@ -730,9 +583,6 @@ impl Capture for InspectRegionCap {
     }
     fn display_bounds(&self, id: u32) -> Option<[f64; 4]> {
         (id == 1).then_some([0.0, 0.0, 3840.0, 2160.0])
-    }
-    fn windows(&self) -> Vec<crate::privacy::WindowInfo> {
-        vec![]
     }
     fn grab(&mut self, d: u32, plan: &privacy::CapturePlan) -> Result<Frame, String> {
         self.grab_with_options(d, plan, crate::backend::GrabOptions::default())
@@ -766,7 +616,6 @@ impl Capture for InspectRegionCap {
                 jpeg: fakes::FIXTURE_JPEG.to_vec(),
                 width,
                 height,
-                owner: None,
             },
             crate::backend::FrameCaptureTime::Unsupported,
         ))
@@ -776,7 +625,7 @@ impl Capture for InspectRegionCap {
 #[test]
 fn frame_inspect_region_advertises_capability_emits_crop_region_and_preserves_full_surface_mappings() {
     let (tx, mut peer) = mem_pair();
-    let (mut b, _) = fakes::backends(None);
+    let (mut b, _) = fakes::backends();
     let regions = Rc::new(RefCell::new(Vec::new()));
     b.capture = Box::new(InspectRegionCap {
         regions: Rc::clone(&regions),
@@ -806,6 +655,7 @@ fn frame_inspect_region_advertises_capability_emits_crop_region_and_preserves_fu
     let caps = created["data"]["capabilities"].as_array().unwrap();
     assert!(caps.iter().any(|v| v == "frame.inspect"));
     assert!(caps.iter().any(|v| v == "frame.inspect.region"));
+    assert!(caps.iter().any(|v| v == "frame.inspect.id"));
 
     // Baseline full-surface frame (seq 1).
     assert!(c.capture_once().unwrap());
@@ -820,6 +670,7 @@ fn frame_inspect_region_advertises_capability_emits_crop_region_and_preserves_fu
     }
     assert_eq!(metas.len(), 1);
     assert!(metas[0].get("crop_region").is_none());
+    assert!(metas[0].get("inspect_id").is_none());
 
     // Invalid region is ignored cleanly.
     peer.send_text(
@@ -836,6 +687,13 @@ fn frame_inspect_region_advertises_capability_emits_crop_region_and_preserves_fu
     let _ = c.pump(Duration::ZERO).unwrap();
     assert!(!c.has_pending_inspect());
 
+    // Superseding a queued crop must replace its ID too, even for the same region.
+    c.handle(&BrainEvent::FrameRequest(FrameRequest {
+        max_edge: 1280,
+        region: Some([120, 380, 330, 326]),
+        inspect_id: std::num::NonZeroU32::new(20),
+    }))
+    .unwrap();
     // Valid region request flows through take_pending_inspect -> capture_inspect and emits crop_region.
     peer.send_text(
         json!({
@@ -843,7 +701,7 @@ fn frame_inspect_region_advertises_capability_emits_crop_region_and_preserves_fu
             "id": "r_roi",
             "session": "s1",
             "ts": 0.3,
-            "data": {"max_edge": 1280, "region": [120, 380, 330, 326]}
+            "data": {"max_edge": 1280, "region": [120, 380, 330, 326], "inspect_id": 21}
         })
         .to_string(),
     )
@@ -863,6 +721,7 @@ fn frame_inspect_region_advertises_capability_emits_crop_region_and_preserves_fu
         }
     }
     assert_eq!(metas.len(), 2);
+    assert_eq!(metas[1]["inspect_id"], 21);
     assert_eq!(metas[1]["width"], 992);
     assert_eq!(metas[1]["height"], 640);
     assert_eq!(metas[1]["crop_region"], json!([120.0, 380.0, 330.0, 326.0]));
@@ -878,7 +737,7 @@ fn frame_inspect_region_advertises_capability_emits_crop_region_and_preserves_fu
             "id": "r_roi2",
             "session": "s1",
             "ts": 0.4,
-            "data": {"max_edge": 1280, "region": [200, 200, 400, 400]}
+            "data": {"max_edge": 1280, "region": [200, 200, 400, 400], "inspect_id": 22}
         })
         .to_string(),
     )
@@ -901,12 +760,22 @@ fn frame_inspect_region_advertises_capability_emits_crop_region_and_preserves_fu
     assert!(c.capture_inspect(full_edge).unwrap());
     assert!(!c.last_inspect_was_roi());
     assert_eq!(*regions.borrow(), vec![None, Some([120, 380, 330, 326]), None]);
+    while let Some(inc) = peer.recv(Duration::ZERO).unwrap() {
+        if let Incoming::Text(t) = inc {
+            let v: Value = serde_json::from_str(&t).unwrap();
+            if v["type"] == ev::FRAME_META {
+                metas.push(v["data"].clone());
+            }
+        }
+    }
+    assert_eq!(metas.len(), 3);
+    assert!(metas[2].get("inspect_id").is_none());
 }
 
 #[test]
 fn gate1_epoch_floor_advances_only_when_live_or_epoch_observed_and_nack_sent() {
     let (tx, _peer) = mem_pair();
-    let (b, h) = fakes::backends(None);
+    let (b, h) = fakes::backends();
     let mut cfg = ClientConfig::new("stardive-windows/0.1");
     cfg.platform = Some("windows".into());
     cfg.mode = Mode::Drive;
@@ -977,7 +846,7 @@ fn gate1_epoch_floor_advances_only_when_live_or_epoch_observed_and_nack_sent() {
 #[test]
 fn send_text_live_provider_followed_immediately_by_user_stop_does_not_poison_epoch_zero() {
     let (tx, _peer) = mem_pair();
-    let (b, h) = fakes::backends(None);
+    let (b, h) = fakes::backends();
     let mut cfg = ClientConfig::new("stardive-windows/0.1");
     cfg.platform = Some("windows".into());
     cfg.mode = Mode::Drive;
@@ -1033,15 +902,11 @@ impl crate::backend::Capture for RecordingRoiCap {
     fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
         (display == 1).then_some([0.0, 0.0, 1280.0, 720.0])
     }
-    fn windows(&self) -> Vec<crate::privacy::WindowInfo> {
-        vec![]
-    }
     fn grab(&mut self, _: u32, _: &crate::privacy::CapturePlan) -> Result<crate::backend::Frame, String> {
         Ok(crate::backend::Frame {
             jpeg: vec![0xFF, 0xD8, 0xFF, 0xD9],
             width: 1280,
             height: 720,
-            owner: None,
         })
     }
     fn check_roi_mutated(&mut self, source_seq: u32, x: i32, y: i32, _radius: u32) -> bool {
@@ -1055,7 +920,7 @@ fn gate3_covers_all_pointer_verbs_and_drag_drop_target_with_zero_delivery_receip
     let checked = Rc::new(RefCell::new(Vec::new()));
     let mutate_point = Rc::new(RefCell::new(None));
     let (tx, _peer) = mem_pair();
-    let (mut b, h) = fakes::backends(None);
+    let (mut b, h) = fakes::backends();
     b.capture = Box::new(RecordingRoiCap {
         checked: Rc::clone(&checked),
         mutate_point: Rc::clone(&mutate_point),
@@ -1109,7 +974,7 @@ fn gate3_covers_all_pointer_verbs_and_drag_drop_target_with_zero_delivery_receip
 #[test]
 fn drive_mode_tracks_agent_busy_only_while_queued_or_holding_input() {
     let (tx, mut peer) = mem_pair();
-    let (b, _) = fakes::backends(None);
+    let (b, _) = fakes::backends();
     let mut cfg = ClientConfig::new("stardive-windows/0.1");
     cfg.platform = Some("windows".into());
     cfg.mode = Mode::Drive;
@@ -1176,15 +1041,11 @@ fn capture_once_preserves_stale_and_unavailable_timestamps_while_idle_confirm_ad
         fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
             (display == 1).then_some([0.0, 0.0, 1920.0, 1080.0])
         }
-        fn windows(&self) -> Vec<privacy::WindowInfo> {
-            vec![]
-        }
         fn grab(&mut self, _: u32, _: &privacy::CapturePlan) -> Result<Frame, String> {
             Ok(Frame {
                 jpeg: fakes::FIXTURE_JPEG.to_vec(),
                 width: 1920,
                 height: 1080,
-                owner: None,
             })
         }
         fn grab_with_options(
@@ -1204,7 +1065,6 @@ fn capture_once_preserves_stale_and_unavailable_timestamps_while_idle_confirm_ad
                     jpeg: fakes::FIXTURE_JPEG.to_vec(),
                     width: 1920,
                     height: 1080,
-                    owner: None,
                 },
                 time,
             ))
@@ -1225,7 +1085,7 @@ fn capture_once_preserves_stale_and_unavailable_timestamps_while_idle_confirm_ad
     }
 
     let (tx, mut peer) = mem_pair();
-    let (mut b, _) = fakes::backends(None);
+    let (mut b, _) = fakes::backends();
     let started = Instant::now() - Duration::from_secs(2);
     let stale = started + Duration::from_millis(250);
     let reported = Rc::new(RefCell::new(crate::backend::FrameCaptureTime::Known(stale)));
