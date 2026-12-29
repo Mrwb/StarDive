@@ -40,6 +40,7 @@ _log = logging.getLogger(__name__)
 _GATE_ERROR_EMIT_COOLDOWN_S = 5.0
 _DRAIN_WAIT_TIMEOUT_S = 1.5
 _DEFAULT_DUPLEX_MAX_PENDING_BYTES = 4 * 1024 * 1024  # 4 MiB OOM safety cap on LazyTransport backlog
+_SPEECH_EVENT_KINDS = frozenset({"begin", "open", "audio", "close", "flush", "probe", "speaker"})
 
 
 @dataclass
@@ -58,6 +59,11 @@ class Speech:
     probe: asyncio.Task | None = None
     verification: asyncio.Task | None = None
     preview: asyncio.Task | None = None
+    preview_t0: float | None = None
+    preview_session_t: float | None = None
+    preview_submit_t: float | None = None
+    preview_first_tok_t: float | None = None
+    preview_consumed: bool = False
     frame: Frame | None = None
     rebound_ts: float | None = None
     permit: SpeakerExecutionLock | None = None
@@ -468,6 +474,9 @@ class QwenDuplex:
                 extra["speaker_similarity"] = round(float(spk.similarity), 3)
         payload = dict(
             c.metrics,
+            trace_sid=self.agent._trace_sid,
+            eou_reason=c.eou.closure.reason,
+            target_silence_ms=c.eou.closure.target_silence_ms,
             utterance_id=int(c.key[1]),
             duration_ms=len(c.eou.pcm_buf) // 32,
             voiced_ms=c.eou.voiced_ms,
@@ -484,6 +493,42 @@ class QwenDuplex:
         self.events.put_nowait((kind, value))
         if self.worker is None or self.worker.done():
             self.worker = asyncio.create_task(self.process())
+
+    def has_pending_speech(self) -> bool:
+        with self._gate_lock:
+            gate_open = self.gate.state == "open"
+        if gate_open or self.current is not None or self.finishing is not None:
+            return True
+        return any(kind in _SPEECH_EVENT_KINDS for kind, _ in getattr(self.events, "_queue", ()))
+
+    def flush_for_pause(self) -> bool:
+        """Close any open gate and finalize an in-flight idle utterance while muting.
+
+        Returns True when a candidate utterance remains to finalize (or is already
+        finalizing), False when completely silent/idle.
+        """
+        close_metrics: dict = {}
+        with self._gate_lock:
+            self._gate_epoch += 1
+            gate_open = self.gate.state == "open"
+            if gate_open and self.audio_eval:
+                close_metrics = self.gate.last_utterance_metrics()
+            self.gate.reset()
+            self.calibrate = True
+        if gate_open:
+            self.put("flush", ("flush", close_metrics))
+            return True
+        queued = list(getattr(self.events, "_queue", ()))
+        has_speech_events = any(kind in _SPEECH_EVENT_KINDS for kind, _ in queued)
+        has_close_or_flush = any(kind in ("close", "flush") for kind, _ in queued)
+        if (
+            (self.current is not None or any(kind in ("begin", "open", "audio") for kind, _ in queued))
+            and not has_close_or_flush
+            and self.finishing is None
+        ):
+            self.put("flush", ("flush", close_metrics))
+            return True
+        return bool(has_speech_events or self.current is not None or self.finishing is not None)
 
     def flush(self):
         if self.gate.state == "open":
@@ -857,6 +902,8 @@ class QwenDuplex:
                 else:
                     # The threshold frame remains unfinished for join(), but later frames can flow.
                     verification.add_done_callback(partial(self._verification_done, queue, c))
+        if queue is self.events and self.worker is my_worker and not self.has_pending_speech():
+            self.agent._should_retire_paused()
 
     def record_voice(self, c, pcm):
         if self.agent.replay:
@@ -1073,10 +1120,25 @@ class QwenDuplex:
             or a.s.frame_hold(frame)
             or a._unconfirmed
             or a._inspect_next_turn
+            or a._voice_question
             or a._pending_confirm is not None
         ):
             return
         c.frame = frame
+        c.preview_t0 = time.monotonic()
+        c.preview_session_t = a.s.clock.now()
+        c.preview_submit_t = None
+        c.preview_first_tok_t = None
+        c.preview_consumed = False
+        a.context.begin_voice(
+            continuing=bool(
+                getattr(c, "busy", False)
+                or getattr(c, "steering", False)
+                or a._checkpoint_paused
+                or a._takeover_paused
+                or a._pending_ask_options
+            )
+        )
         a.context.previewing = True
         outputs = []
         epoch, pcm = self.wire_epoch, bytes(c.eou.pcm_buf)
@@ -1086,6 +1148,8 @@ class QwenDuplex:
         standalone = not self.native_stream and self.current is None
 
         def hold(delta):
+            if c.preview_first_tok_t is None:
+                c.preview_first_tok_t = time.monotonic()
             if not c.eou.hold_mutating_action(delta):
                 outputs.append(delta)
 
@@ -1117,6 +1181,7 @@ class QwenDuplex:
                 if active_preview is None or active_preview.done():
                     a.context.previewing = False
                 return outputs
+            c.preview_submit_t = time.monotonic()
             await self.transport.commit(epoch, int(c.key[1]), audio_pcm=pcm, frame=scaled, on_delta=hold)
             return outputs
 
@@ -1145,6 +1210,7 @@ class QwenDuplex:
             duration_s = c.eou.voiced_ms / 1000
             arbitrate = not self.speaker.too_short(*c.key) and (c.busy or self.rebind or paused_resume_eligible)
             check_stop = self.speaker.can_fast_stop(*c.key, duration_s=duration_s)
+            paused_flush = c.close_reason == "flush" and a._audio_paused
             wait_s = ARBITER_PROBE_WAIT_S if arbitrate else IDLE_PROBE_WAIT_S
             if c.local_card:
                 if c.probe:
@@ -1152,7 +1218,13 @@ class QwenDuplex:
                 # Require the complete utterance, never an optimistic partial transcript.
                 c.transcript = await self.transcribe(pcm)
             elif c.probe:
-                if c.probe.done() or arbitrate or check_stop or self.speaker.state.status != "collecting":
+                if (
+                    c.probe.done()
+                    or arbitrate
+                    or check_stop
+                    or paused_flush
+                    or self.speaker.state.status != "collecting"
+                ):
                     c.awaiting_asr = True
                     try:
                         c.transcript = await _await_probe_bounded(c.probe, wait_s)
@@ -1160,7 +1232,7 @@ class QwenDuplex:
                         c.awaiting_asr = False
                 else:
                     c.probe.cancel()
-            elif (arbitrate or check_stop) and self._has_local_recognizer():
+            elif (arbitrate or check_stop or paused_flush) and self._has_local_recognizer():
                 c.awaiting_asr = True
                 try:
                     c.transcript = await self.transcribe(pcm, timeout_s=wait_s)
@@ -1207,7 +1279,8 @@ class QwenDuplex:
                     a._interrupt_for_voice(stop=True)
                 if had_pending_confirm:
                     await a._emit_reply("已取消该操作。", text_input=False)
-                await a.s.label("Listening")
+                if not a._audio_paused:
+                    await a.s.label("Listening")
                 await self.retire("abort", preserve_goal=False)
             elif c.transcript is not None and decision.branch == "absorb":
                 a._skip_speech(c.replay_id, "filler")
@@ -1251,7 +1324,7 @@ class QwenDuplex:
                 self.current = None
             self.release(c)
 
-    async def prepare_preview(self):
+    async def prepare_preview(self, *, context_changed: bool = False):
         # Resolve speculation before binding the execution step to its frame.
         # stream() consumes the result (including any transport error) only
         # when the preview is still usable.
@@ -1259,12 +1332,17 @@ class QwenDuplex:
         if not c or not c.preview:
             return
         latest = self.agent.s.ring.newest()
-        if latest and c.frame.jpeg == latest.jpeg:
+        if not context_changed and latest and c.frame.jpeg == latest.jpeg:
             await asyncio.wait([c.preview])
             latest = self.agent.s.ring.newest()
-        if not latest or self.agent.s.frame_hold(latest) or c.frame.jpeg != latest.jpeg:
-            await self.retire("frame_changed")
+        if context_changed or not latest or self.agent.s.frame_hold(latest) or c.frame.jpeg != latest.jpeg:
+            await self.retire("context_changed" if context_changed else "frame_changed")
             c.preview = None
+            c.preview_t0 = None
+            c.preview_session_t = None
+            c.preview_submit_t = None
+            c.preview_first_tok_t = None
+            c.preview_consumed = False
             c.released = ()
             c.sent = 0
 
@@ -1293,6 +1371,7 @@ class QwenDuplex:
                 interrupted=c.busy or c.steering or c.rebound_ts is not None,
                 authority=c.authority,
                 local_transcript=c.transcript or "",
+                voiced_ms=c.eou.voiced_ms,
                 speech=c.replay_id,
                 audio_seq=c.seq,
                 speech_cursor=a._cursor_from_pointer(),
@@ -1318,6 +1397,8 @@ class QwenDuplex:
                 yield delta
             return
         if c and pcm and c.preview:
+            c.preview_consumed = True
+            a.context.retire_previous_items = False
             try:
                 outputs = await c.preview
                 for delta in (*c.released, *outputs):

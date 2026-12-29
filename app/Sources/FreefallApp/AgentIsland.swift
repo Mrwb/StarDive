@@ -459,9 +459,10 @@ struct AgentIsland: View {
 
     private var starterRow: some View {
         HStack(spacing: 6) {
-            Text(tr("试试", "Try"))
-                .font(T.caption)
-                .foregroundStyle(Color.white.opacity(0.62))
+            Text(state.mode.title)
+                .font(T.caption.weight(.medium))
+                .foregroundStyle(Color.white.opacity(0.82))
+                .help(state.mode.note)
                 .fixedSize()
             ForEach(AppState.starterTasks) { item in
                 Button {
@@ -479,7 +480,8 @@ struct AgentIsland: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(!session.canRunStarter)
-                .help(item.prompt)
+                .accessibilityHint(state.mode.note)
+                .help(item.prompt + "\n" + state.mode.note)
             }
             Spacer(minLength: 0)
             Button {
@@ -518,7 +520,7 @@ struct AgentIsland: View {
         .help(state.mode.note)
     }
 
-    private var moreMenuSections: [SeedMenuSection] {
+    var moreMenuSections: [SeedMenuSection] {
         let modeItems = InputMode.allCases.map { item -> SeedMenuItem in
             SeedMenuItem(
                 id: "mode-\(item.rawValue)",
@@ -588,6 +590,7 @@ struct AgentIsland: View {
 
         var navItems = [
             SeedMenuItem(id: "history", title: tr("任务记录", "History"), symbol: "clock", action: state.showHistory),
+            SeedMenuItem(id: "guide", title: tr("使用指南…", "Quick Guide…"), symbol: "book", action: state.showGuide),
             SeedMenuItem(id: "settings", title: tr("设置…", "Settings…"), symbol: "slider.horizontal.3") {
                 state.showSettings(.general)
             },

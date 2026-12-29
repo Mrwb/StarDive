@@ -391,7 +391,7 @@ final class AppState: ObservableObject {
             ),
             StarterTask(
                 id: "organize-todos",
-                title: tr("后台帮我整理", "Extract to-dos"),
+                title: tr("整理待办", "Extract to-dos"),
                 prompt: tr("帮我把当前窗口里的主要信息整理成待办清单，先给我看结果", "Extract the main items from the current window into a to-do list and show me first")
             ),
             StarterTask(
@@ -1091,7 +1091,10 @@ final class AppState: ObservableObject {
         listeningPaused = true
         pausedByIdleSilence = byIdleSilence
         if live || stopDraining {
-            let discardBeforeStop = live && (!hasActiveTask || !keepTask)
+            // Manual idle mute in StarDive omits discard so the brain can flush and
+            // gate-verify a just-spoken utterance before retiring the muted stream;
+            // silence timeout, hard stops, and non-StarDive streams still discard first.
+            let discardBeforeStop = live && (!keepTask || byIdleSilence || (!hasActiveTask && !usesStarDive))
             endLive(notify: true, keepTask: keepTask, discardAudioFirst: discardBeforeStop)
         }
     }
@@ -1261,6 +1264,7 @@ final class AppState: ObservableObject {
     @Published var settingsPane: SettingsView.Pane? = .general
     var showSettings: (SettingsView.Pane) -> Void = { _ in }
     var showHistory: () -> Void = {}
+    var showGuide: () -> Void = {}
     var showFeedback: (UserFeedback.Context) -> Void = { _ in }
     @Published var feedbackContext = UserFeedback.Context(source: .menuBar)
     @Published var feedbackSubmitting = false
@@ -2136,12 +2140,13 @@ final class AppState: ObservableObject {
         connect()
     }
 
-    func acceptDisclosure() {
+    func acceptDisclosure(connectIfNeeded: Bool = true) {
         let wanted = needsDisclosure  // something tried to connect before
         let liveWanted = wantsLive
         consent.accept(shownRecipients)
         needsDisclosure = false
         wantsLive = false
+        guard connectIfNeeded else { return }
         if !firstLook && demo != .running {
             reportActivationFunnel("share_selected", mode: mode.rawValue)
         }
@@ -2504,6 +2509,7 @@ final class AppState: ObservableObject {
         configureLiveCapabilities(&cfg)
         cfg.confirmCountdown = confirmationWait
         cfg.pointerTolerance = pointerTolerance
+        cfg.takeoverCooldownSeconds = 0.45
         cfg.drawingsVisible = drawingsVisible
         overlay.drawing.setVisibleToModel(drawingsVisible)
         cfg.speakLive = liveVoice
@@ -2551,6 +2557,10 @@ final class AppState: ObservableObject {
     /// What the app does with a session's events. Separate from opening it,
     /// so tests can drive a session that never connects anywhere.
     func wire(_ s: ClientSession) {
+        s.events.userTextSent = { [weak self, weak s] in
+            guard let self, let s, self.session === s, !self.firstLook, self.demo != .running else { return }
+            self.reportActivationFunnel("first_command_sent", mode: s.config.mode.rawValue)
+        }
         liveConfirmation = nil
         s.confirmCountdown = confirmationWait
         s.events.connected = { [weak self, weak s] created in
@@ -2589,7 +2599,10 @@ final class AppState: ObservableObject {
             }
             if !self.firstLook { self.sendMemory() }  // before any queued request, so its plan gets it
             if !self.usesSeedModel || self.quietSessions || self.firstLook {
-                self.sendQueuedText(to: s)
+                let queued = self.pendingText
+                self.pendingText.removeAll()
+                queued.forEach { self.session?.sendText($0.text, replay: $0.replay,
+                                                        liveProvider: $0.replay ? nil : self.textLiveProvider) }
             }
             if self.reconnectAttempt > 0 {  // back after a drop: say so
                 self.reconnectAttempt = 0
@@ -2618,7 +2631,22 @@ final class AppState: ObservableObject {
             self.status = .unreachable(why)
             self.failPending(why)
             self.cancelCaptureInput()
-            if lost { self.recover(after: why) }
+            if s.inputMonitoringFailed {
+                // Do not let automatic reconnect restart a session without its kill switch.
+                self.reconnectWork?.cancel()
+                self.reconnectAttempt = 0
+                self.clearAwaitingTarget(restoreDraft: true)
+                self.session = nil
+                self.status = .off
+                let control = ControlPermission.displayName()
+                self.notify(CompanionNotice(
+                    short: tr("输入监控中断，已停止操作", "Input monitoring lost. Task stopped."),
+                    full: tr("已停止操作和收音。请在系统设置中检查 StarDive 的「输入监控」和「\(control)」权限，然后重新连接并发出指令。",
+                             "Control and listening stopped. Check Input Monitoring and \(control) for StarDive in System Settings, then reconnect and send your request again.")
+                ), state: .error, pane: .privacy)
+            } else if lost {
+                self.recover(after: why)
+            }
         }
         s.events.frame = { [weak self, weak s] _ in
             guard let self, let s, self.session === s else { return }
@@ -2649,7 +2677,10 @@ final class AppState: ObservableObject {
             self.arkCaptureIssue = nil
             guard self.disclosureAccepted else { return }
             self.resumeLiveStart()
-            self.sendQueuedText(to: s)
+            let requests = self.pendingText
+            self.pendingText.removeAll()
+            requests.forEach { s.sendText($0.text, replay: $0.replay,
+                                          liveProvider: $0.replay ? nil : self.textLiveProvider) }
         }
         s.events.willMoveCapture = { [weak self, weak s] in
             guard let self, let s, self.session === s else { return }
@@ -2663,6 +2694,10 @@ final class AppState: ObservableObject {
         }
         s.events.sharingEnded = { [weak self, weak s] reason in
             guard let self, let s, self.session === s else { return }
+            // Keep unsent text editable without replaying it into a new scope.
+            if self.canRestoreDraft, let unsent = self.pendingText.first(where: { !$0.replay }) {
+                self.draft = unsent.originalDraft ?? unsent.text
+            }
             self.linkedDisplays = nil
             self.reviewDisplays = true
             self.refreshTestScope()
@@ -3058,18 +3093,6 @@ final class AppState: ObservableObject {
         }
     }
 
-    private func sendQueuedText(to client: ClientSession) {
-        let requests = pendingText
-        pendingText.removeAll()
-        for request in requests {
-            let sent = client.sendText(request.text, replay: request.replay,
-                                       liveProvider: request.replay ? nil : textLiveProvider)
-            if sent && !request.replay && !firstLook && demo != .running {
-                reportActivationFunnel("first_command_sent", mode: mode.rawValue)
-            }
-        }
-    }
-
     /// `replay`: History replay. The title may have been written by the model
     /// or Live model, so the brain starts it as a model task (origin "model")
     /// and it never becomes a remembered task or preference.
@@ -3084,6 +3107,15 @@ final class AppState: ObservableObject {
         if let problem = checkReadiness(for: .typed) {
             notify(CompanionNotice(short: problem.short, full: problem.full), state: .error)
             return  // the draft stays, so the request can be sent again once it is fixed
+        }
+        if captureMode == .screen, reviewDisplays {
+            // Reconfirming a display can widen the sharing scope. Preserve
+            // the draft but never arm an automatic send or app-picker timeout.
+            if !replay, draft.isEmpty { draft = text }
+            showProblem(tr("请重新确认共享显示器，再手动发送指令。", "Review the shared displays, then send your request again."),
+                        pane: .privacy)
+            showSettings(.privacy)
+            return
         }
         if needsTarget {
             var request = PendingText(text: t, replay: replay)
@@ -3115,9 +3147,6 @@ final class AppState: ObservableObject {
         if let session, status == .connected, disclosureAccepted, !usesSeedModel || arkFrameReady || quietSessions {
             session.sendText(t, replay: replay, liveProvider: replay ? nil : textLiveProvider)
             if !replay { draft = "" }
-            if !replay && !firstLook && demo != .running {
-                reportActivationFunnel("first_command_sent", mode: mode.rawValue)
-            }
         } else {
             // Sent once the session is up (the brain may take a few seconds to start).
             if usesSeedModel && !quietSessions && !firstLook {
@@ -4004,7 +4033,12 @@ final class AppState: ObservableObject {
             overlay.model.showError(microphoneFailureMessage(failure))
             return
         }
-        session?.endAudio()
+        guard session?.endAudio() == true else {
+            let message = tr("语音传输不完整，请重新按住说话。", "Incomplete audio. Hold to speak again.")
+            overlay.model.showError(message)
+            showProblem(message)
+            return
+        }
         overlay.model.set(state: .thinking)
     }
 
@@ -4021,7 +4055,10 @@ final class AppState: ObservableObject {
 
     @MainActor func selectMicrophoneProfile() {
         let device = resolvedMicrophone
-        micCalibration.select(micUid: device?.uid ?? "default", deviceName: device?.name ?? "")
+        let uid = device?.uid ?? "default"
+        let name = device?.name ?? ""
+        micCalibration.select(micUid: uid, deviceName: name)
+        speakerProfile.select(micUid: uid, deviceName: name)
     }
 
     /// The saved microphone when it is connected; nil = system default.
@@ -4958,21 +4995,41 @@ final class PermissionsModel: ObservableObject {
             grants = current
         }
     }
-    /// This app's grants as `InputReadiness` reads them (no prompt).
-    static var current: InputReadiness.Permissions {
-        let mic: InputReadiness.Microphone = switch AVCaptureDevice.authorizationStatus(for: .audio) {
+    static func evaluate(
+        screenRecording: Bool,
+        axTrusted: Bool,
+        canPostEvents: Bool,
+        microphone: AVAuthorizationStatus
+    ) -> InputReadiness.Permissions {
+        let mic: InputReadiness.Microphone = switch microphone {
         case .authorized: .allowed
         case .denied: .denied
         case .restricted: .restricted
         default: .notAsked
         }
-        return InputReadiness.Permissions(screenRecording: CGPreflightScreenCaptureAccess(),
-                                          accessibility: AXIsProcessTrusted(), microphone: mic)
+        return InputReadiness.Permissions(
+            screenRecording: screenRecording,
+            accessibility: axTrusted && canPostEvents,
+            microphone: mic
+        )
+    }
+
+    static func isAllGranted(_ permissions: InputReadiness.Permissions) -> Bool {
+        permissions.accessibility && permissions.screenRecording && permissions.microphone == .allowed
+    }
+
+    /// This app's grants as `InputReadiness` reads them (no prompt).
+    static var current: InputReadiness.Permissions {
+        evaluate(
+            screenRecording: CGPreflightScreenCaptureAccess(),
+            axTrusted: AXIsProcessTrusted(),
+            canPostEvents: CGEventPoster.canPost,
+            microphone: AVCaptureDevice.authorizationStatus(for: .audio)
+        )
     }
     /// Accessibility, Screen Recording and Microphone are all allowed (no prompt).
     static var allGranted: Bool {
-        AXIsProcessTrusted() && CGPreflightScreenCaptureAccess()
-            && AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+        isAllGranted(current)
     }
     /// A recent frame can spare a repeat prompt. It never changes the reported grant.
     static func shouldRequestScreenRecording(preflight: Bool, lastFrame: Date?, now: Date = Date()) -> Bool {
