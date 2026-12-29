@@ -170,6 +170,11 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "max_tokens",
         "max_turns",
         "max_seconds",
+        "live_max_tokens",
+        "live_max_steps",
+        "live_max_seconds",
+        "live_stall_limit",
+        "live_milestone_interval",
         "ring_size",
         "fps",
         "max_edge",
@@ -238,11 +243,12 @@ DRIVE_MAX_TURNS_HARD = 16
 
 # Fast-brain progress-driven autonomy guardrails (invisible to model prompts;
 # stall/oscillation detection halts real loops early while allowing long
-# multi-step research/production workflows to proceed uninterrupted).
-LIVE_DEFAULT_MAX_STEPS = 64
+# multi-step workflows and games to run without a default total-token/step/time cap;
+# users may opt into a finite cumulative token budget via live_max_tokens).
+LIVE_DEFAULT_MAX_STEPS = 0
 LIVE_DEFAULT_STALL_LIMIT = 5.0
-LIVE_DEFAULT_MAX_SECONDS = 300.0
-LIVE_DEFAULT_MAX_TOKENS = 250_000
+LIVE_DEFAULT_MAX_SECONDS = 0.0
+LIVE_DEFAULT_MAX_TOKENS = 0
 LIVE_DEFAULT_MILESTONE_INTERVAL = 12
 
 
@@ -738,8 +744,8 @@ def load_config(
             "max_turns must be 0 (the mode's default) or more "
             "(check --max-turns, FREEFALL_MAX_TURNS or the config file)"
         )
-    if cfg.live_max_steps < 1:
-        raise ConfigError("live_max_steps must be at least 1 (check FREEFALL_LIVE_MAX_STEPS or the config file)")
+    if cfg.live_max_steps < 0:
+        raise ConfigError("live_max_steps must be 0 or more (check FREEFALL_LIVE_MAX_STEPS or the config file)")
     if cfg.live_stall_limit < 0:
         raise ConfigError("live_stall_limit must be 0 or more (check FREEFALL_LIVE_STALL_LIMIT or the config file)")
     if cfg.live_max_seconds < 0:

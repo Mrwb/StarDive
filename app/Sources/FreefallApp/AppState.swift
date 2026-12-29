@@ -764,18 +764,21 @@ final class AppState: ObservableObject {
                 cancelLiveStart()
                 replay.disconnected()
             }
+            flushPendingTaskTokenLimitApply()
         }
     }
     @Published var label: BuddyState = .idle {
         didSet {
             if menuBarActivity.isActive { cancelLiveStart() }
             refreshIdleSilenceTimer()
+            flushPendingTaskTokenLimitApply()
         }
     }
     @Published var tasks: [TaskRecord] = [] {
         didSet {
             if awaitingLiveStart && current != nil { cancelLiveStart() }
             refreshIdleSilenceTimer()
+            flushPendingTaskTokenLimitApply()
         }
     }
     private var editedWhilePending = false
@@ -785,12 +788,15 @@ final class AppState: ObservableObject {
             if !pendingText.isEmpty && draft != oldValue { editedWhilePending = true }
         }
     }
-    @Published var listening = false
+    @Published var listening = false {
+        didSet { flushPendingTaskTokenLimitApply() }
+    }
     private var answerOwnedQuestion = false
     @Published var turnProgress: TurnProgress = .idle {
         didSet {
             if turnProgress != .question { answerOwnedQuestion = false }
             refreshIdleSilenceTimer()
+            flushPendingTaskTokenLimitApply()
         }
     }
     var progressTimer: DispatchWorkItem?
@@ -953,6 +959,70 @@ final class AppState: ObservableObject {
         [0, 1, 3, 5, 10].contains(raw) ? raw : defaultIdlePauseMinutes
     }
 
+    static let defaultTaskTokenLimit = 0
+    static let validTaskTokenLimits: [Int] = [0, 1_000_000, 2_000_000, 5_000_000]
+    static var taskTokenLimitOptions: [(tokens: Int, title: String)] {
+        [
+            (0, tr("无限制（默认）", "Unlimited (default)")),
+            (1_000_000, tr("100 万 Token", "1M tokens")),
+            (2_000_000, tr("200 万 Token", "2M tokens")),
+            (5_000_000, tr("500 万 Token", "5M tokens")),
+        ]
+    }
+
+    static func isValidTaskTokenLimit(_ raw: Int) -> Bool {
+        validTaskTokenLimits.contains(raw)
+    }
+
+    static func normalizedTaskTokenLimit(_ raw: Int) -> Int {
+        isValidTaskTokenLimit(raw) ? raw : defaultTaskTokenLimit
+    }
+
+    private var pendingTaskTokenLimitApply = false
+    private var lastCommittedTaskTokenLimit: Int
+
+    var showsTaskTokenLimitSetting: Bool {
+        edition == .official || usesStarDive
+    }
+
+    private var isPendingLiveConfirmation: Bool {
+        if case .pending = liveConfirmation { return true }
+        return false
+    }
+
+    var canApplyTaskTokenLimitNow: Bool {
+        !hasActiveTask
+            && turnProgress != .question
+            && !listening
+            && !awaitingLiveStart
+            && !isPendingLiveConfirmation
+    }
+
+    func flushPendingTaskTokenLimitApply() {
+        guard pendingTaskTokenLimitApply, canApplyTaskTokenLimitNow else { return }
+        pendingTaskTokenLimitApply = false
+        applyBrainSettings()
+    }
+
+    @Published var taskTokenLimit: Int {
+        didSet {
+            let normalized = Self.normalizedTaskTokenLimit(taskTokenLimit)
+            if taskTokenLimit != normalized {
+                taskTokenLimit = normalized
+                return
+            }
+            guard taskTokenLimit != lastCommittedTaskTokenLimit else { return }
+            lastCommittedTaskTokenLimit = taskTokenLimit
+            defaults.set(taskTokenLimit, forKey: "taskTokenLimit")
+            if canApplyTaskTokenLimitNow {
+                pendingTaskTokenLimitApply = false
+                applyBrainSettings()
+            } else {
+                pendingTaskTokenLimitApply = true
+            }
+        }
+    }
+
     @Published var idlePauseMinutes: Int {
         didSet {
             let normalized = Self.normalizedIdlePauseMinutes(idlePauseMinutes)
@@ -1060,7 +1130,9 @@ final class AppState: ObservableObject {
 
     // Ephemeral feedback for Live actions without a task in Recent. Never retain the prompt text.
     private enum LiveConfirmation: Equatable { case pending(String), unconfirmed }
-    @Published private var liveConfirmation: LiveConfirmation?
+    @Published private var liveConfirmation: LiveConfirmation? {
+        didSet { flushPendingTaskTokenLimitApply() }
+    }
 
     var liveConfirmationNote: String? {
         guard live, status == .connected, current == nil, !answerIsProblem,
@@ -1205,7 +1277,9 @@ final class AppState: ObservableObject {
     @Published var liveReady = false {
         didSet { refreshIdleSilenceTimer(forceReset: liveReady) }
     }
-    @Published private(set) var drainingLiveTask = false
+    @Published private(set) var drainingLiveTask = false {
+        didSet { flushPendingTaskTokenLimitApply() }
+    }
     @Published var micBars: Int?
     @Published var barDetail = ""
     @Published var settingsPane: SettingsView.Pane? = .general
@@ -1240,7 +1314,9 @@ final class AppState: ObservableObject {
         barDetail = ""
         connect()
     }
-    @Published private(set) var pendingDecision: BuddyModel.Confirm?
+    @Published private(set) var pendingDecision: BuddyModel.Confirm? {
+        didSet { flushPendingTaskTokenLimitApply() }
+    }
     private var confirmObservation: AnyCancellable?
 
     func decline(_ displayed: BuddyModel.Confirm) {
@@ -1495,6 +1571,7 @@ final class AppState: ObservableObject {
                 pendingTicket = UUID()
                 editedWhilePending = false
             } else { cancelLiveStart() }
+            flushPendingTaskTokenLimitApply()
         }
     }
     var session: ClientSession? {
@@ -1574,7 +1651,9 @@ final class AppState: ObservableObject {
     static let noAudioWarning = tr("未收到麦克风音频", "No microphone audio")
     var confirmStarted: [String: Date] = [:]
     /// The brain session task and command ids belong to (set on connect).
-    var brainSession: String?
+    var brainSession: String? {
+        didSet { flushPendingTaskTokenLimitApply() }
+    }
 
     /// `store`: where settings persist (default: `AppState.store`, read once here).
     init(store: UserDefaults = AppState.store, memory: MemoryStore = MemoryStore(),
@@ -1679,6 +1758,20 @@ final class AppState: ObservableObject {
         idlePauseMinutes = d.object(forKey: "idlePauseMinutes") != nil
             ? Self.normalizedIdlePauseMinutes(d.integer(forKey: "idlePauseMinutes"))
             : Self.defaultIdlePauseMinutes
+        let initialTaskTokenLimit: Int
+        if d.object(forKey: "taskTokenLimit") != nil {
+            let storedLimit = d.integer(forKey: "taskTokenLimit")
+            if Self.isValidTaskTokenLimit(storedLimit) {
+                initialTaskTokenLimit = storedLimit
+            } else {
+                d.removeObject(forKey: "taskTokenLimit")
+                initialTaskTokenLimit = Self.defaultTaskTokenLimit
+            }
+        } else {
+            initialTaskTokenLimit = Self.defaultTaskTokenLimit
+        }
+        taskTokenLimit = initialTaskTokenLimit
+        lastCommittedTaskTokenLimit = initialTaskTokenLimit
         liveProvider = LiveProviders.forApp(d.string(forKey: "liveProvider"), edition: edition)
         stardiveForArk = d.bool(forKey: "stardiveForArk")
         realtimeOnWake = d.string(forKey: "realtimeOnWake")
@@ -1874,6 +1967,10 @@ final class AppState: ObservableObject {
         if let uid = resolvedMicrophone?.uid, !uid.isEmpty { env["FREEFALL_MIC_UID"] = uid }
         if usesHostedJev { env["FREEFALL_JEV_GATEWAY"] = "raixis" }
         if selectedLiveProvider == LiveProviders.qwenDirect { env["FREEFALL_BAILIAN_PLATFORM"] = "qianwen" }
+        if taskTokenLimit != Self.defaultTaskTokenLimit
+            || (defaults.object(forKey: "taskTokenLimit") != nil && Self.isValidTaskTokenLimit(defaults.integer(forKey: "taskTokenLimit"))) {
+            env["FREEFALL_LIVE_MAX_TOKENS"] = String(taskTokenLimit)
+        }
         if edition == .openSource {
             var appVendors: [String] = []
             if provider == "Local", let url = configuredLocalModelBaseURL {
@@ -2823,8 +2920,8 @@ final class AppState: ObservableObject {
             self.label = BuddyState(label: l.label)
             switch self.label {
             case .paused: self.progress(.idle)
-            case .thinking where self.turnProgress != .failedStep: self.progress(.thinking)
-            case .working where self.turnProgress != .failedStep: self.progress(.working)
+            case .thinking: self.progress(.thinking)
+            case .working: self.progress(.working)
             case .listening, .idle:
                 if !self.drainingLiveTask && (self.turnProgress == .working || self.turnProgress == .thinking || self.turnProgress == .waiting) {
                     self.progress(.idle)
@@ -3475,7 +3572,9 @@ final class AppState: ObservableObject {
 
     // Only an explicit island invocation can arm this. A new connection,
     // disclosure or user action must never inherit permission to start audio.
-    @Published private var liveStartDeadline: TimeInterval?
+    @Published private var liveStartDeadline: TimeInterval? {
+        didSet { flushPendingTaskTokenLimitApply() }
+    }
     var awaitingLiveStart: Bool { liveStartDeadline != nil }
     private var liveStartTimeout: DispatchWorkItem?
 
@@ -4184,9 +4283,7 @@ final class AppState: ObservableObject {
             let result = !out.ok ? "执行失败" : "客户端已回执"
             run.archive.event("action", detail: "\(label) · \(result)")
         }
-        if !out.ok {
-            progress(.failedStep)
-        } else if turnProgress == .working {
+        if turnProgress == .working {
             progress(current == nil ? .idle : .thinking)
         }
         var s = Step.executed(c, out)
