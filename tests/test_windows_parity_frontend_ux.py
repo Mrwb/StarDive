@@ -147,7 +147,7 @@ const en = ctx.StarDiveGuide.build({{
 }});
 console.log(JSON.stringify({{ zh, en }}));
 """
-    proc = subprocess.run([node_bin, "-e", script], capture_output=True, text=True, check=True)
+    proc = subprocess.run([node_bin, "-e", script], capture_output=True, encoding="utf-8", check=True)
     data = json.loads(proc.stdout)
 
     zh = data["zh"]
