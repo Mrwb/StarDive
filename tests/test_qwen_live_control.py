@@ -100,7 +100,7 @@ def test_live_input_requires_ack_and_replans_on_latest_screen(outcome, tmp_path)
             assert not s.pending and not s.acting
             if outcome == "success":
                 assert client.commands == ["click 320 200", 'type "correct"']
-                assert client.answers == ["未能核实文字是否写入目标输入框。\n模型回复「verified」"]
+                assert client.answers == ["verified"]
             elif outcome == "frozen":
                 assert client.commands == ["click 320 200"] * 2
                 assert client.answers == ["ok"]
@@ -111,7 +111,7 @@ def test_live_input_requires_ack_and_replans_on_latest_screen(outcome, tmp_path)
             await agent.close()
         rows = [json.loads(line) for line in agent.flywheel.trajectory_path.read_text().splitlines()]
         if outcome == "success":
-            assert [r["payload"]["status"] for r in rows if r["kind"] == "turn_end"] == ["unknown"]
+            assert [r["payload"]["status"] for r in rows if r["kind"] == "turn_end"] == ["done"]
         if outcome == "takeover":
             assert agent.stats["takeovers"] == 1
             assert [r["payload"]["scope"] for r in rows if r["kind"] == "takeover"] == ["input"]
@@ -1086,26 +1086,30 @@ def test_direct_sends_detected_speech_early_only_in_the_native_session(monkeypat
             if case == "held":
                 s.frames_held = ("secure", s.clock.now())
             agent = s.live
-            agent.duplex.gate = speech_gate()
+            ctrl = agent.native_vad or agent.duplex
+            ctrl.gate = speech_gate()
             agent.feed_audio(bytes(960 * 10) + _pcm24k_tone(40))
-            await agent.duplex.events.join()
+            await ctrl.events.join()
             dial.assert_not_called()
             agent.feed_audio(_pcm24k_tone(300))
-            await agent.duplex.events.join()
-            assert agent.duplex.gate.state == "open"
+            await ctrl.events.join()
             if case == "held":
                 dial.assert_not_called()
                 assert not peer.sent and not peer.audio
                 assert agent.turn is None
                 agent.feed_audio(bytes(960 * 35))
-                await agent.duplex.events.join()
-                assert agent.duplex.gate.state == "closed"
+                await ctrl.events.join()
+                assert ctrl.gate.state == "closed"
                 assert not peer.audio
+            else:
+                assert ctrl.gate.state == "open"
             assert agent.turn is None
             if case == "direct":
                 await asyncio.wait_for(peer.appended.wait(), 2)
                 dial.assert_awaited_once()
-                assert peer.audio and {m["type"] for m in peer.sent} == {"session.update", "input_audio_buffer.append"}
+                sent_types = {m["type"] for m in peer.sent}
+                assert peer.audio and {"session.update", "input_audio_buffer.append"} <= sent_types
+                assert sent_types <= {"session.update", "input_audio_buffer.append", "input_image_buffer.append"}
             else:
                 dial.assert_not_called()
                 assert not peer.sent
@@ -1736,7 +1740,8 @@ def test_audio_samples_shared_cursor_at_speech_end(case):
                 assert not marked[1]
                 assert "cursor=(250,500)" in sent[0]
                 assert all("display_origin" not in text and "pt_per_px" not in text for text in sent)
-                assert "指代" in sent[0] and "click" in sent[0]
+                # Cursor deixis explanation lives once in static system prompt rather than repeating 90 chars per turn.
+                assert "表示语音结束时用户的鼠标位置" not in sent[0]
                 assert "cursor=" not in sent[1]
             else:
                 assert "cursor=" not in sent[0]
@@ -2041,7 +2046,7 @@ def test_filler_keeps_the_pending_click_and_resumes_only_the_next_step(monkeypat
                 release.set()
                 await old
                 assert client.commands == ["click 320 200", 'type "next"']
-                assert client.answers == ["未能核实文字是否写入目标输入框。\n模型回复「ok」"]
+                assert client.answers == ["ok"]
                 assert agent.stats["turns"] == 1
         finally:
             release.set()

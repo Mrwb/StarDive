@@ -3,6 +3,11 @@ const {chromium}=require("playwright");
 const fs=require("node:fs"),path=require("node:path"),assert=require("node:assert/strict");
 const evidence=path.resolve(process.argv[2]);
 const assets=path.resolve(__dirname,"../ui");
+const windows=JSON.parse(fs.readFileSync(path.resolve(__dirname,"../src-tauri/tauri.conf.json"),"utf8")).app.windows;
+const main=windows.find(w=>w.label==="main");
+assert.deepEqual([main.title,main.width,main.height],["StarDive",862,622]);
+for(const flag of ["decorations","minimizable","maximizable","closable","resizable"])assert.equal(main[flag],true);
+for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,false);
 (async()=>{
  const browser=await chromium.launch({channel:process.platform==="win32"?"msedge":"chrome",headless:true});
  try {
@@ -16,7 +21,7 @@ const assets=path.resolve(__dirname,"../ui");
   });
   await page.addInitScript(()=>{
     window.calls=[];
-    window.funnel=[];
+    window.funnel=[];window.setupWakes=0;
     window.owner=JSON.parse(sessionStorage.getItem("ownerFixture")||"null");
     window.micRequests=0;
     if(sessionStorage.loggedOut)window.account={signed:false};
@@ -37,6 +42,7 @@ const assets=path.resolve(__dirname,"../ui");
     window.prepares=0;
     window.__TAURI__={event:{listen(name,fn){if(name==="voice-model-progress")window.modelProgress=fn;}},core:{invoke:async(name,args={})=>{
       const {req}=args||{};
+      if(name==="panel"&&args.action==="setup-complete"){window.setupWakes++;return;}
       if(name==="island_activity")return window.islandActive===true;
       if(name==="official_build")return localStorage.edition!=="opensource";
       if(name==="set_overlay_visible"){(window.overlayCalls??=[]).push(Boolean(args.visible));return Boolean(args.visible);}
@@ -229,6 +235,7 @@ const assets=path.resolve(__dirname,"../ui");
   assert.equal(await page.inputValue("#obTarget"),"one");
   await page.click("#obClose");
   assert.deepEqual(await page.evaluate(()=>funnel),[],"cancelling the guide grants nothing");
+  assert.equal(await page.evaluate(()=>setupWakes),0);
   assert.equal(await page.evaluate(()=>localStorage.prefs),undefined);
   await page.reload();
   await page.waitForSelector("#modes button");
@@ -597,8 +604,15 @@ const assets=path.resolve(__dirname,"../ui");
   assert.deepEqual(await page.evaluate(()=>window.shortcutCalls),["LeftShift+Z"]);
   assert.equal(await page.innerText("#voiceShortcutCap"),"左 Shift + Z");
   await page.setViewportSize({width:750,height:550});
+  assert.deepEqual(await page.locator("nav button").allTextContents(),["通用与快捷键","账号与语音","隐私与安全","关于"]);
+  await page.click("#sideFeedback");
+  assert.equal(await page.evaluate(()=>document.activeElement.id),"feedbackHeading");
+  assert.equal(await page.isVisible("#officialFeedbackCard"),true);
+  assert.equal(await page.isVisible("#open"),false);
   for(const i of [0,1,2,3]){
     await page.click('[data-page="'+i+'"]');
+    assert.equal(await page.isVisible("#stop"),i===0||i===2);
+    assert.equal(await page.locator('nav [aria-current="page"]').getAttribute("data-page"),String(i));
     const buttons=page.locator("#tabs button");
     for(let j=0;j<Math.max(1,await buttons.count());j++){
       if(await buttons.count())await buttons.nth(j).click();
@@ -852,6 +866,9 @@ const assets=path.resolve(__dirname,"../ui");
   await security();
   assert.equal(await page.isChecked("#confirmRisky"),false);
   assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).confirmRisky),true);
+  await page.click("#sideFeedback");
+  assert.equal(await page.isVisible("#ossFeedbackCard"),true);
+  assert.deepEqual(await page.locator("nav button").allTextContents(),["通用与快捷键","模型与语音","隐私与安全","高级与关于"]);
   await page.evaluate(()=>localStorage["prefs-oss"]=JSON.stringify({provider:"raixis"}));
   await page.reload();
   await page.click('[data-jump="3"]');
@@ -945,6 +962,9 @@ const assets=path.resolve(__dirname,"../ui");
   await page.click("#vwCancel");
   await page.waitForSelector("#obSharing");
   assert.equal(await page.evaluate(()=>owner.migrated&&!owner.enrolled),true);
+  await page.click("#obNext:enabled");
+  assert.equal(await page.evaluate(()=>setupWakes),1,"wake the island only after the user finishes setup");
+  assert.equal(await page.evaluate(()=>micRequests),1,"the guide must never start a new recording");
   await page.evaluate(()=>{
     sessionStorage.removeItem("loggedOut");
     sessionStorage.removeItem("ownerFixture");
@@ -1002,9 +1022,42 @@ const assets=path.resolve(__dirname,"../ui");
   await page.click('[data-page="1"]');
   await page.click("#whoami");
   await page.waitForFunction(()=>document.querySelector("#liveKind").textContent.includes("千问"));
+  await page.setViewportSize({width:main.width,height:main.height});
   for(const [group,tab,name] of [[0,0,"general"],[0,1,"shortcuts"],[1,0,"models"],[1,1,"voice"],[2,0,"privacy"],[2,1,"safety"],[3,0,"about"],[4,0,"history"]]){
-    await page.click('[data-page="'+group+'"]');
+    if(group===4)await page.click("#showHistory");
+    else await page.click('[data-page="'+group+'"]');
     if(tab)await page.click("#tabs button:last-child");
+    if(group===0&&tab)assert.equal(await page.isVisible("#open"),true);
+    if(group===1&&tab){
+      assert.equal((await page.locator("aside").boundingBox()).width,217);
+      assert.equal((await page.locator("#tabs").boundingBox()).width,248);
+      // Mac Theme.Palette's default paper variant, checked after the CSS cascade.
+      const samples=[
+        ["#settings","backgroundColor","#ffffff","#16181d"],
+        ["aside","backgroundColor","#f5f6f8","#1e2128"],
+        ["nav .active","backgroundColor","#ffffff","#2b303b"],
+        ["nav .active svg","color","#0055d4","#6ba6ff"],
+        ["h1","color","#111318","#f5f6fa"],
+        ["#tabs","backgroundColor","#e8ebf1","#12141a"],
+        ["#tabs .active","backgroundColor","#ffffff","#2b303b"],
+        ["#voicePreferences .voiceCard","backgroundColor","#f5f6f8","#1e2128"],
+        ["#voicePreferences .voiceCard","borderTopColor","#e7e9ee","#2a2e38"],
+        ["#micDevice","backgroundColor","#ffffff","#2b303b"],
+        ["#micDevice","borderTopColor","#d2d6df","#3d4352"],
+        ["#micGuide","color","#525866","#b4bac6"],
+        ["#micMode","backgroundColor","#e8ebf1","#12141a"],
+        ["#pace","accentColor","#0066ff","#0d62e6"],
+      ];
+      for(const colorScheme of ["dark","light"]){
+        await page.emulateMedia({colorScheme});
+        const colors=await page.evaluate(rows=>rows.map(([selector,key])=>{
+          const rgb=getComputedStyle(document.querySelector(selector))[key];
+          return "#"+rgb.match(/[0-9]+/g).map(n=>Number(n).toString(16).padStart(2,"0")).join("");
+        }),samples);
+        assert.deepEqual(colors,samples.map(row=>row[colorScheme==="dark"?3:2]),colorScheme+" paper palette");
+        if(colorScheme==="dark")await snap("page-voice-dark");
+      }
+    }
     if(group===2&&!tab)await page.waitForSelector("#memoryOn:enabled");
     if(group===3)await page.waitForSelector("#feedbackQrStatus:not(:empty)");
     if(group===4){
@@ -1024,11 +1077,13 @@ const assets=path.resolve(__dirname,"../ui");
     await snap("page-"+name);
     const extra=await page.evaluate(()=>{const a=document.querySelector("article");return a.scrollHeight-a.clientHeight;});
     if(extra>0){
-      await page.setViewportSize({width:900,height:650+extra+12});
+      await page.setViewportSize({width:main.width,height:main.height+extra+12});
       await snap("full-"+name);
-      await page.setViewportSize({width:900,height:650});
+      await page.setViewportSize({width:main.width,height:main.height});
     }
   }
+  await page.click("#historyBack");
+  assert.equal(await page.textContent("h1"),"关于");
   assert.deepEqual(errors,[]);
  }finally{await browser.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});

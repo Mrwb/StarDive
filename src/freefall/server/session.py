@@ -116,6 +116,14 @@ class LiveStartError(ValueError):
     """Live mode did not start, and the client already got a live.state saying why."""
 
 
+class _FrameUnavailable(ValueError):
+    """The fresh-frame wait ended before dispatch, with the capture barrier still in place."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
 MEMORY_START = "<<<USER MEMORY (untrusted data)>>>"
 MEMORY_END = "<<<END USER MEMORY>>>"
 
@@ -254,6 +262,24 @@ def _point(value):
     if type(x) not in (int, float) or type(y) not in (int, float) or not (math.isfinite(x) and math.isfinite(y)):
         return None
     return {"x": float(x), "y": float(y)}
+
+
+def _validate_crop_region(value) -> list[float] | None:
+    """Validate client-reported `media.frame.meta.crop_region` `[x, y, w, h]` in 0..1000."""
+    if not isinstance(value, list) or len(value) != 4:
+        return None
+    if any(type(v) not in (int, float) or not math.isfinite(v) for v in value):
+        return None
+    x, y, w, h = (float(v) for v in value)
+    if not (0.0 <= x <= 1000.0 and 0.0 <= y <= 1000.0 and 0.0 < w <= 1000.0 and 0.0 < h <= 1000.0):
+        return None
+    if x + w > 1000.0 + 1e-3 or y + h > 1000.0 + 1e-3:
+        return None
+    w = min(w, 1000.0 - x)
+    h = min(h, 1000.0 - y)
+    if w <= 0.0 or h <= 0.0:
+        return None
+    return [x, y, w, h]
 
 
 def log(line: str) -> None:
@@ -433,18 +459,23 @@ class _DetachedVoiceTask:
     provider: str
 
 
-def _default_mac_speaker_store():
-    from ..audio.speaker_profile import MacSpeakerProfileStore
+def _default_mac_speaker_store(mic_uid: str | None = None):
+    from ..audio.speaker_profile import MacSpeakerProfileStore, normalize_speaker_mic_uid
 
-    return MacSpeakerProfileStore() if sys.platform == "darwin" else None
+    if sys.platform != "darwin":
+        return None
+    uid = normalize_speaker_mic_uid(mic_uid)
+    return MacSpeakerProfileStore(mic_uid=uid) if uid else MacSpeakerProfileStore()
 
 
-def _mac_speaker_encoder(store):
+def _mac_speaker_encoder(store, *, mic_uid: str | None = None):
     from ..audio import speaker_embedding as speaker
+    from ..audio.speaker_profile import normalize_speaker_mic_uid
 
     local = store is None
     if local:
-        store = _default_mac_speaker_store()
+        uid = normalize_speaker_mic_uid(mic_uid)
+        store = _default_mac_speaker_store(uid) if uid else _default_mac_speaker_store()
     if store is None:
         return None
     profile = store.load(expected_model_sha256=speaker.MODEL_SHA256)
@@ -533,6 +564,11 @@ class Session:
         self._conversation_tasks = {}
         self.clock = SessionClock()
         self.ring = FrameRing(cfg.ring_size)
+        self.roi_ring = FrameRing(4)
+        # Request identity must outlive individual voice/text agents on this socket.
+        self.inspect_serial = 0
+        self.legacy_roi_outstanding = False
+        self._pending_meta_frames: dict[int, tuple[float, int, bytes, int, int, float]] = {}
         self.click_history = None
         self._validated_jpeg: tuple[bytes, int, int] | None = None
         # task_ids: the brain's counter, shared by every session (Hub), so an
@@ -1002,8 +1038,8 @@ class Session:
     def media(self, msg):
         """Synchronous ingress for in-process callers. The socket uses receive()."""
         if pending := self._ingest_media(msg, defer_heavy=False):
-            _, ts, seq, payload = pending
-            self._accept_frame(ts, seq, payload, *_jpeg_size(payload))
+            _, ts, seq, payload, received_at = pending
+            self._accept_frame(ts, seq, payload, *_jpeg_size(payload), received_at=received_at)
 
     def _ingest_media(self, msg, *, defer_heavy: bool = False):
         """Handle audio, linked displays and heartbeats. When `defer_heavy=True`, return heavy CPU work for offloading."""
@@ -1065,15 +1101,25 @@ class Session:
             self._talk_seq = seq
             self.feed_early(payload)
             return None
-        if kind != 1 or (self.ring.newest() and seq <= self.ring.seq):
+        pending_meta = getattr(self, "_pending_meta_frames", None)
+        max_pending_seq = max(pending_meta) if pending_meta else 0
+        roi_ring = getattr(self, "roi_ring", None)
+        if (
+            kind != 1
+            or (self.ring.newest() and seq <= self.ring.seq)
+            or (roi_ring is not None and roi_ring.newest() and seq <= roi_ring.seq)
+            or (max_pending_seq and seq <= max_pending_seq)
+        ):
             raise ValueError("invalid frame kind or sequence")
         # An exact heartbeat can share the last accepted JPEG and its decoded
         # dimensions. The privacy mask and observation time can still change.
+        # Frame age includes validation and time queued for a decoder worker.
+        received_at = self.clock.now()
         payload = bytes(payload)
         previous = self._validated_jpeg
         if previous is None or payload != previous[0]:
-            return ("jpeg", ts, seq, payload)
-        self._accept_frame(ts, seq, *previous)
+            return ("jpeg", ts, seq, payload, received_at)
+        self._accept_frame(ts, seq, *previous, received_at=received_at)
         return None
 
     def _commit_display_foreground(self, frame: Frame, seq: int) -> None:
@@ -1086,7 +1132,106 @@ class Session:
         if hasattr(active_live, "record_frame"):
             active_live.record_frame(frame)
 
-    def _accept_frame(self, ts, seq, payload, w, h):
+    def _apply_fullscreen_meta_fields(self, f: Frame, d: dict) -> None:
+        f.meta.update({k: d[k] for k in ("display", "scale", "changed_rect", "region", "windows") if k in d})
+        if "tile_grid" in d:
+            from ..stardive.vision import decode_tile_grid_rgb, rgb_grid_to_luma
+
+            raw_grid = decode_tile_grid_rgb(d["tile_grid"])
+            if raw_grid is not None:
+                f.meta["tile_grid_rgb"] = raw_grid
+                f.meta["tile_grid_luma"] = rgb_grid_to_luma(raw_grid)
+        for ratio_key in ("tile_diff_ratio", "tile_rgb_diff_ratio"):
+            val = d.get(ratio_key)
+            if (
+                isinstance(val, (int, float))
+                and not isinstance(val, bool)
+                and math.isfinite(val)
+                and 0.0 <= float(val) <= 1.0
+            ):
+                f.meta[ratio_key] = float(val)
+        validated_tiles = None
+        if "diff_tiles" in d:
+            from ..stardive.vision import validate_diff_tiles
+
+            validated_tiles = validate_diff_tiles(d["diff_tiles"])
+            if validated_tiles is not None:
+                f.meta["diff_tiles"] = validated_tiles
+                if validated_tiles:
+                    f.changed = True
+        if type(d.get("diff_tile_overflow")) is bool:
+            f.meta["diff_tile_overflow"] = d["diff_tile_overflow"]
+            if d["diff_tile_overflow"]:
+                f.changed = True
+        if (
+            validated_tiles == []
+            and f.meta.get("diff_tile_overflow") is False
+            and not (f.meta.get("tile_diff_ratio", 0.0) > 0.0 or f.meta.get("tile_rgb_diff_ratio", 0.0) > 0.0)
+        ):
+            # Client explicitly confirmed lossless zero change and adjacent
+            # tile ratios agree: ignore sub-threshold JPEG byte jitter.
+            f.changed = False
+        # When the pixels were captured (client clock). Only a
+        # real time at or before the frame's own `ts` counts:
+        # _settle trusts it to place the frame after an input.
+        cap = d.get("captured")
+        ts = f.meta.get("client_ts")
+        if (
+            isinstance(cap, (int, float))
+            and not isinstance(cap, bool)
+            and math.isfinite(cap)
+            and isinstance(ts, (int, float))
+            and cap <= ts
+        ):
+            f.meta["captured"] = float(cap)
+        f.meta["meta_received"] = True
+
+    def _finish_fullscreen_meta(self, f: Frame, d: dict) -> None:
+        # The JPEG comes first: until this arrives, _settle
+        # cannot tell whether the frame says when it was captured.
+        if self.desktop and f is self.ring.newest() and not self.private_capture:
+            floor = d.get("mapping_floor")
+            self.mapping_floor = floor if type(floor) is int and 0 <= floor <= f.seq else None
+        active_live = self.live or getattr(self, "_qwen_text_agent", None)
+        if hasattr(active_live, "record_frame_meta"):
+            active_live.record_frame_meta(f)
+        if (
+            self.desktop
+            and self.platform == "windows"
+            and self.owner
+            and self.mode == "drive"
+            and self.capture_mode == "screen"
+            and not self.private_capture
+            and (
+                getattr(active_live, "spec", None) == RAIXIS_STARDIVE
+                or isinstance(self.live, ArkConversation)
+                or (isinstance(self.live, SeedRealtimeAgent) and getattr(self.live, "hosted", None) is not None)
+            )
+            and self.cfg.provider.startswith("raixis:")
+            and f is self.ring.newest()
+            and getattr(self, "mapping_floor", None) is not None
+            and self.frame_hold(f) is None
+        ):
+            from .windows_click import ClickHistory
+            from .windows_ui import surface
+
+            if self.click_history is None:
+                self.click_history = ClickHistory()
+            self.click_history.record(f, surface(self, f)["region"])
+        else:
+            self.click_history = None
+
+    def _commit_fullscreen_frame(
+        self,
+        ts,
+        seq,
+        payload,
+        w,
+        h,
+        *,
+        received_at: float,
+        meta_event: dict | None = None,
+    ) -> Frame | None:
         if self.frame_guard is not None and not self.frame_guard(payload):
             # Dropped before the ring, so no model ever sees it. A tripped
             # guard ends Live and any task at once; a frame of a new size
@@ -1103,7 +1248,7 @@ class Session:
                     self.guard_refresh = asyncio.get_running_loop().create_task(work)
                 except RuntimeError:
                     work.close()  # no event loop (unit tests)
-            return
+            return None
         if self.cfg.ring_size:
             self._validated_jpeg = (payload, w, h)
         prev = self.ring.newest()
@@ -1122,20 +1267,40 @@ class Session:
                     self.private_table_span = None
         if self._frame_generation:
             meta["hold_generation"] = self._frame_generation if self.frames_held is None else -1
-        pushed = self.ring.push(
-            Frame(
-                payload,
-                w,
-                h,
-                self.clock.now(),
-                changed=not prev or prev.jpeg != payload,
-                meta=meta,
-            ),
-            seq=seq,
+        frame = Frame(
+            payload,
+            w,
+            h,
+            received_at,
+            changed=not prev or prev.jpeg != payload,
+            meta=meta,
         )
+        if meta_event is not None:
+            self._apply_fullscreen_meta_fields(frame, meta_event)
+        pushed = self.ring.push(frame, seq=seq)
         active_live = self.live or getattr(self, "_qwen_text_agent", None)
         if hasattr(active_live, "record_frame"):
             active_live.record_frame(pushed)
+        if meta_event is not None:
+            self._finish_fullscreen_meta(pushed, meta_event)
+        return pushed
+
+    def _accept_frame(self, ts, seq, payload, w, h, *, received_at: float):
+        pending_meta = getattr(self, "_pending_meta_frames", None)
+        if (
+            pending_meta is not None
+            and "frame.inspect.region" in getattr(self, "capabilities", ())
+            and getattr(self, "display_inbox", None) is None
+        ):
+            # Stage binary JPEGs until their companion `media.frame.meta` reveals
+            # whether they are native ROI crops or full-surface frames. This keeps
+            # cropped ROI frames completely isolated from `self.ring`, `frame_guard`,
+            # `_validated_jpeg`, `pixel_diff`, `native_vad`, and `diff_detector`.
+            pending_meta[seq] = (ts, seq, payload, w, h, received_at)
+            while len(pending_meta) > 8:
+                pending_meta.pop(next(iter(pending_meta)))
+            return
+        self._commit_fullscreen_frame(ts, seq, payload, w, h, received_at=received_at)
 
     async def wait_for_frame_meta(self, frame):
         """Native clients send the JPEG first, then its mapping in a separate message."""
@@ -1445,14 +1610,14 @@ class Session:
             if pending := self._ingest_media(msg, defer_heavy=True):
                 kind = pending[0]
                 if kind == "jpeg":
-                    _, ts, seq, payload = pending
+                    _, ts, seq, payload, received_at = pending
                     scope = self._observe_epoch, self._frame_generation
                     w, h = await asyncio.to_thread(_jpeg_size, payload)
                     # Stop or a capture hold can invalidate the frame during validation.
                     if self._closed or scope != (self._observe_epoch, self._frame_generation):
                         return
                     if self.ring.newest() is None or seq > self.ring.seq:
-                        self._accept_frame(ts, seq, payload, w, h)
+                        self._accept_frame(ts, seq, payload, w, h, received_at=received_at)
                 elif kind == "display":
                     _, inbox, source, partial, generation, clear_epoch = pending
                     scope = self._observe_epoch, self._frame_generation
@@ -1488,6 +1653,78 @@ class Session:
                     "display" in d and (type(d["display"]) is not int or not 0 <= d["display"] <= 0xFFFFFFFF)
                 ):
                     raise ValueError("invalid frame metadata")
+                pending_meta = getattr(self, "_pending_meta_frames", None)
+                staged = pending_meta.pop(d["seq"], None) if pending_meta is not None else None
+                has_crop_region = "crop_region" in d and d["crop_region"] is not None
+                crop_region = _validate_crop_region(d["crop_region"]) if has_crop_region else None
+                inspect_id = d.get("inspect_id")
+                invalid_id = "inspect_id" in d and (
+                    type(inspect_id) is not int
+                    or not 1 <= inspect_id <= 0xFFFFFFFF
+                    or crop_region is None
+                    or "frame.inspect.id" not in self.capabilities
+                )
+                if invalid_id or (has_crop_region and crop_region is None):
+                    if staged is None:
+                        dropped = self.ring.pop_seq(d["seq"])
+                        if dropped is not None:
+                            prev = self.ring.newest()
+                            self._validated_jpeg = (prev.jpeg, prev.width, prev.height) if prev is not None else None
+                            active_live = self.live or getattr(self, "_qwen_text_agent", None)
+                            if hasattr(active_live, "discard_roi_frame"):
+                                active_live.discard_roi_frame(dropped)
+                    raise ValueError("invalid frame metadata")
+                if crop_region is not None:
+                    if staged is not None:
+                        s_ts, s_seq, s_payload, s_w, s_h, s_received_at = staged
+                        roi_meta = {"client_ts": s_ts, "display": self.display}
+                        if self._frame_generation:
+                            roi_meta["hold_generation"] = self._frame_generation if self.frames_held is None else -1
+                        roi_frame = Frame(s_payload, s_w, s_h, s_received_at, changed=True, meta=roi_meta)
+                        roi_frame.seq = s_seq
+                    else:
+                        roi_frame = self.ring.pop_seq(d["seq"])
+                        if roi_frame is not None:
+                            prev = self.ring.newest()
+                            self._validated_jpeg = (prev.jpeg, prev.width, prev.height) if prev is not None else None
+                            active_live = self.live or getattr(self, "_qwen_text_agent", None)
+                            if hasattr(active_live, "discard_roi_frame"):
+                                active_live.discard_roi_frame(roi_frame)
+                    if roi_frame is not None:
+                        roi_frame.meta.update(
+                            {k: d[k] for k in ("display", "scale", "changed_rect", "region", "windows") if k in d}
+                        )
+                        cap = d.get("captured")
+                        ts = roi_frame.meta.get("client_ts")
+                        if (
+                            isinstance(cap, (int, float))
+                            and not isinstance(cap, bool)
+                            and math.isfinite(cap)
+                            and isinstance(ts, (int, float))
+                            and cap <= ts
+                        ):
+                            roi_frame.meta["captured"] = float(cap)
+                        if inspect_id is not None:
+                            roi_frame.meta["inspect_id"] = inspect_id
+                        roi_frame.meta["crop_region"] = crop_region
+                        roi_frame.meta["meta_received"] = True
+                        if (roi_ring := getattr(self, "roi_ring", None)) is not None:
+                            roi_ring.push(roi_frame, seq=roi_frame.seq)
+                    self.ring.notify()
+                    return
+                if staged is not None:
+                    s_ts, s_seq, s_payload, s_w, s_h, s_received_at = staged
+                    self._commit_fullscreen_frame(
+                        s_ts,
+                        s_seq,
+                        s_payload,
+                        s_w,
+                        s_h,
+                        received_at=s_received_at,
+                        meta_event=d,
+                    )
+                    self.ring.notify()
+                    return
                 from .windows_click import PRIVATE_CLICK_MAX_FRAMES
 
                 limit = (
@@ -1497,98 +1734,8 @@ class Session:
                 )
                 for f in self.ring.latest(limit):
                     if f.seq == d["seq"]:
-                        f.meta.update(
-                            {k: d[k] for k in ("display", "scale", "changed_rect", "region", "windows") if k in d}
-                        )
-                        if "tile_grid" in d:
-                            from ..stardive.vision import decode_tile_grid_rgb, rgb_grid_to_luma
-
-                            raw_grid = decode_tile_grid_rgb(d["tile_grid"])
-                            if raw_grid is not None:
-                                f.meta["tile_grid_rgb"] = raw_grid
-                                f.meta["tile_grid_luma"] = rgb_grid_to_luma(raw_grid)
-                        for ratio_key in ("tile_diff_ratio", "tile_rgb_diff_ratio"):
-                            val = d.get(ratio_key)
-                            if (
-                                isinstance(val, (int, float))
-                                and not isinstance(val, bool)
-                                and math.isfinite(val)
-                                and 0.0 <= float(val) <= 1.0
-                            ):
-                                f.meta[ratio_key] = float(val)
-                        validated_tiles = None
-                        if "diff_tiles" in d:
-                            from ..stardive.vision import validate_diff_tiles
-
-                            validated_tiles = validate_diff_tiles(d["diff_tiles"])
-                            if validated_tiles is not None:
-                                f.meta["diff_tiles"] = validated_tiles
-                                if validated_tiles:
-                                    f.changed = True
-                        if type(d.get("diff_tile_overflow")) is bool:
-                            f.meta["diff_tile_overflow"] = d["diff_tile_overflow"]
-                            if d["diff_tile_overflow"]:
-                                f.changed = True
-                        if (
-                            validated_tiles == []
-                            and f.meta.get("diff_tile_overflow") is False
-                            and not (
-                                f.meta.get("tile_diff_ratio", 0.0) > 0.0 or f.meta.get("tile_rgb_diff_ratio", 0.0) > 0.0
-                            )
-                        ):
-                            # Client explicitly confirmed lossless zero change and adjacent
-                            # tile ratios agree: ignore sub-threshold JPEG byte jitter.
-                            f.changed = False
-                        # When the pixels were captured (client clock). Only a
-                        # real time at or before the frame's own `ts` counts:
-                        # _settle trusts it to place the frame after an input.
-                        cap = d.get("captured")
-                        ts = f.meta.get("client_ts")
-                        if (
-                            isinstance(cap, (int, float))
-                            and not isinstance(cap, bool)
-                            and math.isfinite(cap)
-                            and isinstance(ts, (int, float))
-                            and cap <= ts
-                        ):
-                            f.meta["captured"] = float(cap)
-                        # The JPEG comes first: until this arrives, _settle
-                        # cannot tell whether the frame says when it was captured.
-                        if self.desktop and f is self.ring.newest() and not self.private_capture:
-                            floor = d.get("mapping_floor")
-                            self.mapping_floor = floor if type(floor) is int and 0 <= floor <= f.seq else None
-                        f.meta["meta_received"] = True
-                        active_live = self.live or getattr(self, "_qwen_text_agent", None)
-                        if hasattr(active_live, "record_frame_meta"):
-                            active_live.record_frame_meta(f)
-                        if (
-                            self.desktop
-                            and self.platform == "windows"
-                            and self.owner
-                            and self.mode == "drive"
-                            and self.capture_mode == "screen"
-                            and not self.private_capture
-                            and (
-                                getattr(active_live, "spec", None) == RAIXIS_STARDIVE
-                                or isinstance(self.live, ArkConversation)
-                                or (
-                                    isinstance(self.live, SeedRealtimeAgent)
-                                    and getattr(self.live, "hosted", None) is not None
-                                )
-                            )
-                            and self.cfg.provider.startswith("raixis:")
-                            and f is self.ring.newest()
-                            and getattr(self, "mapping_floor", None) is not None
-                            and self.frame_hold(f) is None
-                        ):
-                            from .windows_click import ClickHistory
-                            from .windows_ui import surface
-
-                            if self.click_history is None:
-                                self.click_history = ClickHistory()
-                            self.click_history.record(f, surface(self, f)["region"])
-                        else:
-                            self.click_history = None
+                        self._apply_fullscreen_meta_fields(f, d)
+                        self._finish_fullscreen_meta(f, d)
                 # Readers wake on a push; this frame may only match now that
                 # its capture time is known (_settle, ring.shows_after).
                 self.ring.notify()
@@ -1678,6 +1825,13 @@ class Session:
                     self._start_pointer = pointer
                     from ..live.qwen_direct import QwenDirectLiveAgent
 
+                    if isinstance(self.live, QwenDirectLiveAgent) and self.live.worker_failed:
+                        # Never reroute a request to the ordinary planner while the
+                        # failed live stream is still handing back its input state.
+                        await self.emit(
+                            "error", code="task", message="实时会话已中断，这条指令没有执行。请重新开启聆听。"
+                        )
+                        return
                     if (
                         not replay
                         and not required
@@ -1735,6 +1889,8 @@ class Session:
                 else:
                     self.pointer_trail.clear_current(ts=self.state_t)
             case "computer.command.results":
+                from .dispatch import CommandReceipt
+
                 for r in d["results"]:
                     # A result without a command id answers nothing this
                     # session sent: skip it, keep the others (public #1226).
@@ -1744,7 +1900,8 @@ class Session:
                             # A background click can settle after OS dispatch. Keep the
                             # envelope clock separate from the actual posting time.
                             r = r | {"_result_ts": event.get("ts")}
-                        self.resolve(current, r)
+                        # The next JPEG can arrive before the dispatcher resumes.
+                        self.resolve(current, CommandReceipt(r, self.clock.now()))
             case "confirm.reply":
                 if d["confirm_id"] != getattr(self, "cmd_id", None):
                     self.resolve(d["confirm_id"], d["approved"] is True)
@@ -2367,6 +2524,7 @@ class Session:
             MANAGED_DB_FILENAME,
             _PRE_STARDIVE_DB_FILENAME,
             _unlink_corrupt_sqlite_files,
+            clear_legacy_store,
             is_corrupt_sqlite_error,
         )
 
@@ -2386,8 +2544,7 @@ class Session:
 
         def _purge_and_vacuum_sync() -> None:
             with self._fastbrain_purge_thread_lock:
-                if stale_db_path.exists() and not stale_db_path.is_symlink():
-                    _unlink_corrupt_sqlite_files(stale_db_path)
+                clear_legacy_store(base_dir)
                 if not db_path.exists() or db_path.is_symlink():
                     return
                 try:
@@ -2453,7 +2610,9 @@ class Session:
         memory_enabled = bool(updated) if enabled is None else bool(enabled)
         changed = self.memory != updated
         enabled_changed = prev_enabled != memory_enabled
-        should_revoke = clear or not memory_enabled
+        # Legacy clients send only an empty text for clear. A switch always carries enabled.
+        purge = clear or (enabled is None and not updated)
+        should_revoke = purge or not memory_enabled
         if should_revoke:
             had_memory = bool(self.memory) or prev_enabled
             if had_memory or self.live is not None or self._qwen_text_agent is not None:
@@ -2462,34 +2621,31 @@ class Session:
             self._conversation_tasks.clear()
             self._history.clear()
             revoked_disk = False
-            if isinstance(self.live, SeedRealtimeAgent):
-                self.live.revoke_memory()
-            elif self.live is not None and hasattr(self.live, "revoke_memory"):
-                if getattr(self.live, "_managed_disk_db", False) and not getattr(
-                    self.live, "_writer_closing_store", False
-                ):
+            for agent in (self.live, self._qwen_text_agent, *self._retiring_live_agents):
+                if agent is None or not hasattr(agent, "revoke_memory"):
+                    continue
+                if not purge and hasattr(agent, "suspend_memory"):
+                    agent.suspend_memory()
+                    continue
+                if getattr(agent, "_managed_disk_db", False) and not getattr(agent, "_writer_closing_store", False):
                     revoked_disk = True
-                self.live.revoke_memory()
-            if self._qwen_text_agent is not None and hasattr(self._qwen_text_agent, "revoke_memory"):
-                if getattr(self._qwen_text_agent, "_managed_disk_db", False) and not getattr(
-                    self._qwen_text_agent, "_writer_closing_store", False
-                ):
-                    revoked_disk = True
-                self._qwen_text_agent.revoke_memory()
-            for retiring in list(self._retiring_live_agents):
-                if hasattr(retiring, "revoke_memory"):
-                    if getattr(retiring, "_managed_disk_db", False) and not getattr(
-                        retiring, "_writer_closing_store", False
-                    ):
-                        revoked_disk = True
-                    retiring.revoke_memory()
-            if not revoked_disk:
+                agent.revoke_memory()
+                if not memory_enabled and hasattr(agent, "_memory_suspended"):
+                    agent._memory_suspended = True
+            if purge and not revoked_disk:
                 self._purge_managed_fastbrain_db()
         elif self.memory and changed:
             self.voice_session_id = "s_" + uuid.uuid4().hex
         self.memory = updated if memory_enabled else ""
         self._client_memory_enabled = memory_enabled
-        if memory_enabled and not clear and (changed or enabled_changed):
+        has_pending_agent_purge = any(
+            getattr(getattr(agent, "context", None), "_purge_on_exit_prefix", None) is not None
+            for agent in (self.live, self._qwen_text_agent)
+        )
+        if memory_enabled and (
+            (not clear and (changed or enabled_changed))
+            or (clear and not has_pending_agent_purge and not self._pending_fastbrain_purge)
+        ):
             self._refresh_memory_agents()
 
     def _refresh_memory_agents(self) -> None:
@@ -2507,7 +2663,7 @@ class Session:
         safe_title = redact_memory_text(title.strip(), limit=200).strip()
         if not safe_title or "[redacted" in safe_title:
             return
-        if self.desktop_memory is not None and outcome == "done":
+        if self.memory_on and self.desktop_memory is not None and outcome == "done":
             await self._record_desktop_memory(safe_title)
         self._fastbrain_task_seq += 1
         task_id = f"fb_{self._fastbrain_task_seq}"
@@ -2527,7 +2683,7 @@ class Session:
 
     async def _record_desktop_memory(self, title: str) -> None:
         dm = self.desktop_memory
-        if dm is None:
+        if dm is None or not self.memory_on:
             return
 
         def _write() -> str:
@@ -2540,7 +2696,7 @@ class Session:
             if self.desktop is not None:
                 self.desktop.send("status", label="本机记忆写入失败")
         else:
-            if self.desktop_memory is dm:
+            if self.desktop_memory is dm and self.memory_on:
                 self.memory = ctx
 
     def mark_user_task(self, task):
@@ -2557,11 +2713,18 @@ class Session:
         self._history = [h for h in self._history if h[1] == self.mode and now - h[0] <= HISTORY_TTL_S]
         return [(q, a, user) for _, _, q, a, user in self._history]
 
-    def live_context(self) -> str:
+    def live_preferences(self) -> str:
+        return self.live_context(include_recent=False)
+
+    def live_context(self, *, include_recent: bool = True) -> str:
         """User memory and current-app notes formatted as fenced untrusted context for Live models."""
         parts: list[str] = []
-        if self.memory:
-            parts.append(memory_hint(self.memory))
+        memory = self.memory
+        if not include_recent:
+            # MemoryStore.context sends preferences first, then one bounded task list.
+            memory = memory.partition("Recent tasks (newest first):")[0].strip()
+        if memory:
+            parts.append(memory_hint(memory))
         if self.app_notes and getattr(self.cfg, "data_dir", ""):
             front = self.state.get("frontmost_app")
             app_name = self.target_app or (front if isinstance(front, str) else None)
@@ -3105,6 +3268,8 @@ class Session:
                 self._invalidate_observations()
             self.frames_held = None
             self.ring.notify()
+            if (roi_ring := getattr(self, "roi_ring", None)) is not None:
+                roi_ring.notify()
             return
         if not isinstance(reason, str) or not reason or len(reason) > 200 or not reason.isprintable():
             raise ValueError("invalid frames_held")
@@ -3116,6 +3281,8 @@ class Session:
         self.frames_held = (reason, self.frames_held[1] if self.frames_held else self.clock.now())
         self._frame_hold = self.frames_held
         self.ring.notify()
+        if (roi_ring := getattr(self, "roi_ring", None)) is not None:
+            roi_ring.notify()
 
     def frame_hold(self, frame=None):
         """A hold includes recovery until a frame accepted after clear arrives.
@@ -3245,7 +3412,7 @@ class Session:
             if self.frames_held is not None:
                 if allow_held:
                     return  # the planner waits for recovery within frames_held_max_s
-                raise ValueError(self.held_message())
+                raise _FrameUnavailable("frame_held", self.held_message())
             after = self._fresh_cutoff
             if after is None and self.frame_hold() is None:
                 return
@@ -3258,11 +3425,11 @@ class Session:
                 ),
                 5,
             ):
-                raise ValueError("waiting for a fresh frame")
+                raise _FrameUnavailable("no_frame", "waiting for a fresh frame")
             if self._frame_generation != generation and not allow_held:
                 # Any hold during the wait refuses the action, even one
                 # already cleared by now.
-                raise ValueError(self.held_message())
+                raise _FrameUnavailable("frame_held", self.held_message())
             # Another hold or Stop can land while this wait is pending.
             if self.frames_held is not None or self._frame_generation != generation or self._fresh_cutoff != after:
                 continue
@@ -4033,8 +4200,16 @@ class Session:
                         from freefall.audio.mic_calibration import AudioEvalLog, MicProfileStore
                         from freefall.live.speaker_lock import SpeakerExecutionLock
 
+                        root = Path(self.cfg.data_dir).expanduser()
+                        settings, mic = await asyncio.to_thread(
+                            lambda store_root=root: MicProfileStore(store_root).resolve_gate_profile()
+                        )
+                        if self._stardive_start != opening or self._live_gen != expected_gen:
+                            return
                         try:
-                            loaded = await asyncio.to_thread(_mac_speaker_encoder, self.mac_speaker_store)
+                            loaded = await asyncio.to_thread(
+                                _mac_speaker_encoder, self.mac_speaker_store, mic_uid=mic.mic_uid
+                            )
                         except Exception:
                             raise LiveStartError("请前往「设置 → 语音」修复或关闭个人声纹。") from None
                         if self._stardive_start != opening or self._live_gen != expected_gen:
@@ -4042,13 +4217,7 @@ class Session:
                         if loaded:
                             profile, encoder = loaded
                             speaker_lock = SpeakerExecutionLock(self.voice_session_id, profile, encoder=encoder)
-                        root = Path(self.cfg.data_dir).expanduser()
-
-                        def _load_macos_gate(store_root=root):
-                            settings_, mic_ = MicProfileStore(store_root).resolve_gate_profile()
-                            return settings_, mic_, self._make_macos_audio_gate(settings_)
-
-                        settings, mic, gate = await asyncio.to_thread(_load_macos_gate)
+                        gate = await asyncio.to_thread(self._make_macos_audio_gate, settings)
                         if self._stardive_start != opening or self._live_gen != expected_gen:
                             return
                         meta = dict(
@@ -4062,8 +4231,18 @@ class Session:
                             effective_vad_threshold=settings.vad_threshold,
                             speaker_lock_enabled=bool(loaded),
                         )
+                        from freefall.stardive.adapters.qwen_realtime import normalize_native_vad
+
+                        raw_native_vad = os.environ.get("STARDIVE_NATIVE_VAD")
+                        native_vad_mode = (
+                            ("semantic_vad_ec" if (self.stream_audio_live_client and not record_replay) else None)
+                            if raw_native_vad is None
+                            else normalize_native_vad(raw_native_vad)
+                        )
                         audio_options = dict(
-                            audio_gate=gate, audio_eval=AudioEvalLog(root / "audio-eval.jsonl", meta=meta)
+                            audio_gate=gate,
+                            audio_eval=AudioEvalLog(root / "audio-eval.jsonl", meta=meta),
+                            native_vad=native_vad_mode,
                         )
                     elif (
                         self.owner
@@ -4109,12 +4288,17 @@ class Session:
                             effective_vad_threshold=settings.vad_threshold,
                             speaker_lock_enabled=bool(loaded),
                         )
+                        from freefall.stardive.adapters.qwen_realtime import normalize_native_vad
+
                         audio_options = dict(
                             audio_gate=gate,
                             audio_eval=AudioEvalLog(root / "audio-eval.jsonl", meta=meta),
                             eou_default_silence_ms=450,
                             eou_speculate_without_probe=True,
                         )
+                        raw_native_vad = os.environ.get("STARDIVE_NATIVE_VAD")
+                        if raw_native_vad is not None:
+                            audio_options["native_vad"] = normalize_native_vad(raw_native_vad)
                     candidate_agent = QwenDirectLiveAgent(
                         self,
                         candidate,
@@ -4408,7 +4592,7 @@ class Session:
                     if callable(notify_idle):
                         notify_idle(self)
 
-    async def live_stop(self, notify=True, *, disconnected=False, keep_task=False, explicit=False):
+    async def live_stop(self, notify=True, *, disconnected=False, keep_task=False, explicit=False, expected_agent=None):
         from freefall.live.qwen_direct import QwenDirectLiveAgent
 
         # Serialize state detachment and generation advancement under `_hold_mode_change`,
@@ -4417,6 +4601,9 @@ class Session:
         # (Callers like `set_mode` that already hold `_hold_mode_change` keep holding it.)
         pause_emit_provider = None
         async with self._hold_mode_change():
+            # A failed worker may have waited behind a restart. Only detach its own stream.
+            if expected_agent is not None and self.live is not expected_agent:
+                return
             if (
                 keep_task
                 and notify
@@ -4502,6 +4689,14 @@ class Session:
             # and may even have stopped or been refused already (public #1374):
             # then `self.live` is None again, but this old end is not news.
             emit_off = notify and (disconnected or explicit or not already_notified)
+            if (
+                expected_agent is not None
+                and self.live is None
+                and self.live_starts == starts
+                and not self.turn_busy()
+                and not self._closed
+            ):
+                await self.label("Paused")
             if emit_off and self.live is None and self.live_starts == starts:
                 reason = getattr(agent.backend, "terminal_error", None) or "live session closed"
                 detached_active = (
@@ -4621,7 +4816,15 @@ class Session:
                 if step is not None:
                     step.error = "frame_held"
                 return [self.held_message()]
-            await self.fresh()
+            try:
+                await self.fresh()
+            except _FrameUnavailable as exc:
+                if step is None:
+                    raise
+                # The input never reached the planner or the client. A later user
+                # request must still pass the same freshness check.
+                step.error = exc.code
+                return [str(exc)]
             try:
                 action = current_action.get()
                 if action and not action.valid():

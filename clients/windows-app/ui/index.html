@@ -2,11 +2,23 @@
 <html lang="zh-CN"><head><meta charset="utf-8"><title>StarDive</title>
 <link rel="stylesheet" href="style.css"><script defer src="app.js"></script></head>
 <body id="settings">
-<aside><h2><img src="mark.png" alt="">设置</h2>
-<nav><button data-page="0">通用与快捷键</button><button data-page="1">模型与语音</button><button data-page="2">隐私与安全</button><button data-page="3">高级与关于</button><button data-page="4">任务记录</button></nav>
-<footer>桌面服务<p id="service">待命</p><button id="open">打开指令框</button><button id="sideQuit" class="regular sideQuit">退出 StarDive</button></footer></aside>
-<main><header><h1></h1><button id="stop">连按两次 <kbd>Esc</kbd> 停止任务并关麦</button></header>
-<div id="tabs"></div>
+<aside>
+<h2><img src="mark.png" alt="">设置</h2>
+<nav aria-label="设置分类">
+<button data-page="0">通用与快捷键</button>
+<button data-page="1">模型与语音</button>
+<button data-page="2">隐私与安全</button>
+<button data-page="3">高级与关于</button>
+</nav>
+<footer>
+<span id="serviceLabel">桌面服务</span>
+<p id="service" role="status">待命</p>
+<button id="sideFeedback" type="button">反馈与报障…</button>
+<button id="sideQuit" type="button">退出 StarDive</button>
+</footer>
+</aside>
+<main><header><h1></h1><button id="stop" title="立即停止任务并关麦">1 秒内连按两次 <kbd>Esc</kbd> <span>即可暂停聆听并停止任务</span></button></header>
+<div id="tabs" role="group" aria-label="设置分页"></div>
 <div id="voiceWarning" role="status" hidden><span>当前声纹不可用，请重新录制。</span><button id="repairVoice">重新录制</button></div>
 <article>
 <section>
@@ -45,7 +57,7 @@
 </section>
 <section hidden>
 <h3>唤起与输入</h3><div class="prefCard">
-<label>打开指令框<kbd>Ctrl + Shift + Space</kbd></label>
+<div class="shortcutCommand"><button id="open" type="button" class="regular">打开指令框</button><kbd>Ctrl + Shift + Space</kbd></div>
 <label>连续语音开关<button id="voiceShortcutCap" class="shortcutCapBtn" type="button" title="点击修改快捷键">左 Shift + Z</button></label>
 <p id="voiceShortcutNote" class="shortcutNote" role="status" hidden></p>
 </div><h3>结束本轮</h3><div class="prefCard">
@@ -194,7 +206,7 @@
 <span>慢</span><input id="voiceRate" type="range" min="0.5" max="1.5" step="0.1" value="1"><span>快</span>
 <output id="rateValue" for="voiceRate">1.0×</output>
 </div>
-<p id="replyHint">用 Windows 本机声音朗读文字任务和连续语音的回复。关闭后仍显示文字。按 Esc 可停止朗读。</p>
+<p id="replyHint">文字任务和按句语音使用 Windows 本机声音。豆包实时音视频使用服务返回的声音，通话前请先开启。关闭后仍显示文字。</p>
 <p id="voiceStatus" role="status"></p></div>
 </div>
 </section>
@@ -267,7 +279,7 @@
 <div id="updateProgressWrap" class="progressRow" hidden><progress id="updateProgress" max="100" value="0"></progress><span id="updateProgressText">0%</span></div>
 <p id="updateNote" role="status"></p>
 </div>
-<h3>用户反馈</h3>
+<h3 id="feedbackHeading" tabindex="-1">反馈与报障</h3>
 <div id="officialFeedbackCard" class="feedbackQrCard">
 <button class="feedbackQrBox" id="feedbackQrBox" type="button" aria-label="放大查看 StarDive 反馈群微信二维码"><img id="feedbackQrImg" src="wechat-feedback-qr.png" alt="StarDive 反馈群微信二维码"></button>
 <div class="feedbackQrBody">
@@ -305,9 +317,10 @@
 <h3>首次设置</h3><div class="prefCard">
 <label>设置向导<button class="regular" id="openOnboarding" type="button">重新打开</button></label>
 <p>可重新查看登录、个人声纹和共享范围设置。</p></div>
-<button class="regular" id="quit">退出 StarDive</button>
+<button class="regular" data-jump="7" id="showHistory">任务记录</button>
 </section>
 <section hidden>
+<button type="button" id="historyBack" class="linkBtn" data-jump="6">返回关于</button>
 <div class="historyBar">
 <input id="historySearch" type="text" placeholder="搜索任务标题、结果或共享目标" aria-label="搜索任务">
 <button class="regular" id="historyRefresh" type="button">刷新</button>
