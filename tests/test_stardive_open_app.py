@@ -52,7 +52,6 @@ def test_application_name_only():
     [
         "drive",
         "background",
-        "private",
         "local",
         "windows",
         "linux",
@@ -82,8 +81,6 @@ def test_open_wire(case, monkeypatch):
         if case == "background":
             s.mode = case
             s.modes.add(case)
-        if case == "private":
-            s.capture_mode, s.target_app = "app", "org.test.Other"
         if case == "local":
             s.local = True
         peer.answers = iter(["open Quartz Finch\nclick 900 900\ndone stale", "click 500 500", "done checked"])
@@ -219,32 +216,23 @@ def test_open_wire(case, monkeypatch):
         "frozen",
         "not_found_fallback",
         "background_denied",
-        "private_denied",
         "non_desktop_denied",
     ],
 )
 def test_windows_desktop_open_wire(case, monkeypatch):
-    from unittest.mock import Mock
-
     import brain_host
-    from freefall.server import windows_click, windows_ui
 
     async def run():
         s, app, peer = setup(monkeypatch)
         brain_host.as_brain_host(monkeypatch, "windows")
         s.platform = "windows"
-        s.desktop = None if case in ("non_desktop_denied", "phase2") else windows_ui
+        s.desktop = None
         if case != "non_desktop_denied":
             s.capabilities.add("input.open_app")
         s.capabilities.add("ax.query")
-        monkeypatch.setattr(windows_ui, "send", Mock())
-        fg_state = [(100, 4242, 0, 0, 640, 400)]
-        monkeypatch.setattr(windows_click, "foreground", lambda point=None: fg_state[0])
         if case == "background_denied":
             s.mode = "background"
             s.modes.add("background")
-        if case == "private_denied":
-            s.capture_mode, s.target_app = "app", "Other.exe"
 
         if case == "not_found_fallback":
             peer.answers = iter(["open Douyin", "click 500 500", "done fallback"])
@@ -256,7 +244,7 @@ def test_windows_desktop_open_wire(case, monkeypatch):
 
             async def switch_focus(raw):
                 if commands and json.loads(raw)["type"] == "response.create":
-                    fg_state[0] = (200, 9999, 0, 0, 640, 400)
+                    await s.receive(json.dumps({"type": "client.state", "data": {"frontmost_bundle": "other.exe"}}))
                 await deliver(raw)
 
             monkeypatch.setattr(peer, "send", switch_focus)
@@ -295,6 +283,8 @@ def test_windows_desktop_open_wire(case, monkeypatch):
             )
             result = dict(cmd_id=item["cmd_id"], ok=True, observed=observed)
             await s.receive(json.dumps({"type": "computer.command.results", "data": {"results": [result]}}))
+            bundle = "other.exe" if case == "wrong_front" else "finch.exe"
+            await s.receive(json.dumps({"type": "client.state", "data": {"frontmost_bundle": bundle}}))
             if case != "frozen":
                 asyncio.get_running_loop().call_soon(frame, len(commands) + 1)
 
@@ -333,17 +323,13 @@ def test_windows_desktop_open_wire(case, monkeypatch):
 
 def test_windows_invalid_open_recovers_and_marks_acting_transcript(monkeypatch):
     import brain_host
-    from freefall.server import windows_click, windows_ui
 
     async def run():
         s, app, peer = setup(monkeypatch)
         brain_host.as_brain_host(monkeypatch, "windows")
         s.platform = "windows"
-        s.desktop = windows_ui
+        s.desktop = None
         s.capabilities.update({"ax.query", "input.open_app"})
-        sent_ui = []
-        monkeypatch.setattr(windows_ui, "send", lambda event, **data: sent_ui.append((event, data)))
-        monkeypatch.setattr(windows_click, "foreground", lambda point=None: (100, 4242, 0, 0, 640, 400))
         peer.answers = iter(["open https://example.org\nclick 900 900", "open 浏览器", "done 已打开浏览器"])
 
         commands = []
@@ -395,7 +381,9 @@ def test_windows_invalid_open_recovers_and_marks_acting_transcript(monkeypatch):
             assert any(
                 m.get("type") == "live.activity" and m["data"] == {"who": "user", "active": False} for m in app.messages
             )
-            assert ("status", {"label": "Listening"}) in sent_ui
+            assert any(
+                m.get("type") == "computer.label.updated" and m["data"] == {"label": "Listening"} for m in app.messages
+            )
         finally:
             await agent.close()
 
@@ -424,7 +412,6 @@ def test_spectral_vad_caps_continuous_speech():
 def test_windows_open_needs_location_preserved_and_recovers(monkeypatch):
     import brain_host
     from freefall.live.seed_trace import error_code
-    from freefall.server import windows_click, windows_ui
 
     assert error_code("open_needs_location") == "open_needs_location"
     assert error_code("ambiguous_app") == "ambiguous_app"
@@ -434,10 +421,8 @@ def test_windows_open_needs_location_preserved_and_recovers(monkeypatch):
         s, app, peer = setup(monkeypatch)
         brain_host.as_brain_host(monkeypatch, "windows")
         s.platform = "windows"
-        s.desktop = windows_ui
+        s.desktop = None
         s.capabilities.update({"ax.query", "input.open_app"})
-        monkeypatch.setattr(windows_ui, "send", lambda event, **data: None)
-        monkeypatch.setattr(windows_click, "foreground", lambda point=None: (100, 4242, 0, 0, 640, 400))
         peer.answers = iter(["open Microsoft Edge", "done 已切到任务栏图标打开。"])
         commands: list[str] = []
         original = app.send
@@ -488,16 +473,13 @@ def test_windows_open_needs_location_preserved_and_recovers(monkeypatch):
 
 def test_windows_roi_mutation_reobserves_then_dispatches_once(monkeypatch):
     import brain_host
-    from freefall.server import windows_click, windows_ui
 
     async def run():
         s, app, peer = setup(monkeypatch)
         brain_host.as_brain_host(monkeypatch, "windows")
         s.platform = "windows"
-        s.desktop = windows_ui
+        s.desktop = None
         s.capabilities.add("ax.query")
-        monkeypatch.setattr(windows_ui, "send", lambda event, **data: None)
-        monkeypatch.setattr(windows_click, "foreground", lambda point=None: (100, 4242, 0, 0, 640, 400))
         peer.answers = iter(["click 500 500", "click 500 500", "done 已点击目标。"])
         commands: list[str] = []
         original = app.send

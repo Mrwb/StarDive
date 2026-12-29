@@ -9,6 +9,7 @@ struct AgentIsland: View {
     @ObservedObject var state: AppState
     @FocusState private var typing: Bool
     @Environment(\.onboardingStatic) private var still
+    @ViewState private var panelDragActive = false
     init(session: IslandSession) {
         self.session = session
         self.state = session.state
@@ -63,7 +64,16 @@ struct AgentIsland: View {
         }
         .padding(.horizontal, 16).padding(.vertical, 10)
         .frame(width: session.size.width, height: session.size.height)
-        .background(P.midnight, in: shape)
+        .background {
+            shape
+                .fill(P.midnight)
+                .contentShape(shape)
+                .onTapGesture(count: 2) {
+                    guard session.hasCustomPosition, phase != .typing else { return }
+                    session.resetPosition?()
+                }
+        }
+        .gesture(panelDragGesture, including: (phase == .typing || phase == .hidden) ? .subviews : .all)
         .overlay(shape.strokeBorder(phase == .invitation ? P.signal.opacity(0.66) : Color.white.opacity(0.19),
                                     lineWidth: phase == .invitation ? 1.1 : 0.75)
             .allowsHitTesting(false))
@@ -90,6 +100,13 @@ struct AgentIsland: View {
         }
         .onChange(of: phase, initial: true) { _, new in
             if new == .typing { DispatchQueue.main.async { typing = true } }
+            if (new == .typing || new == .hidden) && panelDragActive {
+                panelDragActive = false
+                if new == .typing { session.dragEnd?() }
+            }
+        }
+        .onChange(of: session.isPanelDragging) { _, active in
+            if !active && panelDragActive { panelDragActive = false }
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("StarDive Agent Island")
@@ -113,8 +130,7 @@ struct AgentIsland: View {
             if state.turnProgress == .question { return tr("等你回答", "Waiting for your answer") }
             return phase == .listening ? listeningPrompt : tr("等待就绪", "Waiting")
         case .done: return tr("已完成", "Done")
-        case .error: return state.turnProgress == .failedStep
-            ? tr("这一步未成功", "Step failed") : tr("需要你处理", "Needs attention")
+        case .error: return tr("需要你处理", "Needs attention")
         }
     }
 
@@ -157,6 +173,7 @@ struct AgentIsland: View {
                     .lineLimit(1).minimumScaleFactor(0.85)
             }
         }
+        .allowsHitTesting(false)
     }
 
     private var placeholder: String {
@@ -284,6 +301,7 @@ struct AgentIsland: View {
                             .font(T.caption).foregroundStyle(P.ink2).lineLimit(1).minimumScaleFactor(0.85)
                     }
                 }
+                .allowsHitTesting(false)
                 Spacer(minLength: 0)
                 if state.live || paused {
                     typeButton
@@ -310,6 +328,7 @@ struct AgentIsland: View {
                             .font(T.callout).foregroundStyle(P.ink2).lineLimit(1).truncationMode(.middle)
                     }
                 }
+                .allowsHitTesting(false)
                 Spacer(minLength: 0)
             }
             let taskStop = Self.showsTaskStop(phase: phase, state: state)
@@ -459,9 +478,10 @@ struct AgentIsland: View {
 
     private var starterRow: some View {
         HStack(spacing: 6) {
-            Text(tr("试试", "Try"))
-                .font(T.caption)
-                .foregroundStyle(Color.white.opacity(0.62))
+            Text(state.mode.title)
+                .font(T.caption.weight(.medium))
+                .foregroundStyle(Color.white.opacity(0.82))
+                .help(state.mode.note)
                 .fixedSize()
             ForEach(AppState.starterTasks) { item in
                 Button {
@@ -478,7 +498,8 @@ struct AgentIsland: View {
                         .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .help(item.prompt)
+                .accessibilityHint(state.mode.note)
+                .help(item.prompt + "\n" + state.mode.note)
             }
             Spacer(minLength: 0)
             Button {
@@ -496,6 +517,24 @@ struct AgentIsland: View {
         }
         .frame(height: 28)
         .accessibilityElement(children: .contain)
+    }
+
+    private var panelDragGesture: some Gesture {
+        DragGesture(minimumDistance: 5)
+            .onChanged { _ in
+                guard phase != .typing, phase != .hidden else { return }
+                if !panelDragActive {
+                    session.dragBegin?()
+                    guard session.isPanelDragging else { return }
+                    panelDragActive = true
+                }
+                session.dragMove?(NSEvent.mouseLocation)
+            }
+            .onEnded { _ in
+                guard panelDragActive else { return }
+                panelDragActive = false
+                session.dragEnd?()
+            }
     }
 
     private var more: some View {
@@ -517,7 +556,7 @@ struct AgentIsland: View {
         .help(state.mode.note)
     }
 
-    private var moreMenuSections: [SeedMenuSection] {
+    var moreMenuSections: [SeedMenuSection] {
         let modeItems = InputMode.allCases.map { item -> SeedMenuItem in
             SeedMenuItem(
                 id: "mode-\(item.rawValue)",
@@ -529,12 +568,12 @@ struct AgentIsland: View {
                 if state.mode != item { state.mode = item }
             }
         }
-        let target = state.captureMode == .app ? (state.sharedApp ?? tr("选择应用", "Choose app")) : tr("整个屏幕", "Entire screen")
+        let target = state.shortSharingScope
         let scopeSection = SeedMenuSection([
             SeedMenuItem(
                 id: "scope",
                 title: tr("共享范围：\(target)", "Scope: \(target)"),
-                symbol: state.captureMode == .app ? "macwindow" : "display"
+                symbol: "display"
             ) {
                 state.showSettings(.privacy)
             }
@@ -587,10 +626,20 @@ struct AgentIsland: View {
 
         var navItems = [
             SeedMenuItem(id: "history", title: tr("任务记录", "History"), symbol: "clock", action: state.showHistory),
+            SeedMenuItem(id: "guide", title: tr("使用指南…", "Quick Guide…"), symbol: "book", action: state.showGuide),
             SeedMenuItem(id: "settings", title: tr("设置…", "Settings…"), symbol: "slider.horizontal.3") {
                 state.showSettings(.general)
             },
         ]
+        if session.hasCustomPosition {
+            navItems.append(SeedMenuItem(
+                id: "reset-position",
+                title: tr("恢复默认位置", "Reset position"),
+                symbol: "arrow.counterclockwise"
+            ) {
+                session.resetPosition?()
+            })
+        }
         if !state.live && !state.canStop && phase != .hidden {
             navItems.append(SeedMenuItem(id: "dismiss", title: tr("收起小岛", "Dismiss island"), symbol: "xmark") {
                 session.send(.dismiss)

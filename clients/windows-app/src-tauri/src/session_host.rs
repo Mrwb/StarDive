@@ -15,7 +15,7 @@
 //!   in-process `NativeVoicePlayer` (WASAPI render thread) — zero 500 ms Base64 chunks
 //!   and zero WebView2 `AudioContext` playback.
 //! - Native multi-turn context inside the resident Brain synced via `memory.set`
-//!   (no `struct Context` or `STARDIVE_CONTEXT_PIPE` process-to-process shuffling).
+//!   (no legacy context-pipe process-to-process shuffling).
 
 #![allow(dead_code)]
 
@@ -33,7 +33,7 @@ use freefall_client_core::backpressure::{BackpressureConfig, PrioritizedSender, 
 use freefall_client_core::disclosure;
 use freefall_client_core::final_gate::RunInterrupt;
 use freefall_client_core::pacing::{Decision as PaceDecision, FramePacer, LOCAL_SAMPLE_INTERVAL};
-use freefall_client_core::privacy::{CaptureScope, TargetBinding};
+use freefall_client_core::privacy::CaptureScope;
 use freefall_client_core::protocol::brain::Speaker;
 use freefall_client_core::protocol::{BrainEvent, Mode, SessionCreated};
 use freefall_client_core::safety::PointerTolerance;
@@ -50,6 +50,7 @@ use windows::Win32::Security::Cryptography::{
 
 use crate::brain_manager::{BrainFingerprint, BrainManager, BrainRuntimePaths};
 use crate::confirmation::{self, Card};
+use crate::live_mic::{LiveMic, MicUpdate, negotiate_playback};
 use crate::{desktop_enum, island, journal, storage};
 
 const RAIXIS_SEED: &str = "raixis:doubao-seed-2-2-turbo";
@@ -58,17 +59,98 @@ const RAIXIS_REALTIME_LIVE: &str = "raixis-realtime:1.3.0.0";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const LIVE_START_TIMEOUT: Duration = Duration::from_secs(15);
 const LIVE_STOP_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+const LIVE_TURN_HANDOFF_WINDOW: Duration = Duration::from_secs(3);
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_millis(1500);
-const TASK_TIMEOUT: Duration = Duration::from_secs(150);
 const IDLE_UI_INITIAL_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 const IDLE_UI_QUIET_SETTLE: Duration = Duration::from_millis(600);
 const ACTION_IDLE_CONFIRM: Duration = Duration::from_millis(80);
 const HISTORY_LIMIT: usize = 200;
 const MEMORY_ENTRY_LIMIT: usize = 12;
+const GLOBAL_MEMORY_FILE: &str = "memory.bin";
+const GLOBAL_MEMORY_TAG: &str = "stardive-memory-global-v1\0";
+const GLOBAL_MEMORY_PENDING_TAG: &str = "stardive-memory-global-pending-v1\0";
+const LEGACY_MEMORY_PROVIDERS: &[&str] = &[
+    "raixis",
+    "ark",
+    "ollama",
+    "openai-compatible",
+    "deepseek",
+    "bailian",
+    "openai",
+    "anthropic",
+    "gemini",
+    "openrouter",
+    "chatgpt",
+];
+const LIVE_RECONNECT_BACKOFFS_MS: [u64; 3] = [300, 800, 1800];
+const LIVE_RECONNECT_SLICE: Duration = Duration::from_millis(25);
+const MAX_PROBLEM_CHARS: usize = 600;
 const MAX_SPEAKER_PROFILE_BYTES: u64 = 64 * 1024;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const WINDOWS_SPEAKER_PROFILE_FILE: &str = "speaker-eres2netv2-v1.bin";
+const PENDING_MEMORY_CLEAR_FILE: &str = "pending-memory-clear.flag";
 pub const RAIXIS_PROFILE_TTL: Duration = Duration::from_secs(60);
+
+fn normalize_speaker_mic_uid(raw: Option<&str>) -> Option<&str> {
+    let trimmed = raw?.trim();
+    if trimmed.is_empty() || trimmed == "default" {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+pub(crate) fn windows_speaker_profile_paths(service_home: &Path, mic_uid: Option<&str>) -> (PathBuf, Option<PathBuf>) {
+    let dir = service_home.join(".stardive");
+    let legacy = dir.join(WINDOWS_SPEAKER_PROFILE_FILE);
+    match normalize_speaker_mic_uid(mic_uid) {
+        Some(uid) => {
+            let digest = freefall_client_core::owner::sha256_hex(uid.as_bytes());
+            let scoped = dir.join(format!("speaker-eres2netv2-v1-{}.bin", &digest[..24]));
+            (scoped, Some(legacy))
+        }
+        None => (legacy, None),
+    }
+}
+
+const MAX_PENDING_MEMORY_CLEAR_BYTES: u64 = 4096;
+
+fn pending_memory_clear_path(service_home: &Path) -> PathBuf {
+    service_home.join(".stardive").join(PENDING_MEMORY_CLEAR_FILE)
+}
+
+pub(crate) fn mark_pending_memory_clear(service_home: &Path) {
+    let dir = service_home.join(".stardive");
+    if is_symlink_or_reparse(service_home) || is_symlink_or_reparse(&dir) {
+        return;
+    }
+    let _ = fs::create_dir_all(&dir);
+    let path = pending_memory_clear_path(service_home);
+    if !is_symlink_or_reparse(&path) {
+        let _ = fs::write(&path, b"1");
+    }
+}
+
+pub(crate) fn has_pending_memory_clear(service_home: &Path) -> bool {
+    let dir = service_home.join(".stardive");
+    let path = pending_memory_clear_path(service_home);
+    if is_symlink_or_reparse(service_home) || is_symlink_or_reparse(&dir) || is_symlink_or_reparse(&path) {
+        return false;
+    }
+    fs::symlink_metadata(&path)
+        .is_ok_and(|meta| meta.is_file() && meta.len() > 0 && meta.len() <= MAX_PENDING_MEMORY_CLEAR_BYTES)
+}
+
+pub(crate) fn clear_pending_memory_clear(service_home: &Path) {
+    let dir = service_home.join(".stardive");
+    if is_symlink_or_reparse(service_home) || is_symlink_or_reparse(&dir) {
+        return;
+    }
+    let path = pending_memory_clear_path(service_home);
+    if !is_symlink_or_reparse(&path) {
+        let _ = fs::remove_file(&path);
+    }
+}
 
 /// Only cloud Live is supported. On-device recognition is push-to-talk only.
 pub(crate) fn validate_live_speech_mode(speech: &str) -> Result<(), String> {
@@ -108,14 +190,26 @@ pub(crate) fn validate_speaker_mode(req: &Value, service_home: &Path) -> Result<
     }
     if speaker == "saved" {
         let dir = service_home.join(".stardive");
-        let profile = dir.join(WINDOWS_SPEAKER_PROFILE_FILE);
-        if is_symlink_or_reparse(service_home) || is_symlink_or_reparse(&dir) || is_symlink_or_reparse(&profile) {
+        if is_symlink_or_reparse(service_home) || is_symlink_or_reparse(&dir) {
             return Err("声纹文件目录异常，请重新录入声纹。".into());
         }
-        let Ok(meta) = fs::symlink_metadata(&profile) else {
-            return Err("请先在语音设置里录入声纹，或改为仅本次通话。".into());
-        };
-        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_SPEAKER_PROFILE_BYTES {
+        let mic_uid = req.get("micProfile").and_then(Value::as_str);
+        let (primary, fallback) = windows_speaker_profile_paths(service_home, mic_uid);
+        let mut found_valid = false;
+        for candidate in std::iter::once(&primary).chain(fallback.as_ref()) {
+            if is_symlink_or_reparse(candidate) {
+                return Err("声纹文件目录异常，请重新录入声纹。".into());
+            }
+            if let Ok(meta) = fs::symlink_metadata(candidate)
+                && meta.is_file()
+                && meta.len() > 0
+                && meta.len() <= MAX_SPEAKER_PROFILE_BYTES
+            {
+                found_valid = true;
+                break;
+            }
+        }
+        if !found_valid {
             return Err("请先在语音设置里录入声纹，或改为仅本次通话。".into());
         }
     }
@@ -130,14 +224,103 @@ fn parse_amount(v: &Value) -> f64 {
     }
 }
 
+fn contains_cjk(text: &str) -> bool {
+    text.chars().any(|c| {
+        let u = c as u32;
+        (0x3400..=0x4DBF).contains(&u)
+            || (0x4E00..=0x9FFF).contains(&u)
+            || (0xF900..=0xFAFF).contains(&u)
+            || (0x20000..=0x2CEAF).contains(&u)
+    })
+}
+
+fn contains_ascii_token(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return false;
+    }
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    for start in 0..=(h.len() - n.len()) {
+        if h[start..start + n.len()].eq_ignore_ascii_case(n) {
+            let prev_ok = start == 0 || !is_word(h[start - 1]);
+            let next_ok = start + n.len() == h.len() || !is_word(h[start + n.len()]);
+            if prev_ok && next_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn contains_http_status(haystack: &str, code: &str) -> bool {
+    let lower = haystack.to_ascii_lowercase();
+    let cleaned = lower.replace("upstream http 401", "");
+    for prefix in ["http ", "http/1.1 ", "http/1.0 ", "http/2 "] {
+        let pattern = format!("{prefix}{code}");
+        let bytes = cleaned.as_bytes();
+        let pat = pattern.as_bytes();
+        if bytes.len() < pat.len() {
+            continue;
+        }
+        for start in 0..=(bytes.len() - pat.len()) {
+            if &bytes[start..start + pat.len()] == pat {
+                let prev_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+                let next_idx = start + pat.len();
+                let next_ok = next_idx == bytes.len() || !bytes[next_idx].is_ascii_digit();
+                if prev_ok && next_ok {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn has_structured_auth_code(text: &str) -> bool {
+    contains_http_status(text, "401")
+        || contains_ascii_token(text, "4401")
+        || contains_ascii_token(text, "unauthorized")
+        || contains_ascii_token(text, "auth_expired")
+}
+
+fn has_structured_credit_code(text: &str) -> bool {
+    contains_http_status(text, "402")
+        || contains_ascii_token(text, "4402")
+        || contains_ascii_token(text, "insufficient_credits")
+}
+
+fn is_ollama_unreachable(text: &str) -> bool {
+    if contains_cjk(text) {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    [
+        "connection refused",
+        "all connection attempts failed",
+        "connecterror",
+        "econnrefused",
+        "winerror 10061",
+        "actively refused",
+        "failed to connect",
+        "network is unreachable",
+        "host is unreachable",
+        "ollama serve",
+    ]
+    .iter()
+    .any(|pat| lower.contains(pat))
+}
+
 pub fn is_auth_or_billing_error(msg: &str) -> bool {
     let trimmed = msg.trim();
-    trimmed.contains("401")
-        || trimmed.contains("402")
-        || trimmed.contains("积分")
+    has_structured_auth_code(trimmed)
+        || has_structured_credit_code(trimmed)
+        || trimmed.contains("积分不足")
+        || trimmed.contains("积分或余额")
         || trimmed.contains("欠费")
         || trimmed.contains("登录已过期")
         || trimmed.contains("重新登录")
+        || trimmed.contains("未登录")
 }
 
 fn mark_raixis_profile_stale(profile: &Arc<Mutex<Option<RaixisProfile>>>) {
@@ -217,20 +400,75 @@ impl RaixisProfile {
 }
 
 /// Active direct 20 ms WS binary audio uplink handle used by the WASAPI capture thread.
+/// Exact post-visibility non-zero audio sequences eligible to authorize or decline a confirmation card
+/// (1:1 parity with macOS `ClientSession.decisionAudio: Set<UInt32>`).
+struct DecisionAudio {
+    allow_from: Instant,
+    deadline: Instant,
+    post_settle: HashSet<u32>,
+    post_open: HashSet<u32>,
+}
+
 /// Uses a dedicated per-live-run bounded error channel (`SyncSender<String>`) instead of
 /// cloning `HostCmd`'s `cmd_tx`, so dropping `SessionHost.cmd_tx` on shutdown always closes
 /// the worker command channel cleanly without deadlocking.
 struct LiveAudioBridge {
     run: RunInterrupt,
     stream_id: String,
-    sender: PrioritizedSender,
+    sender: Mutex<PrioritizedSender>,
     started: Instant,
     seq: AtomicU32,
+    decision_audio: Mutex<Option<DecisionAudio>>,
     active: AtomicBool,
+    can_play: bool,
     error_tx: mpsc::SyncSender<String>,
 }
 
 impl LiveAudioBridge {
+    fn clear_pending_audio(&self) {
+        let sender = self.sender.lock().ok().map(|g| g.clone());
+        if let Some(tx) = sender {
+            tx.clear_pending_audio();
+        }
+    }
+
+    fn rebind_sender(&self, next: PrioritizedSender) {
+        if let Ok(mut guard) = self.sender.lock() {
+            *guard = next;
+        }
+    }
+
+    fn arm_decision_audio(&self, allow_from: Instant, deadline: Instant) {
+        if let Ok(mut guard) = self.decision_audio.lock() {
+            *guard = Some(DecisionAudio {
+                allow_from,
+                deadline,
+                post_settle: HashSet::new(),
+                post_open: HashSet::new(),
+            });
+        }
+    }
+
+    fn clear_decision_audio(&self) {
+        if let Ok(mut guard) = self.decision_audio.lock() {
+            *guard = None;
+        }
+    }
+
+    fn take_decision_audio(&self, seq: u32, approved: bool) -> bool {
+        let Ok(mut guard) = self.decision_audio.lock() else {
+            return false;
+        };
+        let Some(da) = guard.as_mut() else {
+            return false;
+        };
+        if approved {
+            da.post_settle.remove(&seq)
+        } else {
+            da.post_open.remove(&seq)
+        }
+    }
+
     fn send_20ms(&self, stream_id: &str, pcm: &[u8]) {
         if self.run.stopped()
             || stream_id != self.stream_id
@@ -240,8 +478,34 @@ impl LiveAudioBridge {
             return;
         }
         let seq = self.seq.fetch_add(1, Ordering::Relaxed).wrapping_add(1).max(1);
+        let has_signal = pcm
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .any(|b| i16::from_le_bytes(*b).unsigned_abs() > 32);
+        if has_signal
+            && let Ok(mut guard) = self.decision_audio.lock()
+            && let Some(da) = guard.as_mut()
+        {
+            let now = Instant::now();
+            if now < da.deadline {
+                if da.post_open.len() >= 4096 {
+                    da.post_open.clear();
+                }
+                da.post_open.insert(seq);
+                if now >= da.allow_from {
+                    if da.post_settle.len() >= 4096 {
+                        da.post_settle.clear();
+                    }
+                    da.post_settle.insert(seq);
+                }
+            }
+        }
+        let Ok(sender) = self.sender.lock().map(|g| g.clone()) else {
+            return;
+        };
         let ts = self.started.elapsed().as_secs_f64();
-        if let Err(err) = self.sender.send_audio_pcm16(ts, seq, pcm) {
+        if let Err(err) = sender.send_audio_pcm16(ts, seq, pcm) {
             self.active.store(false, Ordering::Release);
             let _ = self.error_tx.try_send(err);
         }
@@ -255,12 +519,33 @@ struct Run {
     input: InputRun,
     monitor: Mutex<Option<Monitor>>,
     sender: Mutex<Option<PrioritizedSender>>,
+    stop_reason: Mutex<Option<String>>,
     wake: mpsc::Sender<Instant>,
     is_idle_ui: bool,
 }
 
+fn format_cancel_notice(reason: &str) -> String {
+    match reason {
+        "display_off" => "已停止：显示器已关闭，已自动暂停监听。".into(),
+        "lock" | "screen_lock" | "session_disconnect" | "system_suspend" => {
+            "已停止：系统锁屏或休眠，已自动停止监听。".into()
+        }
+        other => other.to_string(),
+    }
+}
+
 impl Run {
     fn interrupt(&self) {
+        self.interrupt_with_reason(None);
+    }
+
+    fn interrupt_with_reason(&self, reason: Option<&str>) {
+        if let Some(why) = reason
+            && let Ok(mut slot) = self.stop_reason.lock()
+            && slot.is_none()
+        {
+            *slot = Some(why.to_string());
+        }
         // No window calls, socket writes or OS input on the low-level hook.
         if self.input.token.stop() {
             let _ = self.wake.send(Instant::now());
@@ -269,6 +554,15 @@ impl Run {
 
     fn desktop_reason(&self) -> Option<&'static str> {
         self.desktop.get()?.reason().map(|reason| reason.message())
+    }
+
+    fn cancel_notice(&self) -> Option<String> {
+        if let Ok(slot) = self.stop_reason.lock()
+            && let Some(why) = slot.as_deref()
+        {
+            return Some(format_cancel_notice(why));
+        }
+        self.desktop_reason().map(str::to_string)
     }
 
     fn check(&self) -> Result<(), String> {
@@ -281,10 +575,10 @@ impl Run {
             self.interrupt();
             return Err(msg);
         }
-        self.input
-            .token
-            .check()
-            .map_err(|_| "已停止。已派发的操作结果待核对。".into())
+        self.input.token.check().map_err(|_| {
+            self.cancel_notice()
+                .unwrap_or_else(|| "已停止。已派发的操作结果待核对。".into())
+        })
     }
 
     fn finish(&self, slot: &mut Option<PersistentSession>, result: Result<Value, String>) -> Result<Value, String> {
@@ -424,7 +718,9 @@ enum HostCmd {
     LiveAudio {
         stream_id: String,
         active: bool,
+        by_idle_silence: bool,
     },
+    StopTask,
     LiveText {
         stream_id: String,
         text: String,
@@ -445,6 +741,7 @@ enum HostCmd {
         text: String,
     },
     MemorySync {
+        provider: String,
         text: String,
         enabled: Option<bool>,
         clear: Option<bool>,
@@ -462,8 +759,324 @@ struct SessionKey {
     confirm_risky: bool,
     pointer_tolerance: String,
     pointer_visual: bool,
-    // A completed recording must never enter a previously active Live stream.
-    live: bool,
+    drawing_on: bool,
+    draw_visible: bool,
+    seed_direct: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_session_key(
+    brain_pid: u32,
+    ws_url: &str,
+    mode: Mode,
+    scope_tag: &str,
+    confirm_risky: bool,
+    pointer_tolerance: &str,
+    pointer_visual: bool,
+    drawing_on: bool,
+    draw_visible: bool,
+    seed_direct: bool,
+) -> SessionKey {
+    SessionKey {
+        brain_pid,
+        ws_url: ws_url.to_owned(),
+        mode,
+        scope_tag: scope_tag.to_owned(),
+        confirm_risky,
+        pointer_tolerance: pointer_tolerance.to_owned(),
+        pointer_visual,
+        drawing_on,
+        draw_visible,
+        seed_direct,
+    }
+}
+
+/// macOS `configureLiveCapabilities`: `seedDirect = !usesRaixis || hostedStarDive`.
+fn seed_direct_for(provider: &str, qwen_realtime: bool) -> bool {
+    provider != "raixis" || qwen_realtime
+}
+
+fn prepare_reused_client<T: freefall_client_core::transport::Transport>(
+    client: &mut Client<T>,
+    mode: Mode,
+    tolerance_str: &str,
+    voice_output: Box<dyn freefall_client_core::session::VoiceOutput>,
+) -> bool {
+    client.stop_capture();
+    client.flush_voice();
+    if !drain_live_backlog(client) {
+        return false;
+    }
+    client.reset_stopped_for_new_run();
+    let _ = client.take_escape_pressed();
+    let _ = client.take_action_posted_at();
+    let _ = client.drain_dialogue_diagnostics();
+    client.set_voice_output(voice_output);
+    if mode == Mode::Drive {
+        client.set_pointer_tolerance(match tolerance_str {
+            "sensitive" => PointerTolerance::Sensitive,
+            "assistive" => PointerTolerance::Assistive,
+            _ => PointerTolerance::Standard,
+        });
+    }
+    true
+}
+
+pub(crate) fn live_reconnect_delay(attempt: usize) -> Option<Duration> {
+    LIVE_RECONNECT_BACKOFFS_MS
+        .get(attempt)
+        .copied()
+        .map(Duration::from_millis)
+}
+
+pub(crate) fn is_terminal_live_rejection_code(code: &str) -> bool {
+    matches!(
+        code.trim(),
+        "auth_expired"
+            | "insufficient_credits"
+            | "missing_key"
+            | "another_stardive"
+            | "unauthorized"
+            | "forbidden"
+            | "owner_mismatch"
+    )
+}
+
+pub(crate) fn is_non_retryable_live_error(err: &str) -> bool {
+    let trimmed = err.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    is_auth_or_billing_error(trimmed)
+        || contains_ascii_token(trimmed, "another_stardive")
+        || contains_ascii_token(trimmed, "1008")
+        || trimmed.to_ascii_lowercase().contains("another_stardive")
+        || trimmed.contains("only the app that started it")
+        || trimmed.contains("未开通")
+        || trimmed.contains("连接过多")
+}
+
+pub(crate) fn is_ws_transport_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    [
+        "closed",
+        "websocket",
+        "transport",
+        "connection",
+        "broken pipe",
+        "reset",
+        "eof",
+        "send",
+    ]
+    .iter()
+    .any(|pat| lower.contains(pat))
+}
+
+pub(crate) fn should_reconnect_live_disconnect(
+    attempt: usize,
+    run_stopped: bool,
+    is_shutdown: bool,
+    client_stopped: bool,
+    terminal_rejected: bool,
+    error: &str,
+) -> Option<Duration> {
+    if run_stopped || is_shutdown || client_stopped || terminal_rejected || is_non_retryable_live_error(error) {
+        return None;
+    }
+    live_reconnect_delay(attempt)
+}
+
+pub(crate) fn sleep_for_live_reconnect(
+    delay: Duration,
+    slice: Duration,
+    mut should_cancel: impl FnMut() -> bool,
+) -> bool {
+    let started = Instant::now();
+    let step = if slice.is_zero() {
+        Duration::from_millis(1)
+    } else {
+        slice
+    };
+    loop {
+        if should_cancel() {
+            return false;
+        }
+        let elapsed = started.elapsed();
+        if elapsed >= delay {
+            return true;
+        }
+        thread::sleep((delay - elapsed).min(step));
+    }
+}
+
+pub(crate) fn should_reset_live_reconnect_attempts(user_muted: bool, first_ev: Option<&BrainEvent>) -> bool {
+    let is_err = matches!(first_ev, Some(BrainEvent::Error(_)));
+    let is_off = matches!(first_ev, Some(BrainEvent::LiveState(st)) if !st.on);
+    (user_muted && !is_err && !is_off) || matches!(first_ev, Some(BrainEvent::LiveState(st)) if st.on)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PreReconnectAbort {
+    Disconnect,
+    Shutdown,
+}
+
+fn process_pre_reconnect_cmd(
+    cmd: HostCmd,
+    stream_id: &str,
+    user_muted: &mut bool,
+    deferred_cmds: &mut std::collections::VecDeque<HostCmd>,
+    mut on_mute: impl FnMut(bool),
+    mut on_stop_task: impl FnMut(),
+    mut on_fastbrain_clear: impl FnMut(),
+) -> Result<(), PreReconnectAbort> {
+    match cmd {
+        HostCmd::LiveAudio {
+            stream_id: sid,
+            active,
+            by_idle_silence,
+        } => {
+            if sid == stream_id {
+                *user_muted = !active;
+                if !active {
+                    on_mute(by_idle_silence);
+                }
+            }
+            Ok(())
+        }
+        HostCmd::StopTask => {
+            deferred_cmds.retain(|queued| !matches!(queued, HostCmd::LiveText { .. }));
+            on_stop_task();
+            Ok(())
+        }
+        HostCmd::LiveText { stream_id: sid, text } => {
+            if sid == stream_id {
+                deferred_cmds.push_back(HostCmd::LiveText { stream_id: sid, text });
+            }
+            Ok(())
+        }
+        HostCmd::MemorySync {
+            provider,
+            text,
+            enabled,
+            clear,
+        } => {
+            if clear == Some(true) && uses_managed_fastbrain_db(&provider) {
+                on_fastbrain_clear();
+            }
+            deferred_cmds.push_back(HostCmd::MemorySync {
+                provider,
+                text,
+                enabled,
+                clear,
+            });
+            Ok(())
+        }
+        HostCmd::DismissInk { .. } | HostCmd::UiAction { .. } | HostCmd::AnswerInsert { .. } => {
+            deferred_cmds.push_back(cmd);
+            Ok(())
+        }
+        HostCmd::Disconnect => Err(PreReconnectAbort::Disconnect),
+        HostCmd::Shutdown => Err(PreReconnectAbort::Shutdown),
+        HostCmd::ConfirmDecision { .. } | HostCmd::RunTask { .. } | HostCmd::RunLive { .. } => Ok(()),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CompletedLiveTask {
+    pub raw_title: String,
+    pub status: &'static str,
+    pub result: String,
+    pub started_at: SystemTime,
+    pub duration_ms: u64,
+    pub record_to_memory: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct LiveTaskHistoryTracker {
+    active_starts: std::collections::HashMap<String, (SystemTime, Instant)>,
+    completed_ids: std::collections::VecDeque<String>,
+}
+
+fn live_task_key(task_id: &Value) -> Option<String> {
+    match task_id {
+        Value::Null => None,
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| format!("s:{trimmed}"))
+        }
+        other => Some(format!("j:{other}")),
+    }
+}
+
+fn live_terminal_status(state: &str, needs_input: bool) -> Option<&'static str> {
+    match state {
+        "done" if needs_input => Some("needs_input"),
+        "done" => Some("done"),
+        "failed" => Some("error"),
+        "stopped" | "cancelled" => Some("stopped"),
+        _ => None,
+    }
+}
+
+impl LiveTaskHistoryTracker {
+    pub(crate) fn observe(
+        &mut self,
+        t: &freefall_client_core::protocol::TaskUpdated,
+        now_sys: SystemTime,
+        now_inst: Instant,
+        turn_started: Option<(SystemTime, Instant)>,
+        fallback_result: &str,
+    ) -> Option<CompletedLiveTask> {
+        if t.origin.as_deref().unwrap_or("user") != "user" {
+            return None;
+        }
+        let raw_title = t.title.trim();
+        if raw_title.is_empty() {
+            return None;
+        }
+        let key = live_task_key(&t.task_id)?;
+        if self.completed_ids.iter().any(|done| done == &key) {
+            return None;
+        }
+        let initial_start = turn_started.unwrap_or((now_sys, now_inst));
+        if !self.active_starts.contains_key(&key) {
+            if self.active_starts.len() >= 256 {
+                self.active_starts.clear();
+            }
+            self.active_starts.insert(key.clone(), initial_start);
+        }
+        let needs_input = t.needs_input == Some(true);
+        let status = live_terminal_status(t.state.as_str(), needs_input)?;
+        let (started_at, started_inst) = self.active_starts.remove(&key).unwrap_or(initial_start);
+        let duration_ms = now_inst.saturating_duration_since(started_inst).as_millis() as u64;
+        if self.completed_ids.len() >= 256 {
+            self.completed_ids.pop_front();
+        }
+        self.completed_ids.push_back(key);
+        let notes_text = t
+            .notes
+            .as_deref()
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            })
+            .filter(|s| !s.is_empty());
+        let result = notes_text.unwrap_or_else(|| fallback_result.trim().to_owned());
+        let record_to_memory = task_completed(Some(t.state.as_str()), needs_input);
+        Some(CompletedLiveTask {
+            raw_title: raw_title.to_owned(),
+            status,
+            result,
+            started_at,
+            duration_ms,
+            record_to_memory,
+        })
+    }
 }
 
 struct PersistentSession {
@@ -476,6 +1089,42 @@ struct PersistentSession {
     created: SessionCreated,
 }
 
+pub(crate) fn compute_live_idle(saw_state: bool, task_active: bool, busy_label: bool, has_confirm: bool) -> bool {
+    saw_state && !task_active && !busy_label && !has_confirm
+}
+
+pub(crate) fn compute_task_executing(has_active: bool, live_idle: bool) -> bool {
+    has_active && !live_idle
+}
+
+pub(crate) fn arm_live_turn_handoff(now: Instant) -> Option<Instant> {
+    Some(now + LIVE_TURN_HANDOFF_WINDOW)
+}
+
+pub(crate) fn live_turn_handoff_active(deadline: Option<Instant>, now: Instant) -> bool {
+    deadline.is_some_and(|d| now < d)
+}
+
+pub(crate) fn event_clears_live_turn_handoff(event: &BrainEvent) -> bool {
+    match event {
+        BrainEvent::Label(_)
+        | BrainEvent::TaskUpdated(_)
+        | BrainEvent::Error(_)
+        | BrainEvent::LiveState(_)
+        | BrainEvent::Say(_) => true,
+        BrainEvent::LiveTranscript(tr) => tr.role == Speaker::Agent && tr.is_final == Some(true),
+        _ => false,
+    }
+}
+
+struct LiveIdleReset<'a>(&'a AtomicBool);
+
+impl Drop for LiveIdleReset<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// Tauri Managed State hosting the persistent Rust Core WebSocket session.
 pub struct SessionHost {
     official: bool,
@@ -485,6 +1134,7 @@ pub struct SessionHost {
     shutdown_flag: Arc<AtomicBool>,
     active: Active,
     active_cleared: Arc<Condvar>,
+    live_idle: Arc<AtomicBool>,
     live_audio: Arc<Mutex<Option<Arc<LiveAudioBridge>>>>,
     voice_player: Arc<NativeVoicePlayer>,
     voice_enabled: Arc<AtomicBool>,
@@ -497,9 +1147,10 @@ impl SessionHost {
         let worker_done = Arc::new((Mutex::new(false), Condvar::new()));
         let active = Active::default();
         let active_cleared = Arc::new(Condvar::new());
+        let live_idle = Arc::new(AtomicBool::new(false));
         let live_audio = Arc::new(Mutex::new(None));
         let voice_player = Arc::new(NativeVoicePlayer::new());
-        let voice_enabled = Arc::new(AtomicBool::new(true));
+        let voice_enabled = Arc::new(AtomicBool::new(false));
         let raixis_profile = Arc::new(Mutex::new(None));
 
         let (tx, rx) = mpsc::channel::<HostCmd>();
@@ -507,6 +1158,7 @@ impl SessionHost {
         let done_w = Arc::clone(&worker_done);
         let active_w = Arc::clone(&active);
         let cleared_w = Arc::clone(&active_cleared);
+        let live_idle_w = Arc::clone(&live_idle);
         let live_w = Arc::clone(&live_audio);
         let vp_w = Arc::clone(&voice_player);
         let ve_w = Arc::clone(&voice_enabled);
@@ -516,7 +1168,17 @@ impl SessionHost {
             .name("stardive-session-host".into())
             .spawn(move || {
                 run_session_worker(
-                    official, overlay, rx, shutdown_w, active_w, cleared_w, live_w, vp_w, ve_w, prof_w,
+                    official,
+                    overlay,
+                    rx,
+                    shutdown_w,
+                    active_w,
+                    cleared_w,
+                    live_idle_w,
+                    live_w,
+                    vp_w,
+                    ve_w,
+                    prof_w,
                 );
                 let (lock, cv) = &*done_w;
                 if let Ok(mut done) = lock.lock() {
@@ -534,6 +1196,7 @@ impl SessionHost {
             shutdown_flag,
             active,
             active_cleared,
+            live_idle,
             live_audio,
             voice_player,
             voice_enabled,
@@ -543,6 +1206,11 @@ impl SessionHost {
 
     pub fn is_busy(&self) -> bool {
         self.active.lock().map_or(true, |g| g.is_some())
+    }
+
+    pub fn is_task_executing(&self) -> bool {
+        let has_active = self.active.lock().map_or(true, |g| g.is_some());
+        compute_task_executing(has_active, self.live_idle.load(Ordering::Acquire))
     }
 
     pub fn update_raixis_profile(&self, profile: Option<RaixisProfile>) {
@@ -590,6 +1258,7 @@ impl SessionHost {
             input: InputRun::default(),
             monitor: Mutex::new(None),
             sender: Mutex::new(None),
+            stop_reason: Mutex::new(None),
             wake,
             is_idle_ui: false,
         });
@@ -605,7 +1274,8 @@ impl SessionHost {
                     sender.interrupt();
                 }
                 voice.flush();
-                super::cancel_local(&app, r.desktop_reason());
+                let notice = r.cancel_notice();
+                super::cancel_local(&app, notice.as_deref());
             },
         )?;
         *active = Some(run.clone());
@@ -641,8 +1311,10 @@ impl SessionHost {
     /// Forward one raw 20 ms (960 B) PCM16LE mic frame straight to the WS audio lane.
     /// Returns `true` if `stream_id` is currently owned by `SessionHost`.
     pub fn push_live_pcm20ms(&self, stream_id: &str, pcm: &[u8]) -> bool {
-        let bridge = self.live_audio.lock().ok().and_then(|g| g.clone());
-        if let Some(b) = bridge
+        // Serialize the final active check and the bounded enqueue with mute.
+        // No network I/O occurs inside send_20ms.
+        if let Ok(guard) = self.live_audio.lock()
+            && let Some(b) = guard.as_ref()
             && b.stream_id == stream_id
         {
             b.send_20ms(stream_id, pcm);
@@ -653,28 +1325,91 @@ impl SessionHost {
 
     /// Revoke input and any pending confirmation before the worker can process replies.
     pub fn stop_active(&self) -> bool {
+        self.stop_active_with_reason(None)
+    }
+
+    pub fn stop_active_with_reason(&self, reason: Option<&str>) -> bool {
         let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(run) = active.as_ref() {
-            run.interrupt();
+            run.interrupt_with_reason(reason);
             true
         } else {
             false
         }
     }
 
+    /// Stop only the currently executing task while leaving continuous voice listening intact
+    /// (`LeftShift+X` decoupled task-stop shortcut). Falls back to `stop_active()` for single-shot tasks.
+    pub fn stop_task_only(&self) -> bool {
+        let in_live = self.live_audio.lock().ok().is_some_and(|guard| guard.is_some());
+        if in_live {
+            let _ = self.send_cmd(HostCmd::StopTask);
+            true
+        } else {
+            self.stop_active()
+        }
+    }
+
     /// Mute or unmute the live microphone over the persistent WS control lane.
-    pub fn set_live_audio(&self, stream_id: String, active: bool) -> Result<(), String> {
-        if !active {
-            if let Ok(guard) = self.live_audio.lock()
-                && let Some(b) = guard.as_ref()
-                && b.stream_id == stream_id
-            {
-                b.active.store(false, Ordering::Release);
-                self.voice_player.flush();
-                b.sender.clear_pending_media();
+    /// Manual mute (`by_idle_silence = false`, `#664`) keeps queued tail PCM frames
+    /// intact so the Brain flushes and submits the finished utterance cleanly.
+    pub fn set_live_audio(&self, stream_id: String, active: bool, by_idle_silence: bool) -> Result<(), String> {
+        if !active
+            && let Ok(guard) = self.live_audio.lock()
+            && let Some(b) = guard.as_ref()
+            && b.stream_id == stream_id
+        {
+            b.active.store(false, Ordering::Release);
+            self.voice_player.flush();
+            if by_idle_silence {
+                b.clear_pending_audio();
             }
         }
-        self.send_cmd(HostCmd::LiveAudio { stream_id, active })
+        self.send_cmd(HostCmd::LiveAudio {
+            stream_id,
+            active,
+            by_idle_silence,
+        })
+    }
+
+    /// Gate and pause any open Live microphone stream before an exclusive destructive
+    /// operation (`login`/`logout`/`update_apply`/`*_save`/`*_remove`) starts, without
+    /// emitting a global `"cancel"` event that would dismiss an open `raixis_signin` card.
+    pub fn pause_live_audio_for_exclusive_op(&self) {
+        let stream_id = if let Ok(guard) = self.live_audio.lock()
+            && let Some(b) = guard.as_ref()
+        {
+            b.active.store(false, Ordering::Release);
+            b.clear_decision_audio();
+            b.clear_pending_audio();
+            self.voice_player.flush();
+            Some(b.stream_id.clone())
+        } else {
+            None
+        };
+        if let Some(sid) = stream_id {
+            let _ = self.send_cmd(HostCmd::LiveAudio {
+                stream_id: sid,
+                active: false,
+                by_idle_silence: true,
+            });
+        }
+    }
+
+    /// Playback is negotiated once per call. A stale WebView callback must never
+    /// enable audio on a replacement stream or on a text-only route.
+    pub fn set_live_playback(&self, stream: &str, enabled: bool) -> Result<(), String> {
+        let guard = self.live_audio.lock().map_err(|_| "语音状态异常")?;
+        let bridge = guard
+            .as_ref()
+            .filter(|b| b.stream_id == stream && !b.run.stopped())
+            .ok_or("通话已结束")?;
+        let play = enabled && bridge.can_play;
+        self.voice_enabled.store(play, Ordering::Release);
+        if !play {
+            self.voice_player.flush();
+        }
+        Ok(())
     }
 
     /// Submit a live text reply (e.g. option chip click) over the persistent WS control lane.
@@ -686,9 +1421,17 @@ impl SessionHost {
         let _ = self.send_cmd(HostCmd::DismissInk { latest });
     }
 
-    /// Submit a user confirmation decision from the island overlay over the WS control lane.
+    /// Submit a user decline decision from the island overlay over the WS control lane.
+    /// Dialogue Consent (macOS parity): UI click approval is disabled; only `approved == false`
+    /// (e.g. Esc decline) is accepted here, while approvals come exclusively from live speech.
     pub fn reply_confirm(&self, confirm_id: String, approved: bool) -> Result<(), String> {
-        self.send_cmd(HostCmd::ConfirmDecision { confirm_id, approved })
+        if !accept_ui_confirm_decision(approved) {
+            return Err("拒绝请求".into());
+        }
+        self.send_cmd(HostCmd::ConfirmDecision {
+            confirm_id,
+            approved: false,
+        })
     }
 
     /// Submit a structured `ui.action` emitted from an island or pinned micro-surface.
@@ -709,8 +1452,13 @@ impl SessionHost {
     /// When memory is turned off or cleared, passes `text = ""` (and `clear = Some(true)`
     /// for explicit clear) to trigger cascade clearing of short-term history,
     /// `VoiceContext`, and the StarDive 4-table cold/hot store.
-    pub fn sync_memory(&self, text: String, enabled: Option<bool>, clear: Option<bool>) {
-        let _ = self.send_cmd(HostCmd::MemorySync { text, enabled, clear });
+    pub fn sync_memory(&self, provider: &str, text: String, enabled: bool, clear: bool) {
+        let _ = self.send_cmd(HostCmd::MemorySync {
+            provider: provider.trim().to_owned(),
+            text: if enabled && !clear { text } else { String::new() },
+            enabled: Some(enabled),
+            clear: clear.then_some(true),
+        });
     }
 
     /// Close the active persistent WS session (e.g. after logout, API key update, or hotfix).
@@ -868,9 +1616,6 @@ impl IdleTurnTracker {
     }
 
     fn timed_out(&self, now: Instant, has_pending_confirm: bool) -> bool {
-        if now.saturating_duration_since(self.started) >= TASK_TIMEOUT {
-            return true;
-        }
         if has_pending_confirm {
             return false;
         }
@@ -905,6 +1650,7 @@ fn reserve_idle_ui(
         input: InputRun::default(),
         monitor: Mutex::new(None),
         sender: Mutex::new(None),
+        stop_reason: Mutex::new(None),
         wake,
         is_idle_ui: true,
     });
@@ -921,7 +1667,8 @@ fn reserve_idle_ui(
                 sender.interrupt();
             }
             voice.flush();
-            super::cancel_local(&app_cancel, r.desktop_reason());
+            let notice = r.cancel_notice();
+            super::cancel_local(&app_cancel, notice.as_deref());
         },
     )?;
     *slot = Some(run.clone());
@@ -982,13 +1729,13 @@ fn execute_idle_ui_turn(
     let outcome: Result<(), String> = loop {
         run.check()?;
         if shutdown_flag.load(Ordering::Acquire) {
-            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+            fail_closed_confirm(app, &mut session.client, &mut pending_confirm, None);
             let _ = session.client.send_user_stop();
             drop_session = true;
             break Err("已停止。".into());
         }
         if tracker.timed_out(Instant::now(), pending_confirm.is_some()) {
-            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+            fail_closed_confirm(app, &mut session.client, &mut pending_confirm, None);
             break Ok(());
         }
 
@@ -1000,7 +1747,7 @@ fn execute_idle_ui_turn(
             match rx.try_recv() {
                 Ok(cmd @ (HostCmd::RunTask { .. } | HostCmd::RunLive { .. })) => {
                     *pending_cmd = Some(cmd);
-                    fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+                    fail_closed_confirm(app, &mut session.client, &mut pending_confirm, None);
                     let _ = session.client.send_user_stop();
                     preempted = true;
                     break;
@@ -1013,16 +1760,36 @@ fn execute_idle_ui_turn(
                     };
                 }
                 Ok(HostCmd::ConfirmDecision { confirm_id, approved }) => {
-                    if pending_confirm.as_ref().is_some_and(|c| c.id == confirm_id) {
-                        decision.get_or_insert((confirm_id, approved));
+                    if !approved && pending_confirm.as_ref().is_some_and(|c| c.id == confirm_id) {
+                        decision = Some((confirm_id, false));
                     }
                 }
                 Ok(HostCmd::MemorySync {
+                    provider,
                     text: m,
                     enabled,
                     clear,
                 }) => {
-                    let _ = session.client.send_memory_set(&m, enabled, clear);
+                    let resident_provider = session.provider.clone();
+                    if memory_sync_matches(&provider, Some(&resident_provider)) {
+                        if !send_provider_memory_sync(
+                            &mut session.client,
+                            &session.sender,
+                            &provider,
+                            &resident_provider,
+                            &m,
+                            enabled,
+                            clear,
+                        ) {
+                            drop_session = true;
+                            stop_err = Some("本机执行连接中断：记忆状态同步失败。".into());
+                            break;
+                        }
+                    } else if should_mark_deferred_fastbrain_clear(&provider, Some(&resident_provider), clear)
+                        && let Ok(paths) = BrainRuntimePaths::discover_desktop()
+                    {
+                        mark_pending_memory_clear(&paths.service_home);
+                    }
                 }
                 Ok(HostCmd::UiAction { action, .. }) => {
                     if let Err(err) = session.client.send_ui_action(&action) {
@@ -1041,7 +1808,7 @@ fn execute_idle_ui_turn(
                     tracker.reset_for_followup(Instant::now());
                 }
                 Ok(HostCmd::Disconnect) => {
-                    fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+                    fail_closed_confirm(app, &mut session.client, &mut pending_confirm, None);
                     let _ = session.client.send_user_stop();
                     drop_session = true;
                     stop_err = Some("已停止。".into());
@@ -1049,7 +1816,7 @@ fn execute_idle_ui_turn(
                 }
                 Ok(HostCmd::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => {
                     shutdown_flag.store(true, Ordering::Release);
-                    fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+                    fail_closed_confirm(app, &mut session.client, &mut pending_confirm, None);
                     let _ = session.client.send_user_stop();
                     drop_session = true;
                     stop_err = Some("已停止。".into());
@@ -1067,17 +1834,20 @@ fn execute_idle_ui_turn(
         }
 
         if let Err(err) = session.client.poll_user() {
-            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+            fail_closed_confirm(app, &mut session.client, &mut pending_confirm, None);
             drop_session = true;
             break Err(format!("键鼠安全监控异常：{err}"));
         }
+        if session.client.take_escape_pressed() && pending_confirm.is_some() {
+            fail_closed_confirm(app, &mut session.client, &mut pending_confirm, None);
+        }
         if session.client.stopped() {
-            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+            fail_closed_confirm(app, &mut session.client, &mut pending_confirm, None);
             let _ = app.emit_to("island", "ui_surface_escape", json!({}));
             let _ = app.emit_to("pinned", "ui_surface_escape", json!({}));
             break Err("已连续按两次 Esc 停止。".into());
         }
-        if let Err(err) = poll_confirmation(app, &mut session.client, &mut pending_confirm, decision) {
+        if let Err(err) = poll_confirmation(app, &mut session.client, &mut pending_confirm, decision, None) {
             drop_session = true;
             break Err(format!("确认回传失败：{err}"));
         }
@@ -1102,7 +1872,7 @@ fn execute_idle_ui_turn(
             }
         };
         if session.client.stopped() {
-            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+            fail_closed_confirm(app, &mut session.client, &mut pending_confirm, None);
             let _ = app.emit_to("island", "ui_surface_escape", json!({}));
             let _ = app.emit_to("pinned", "ui_surface_escape", json!({}));
             break Err("已连续按两次 Esc 停止。".into());
@@ -1113,7 +1883,7 @@ fn execute_idle_ui_turn(
 
         if let Some(ref event) = ev {
             if confirmation::invalidates_card(event) {
-                fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+                fail_closed_confirm(app, &mut session.client, &mut pending_confirm, None);
             }
             match event {
                 BrainEvent::UiSurface(surface) => {
@@ -1125,19 +1895,31 @@ fn execute_idle_ui_turn(
                 }
                 BrainEvent::Say(s) => {
                     let is_q = s.kind.as_deref() == Some("question");
-                    let options = if is_q {
+                    let raw_opts = if is_q {
                         clean_options(s.options.as_deref())
                     } else {
                         Vec::new()
                     };
+                    let (clean_text, options) = strip_legacy_confirmation(&s.text, is_q, raw_opts);
                     let _ = app.emit(
                         "progress",
-                        json!({"idleUi": true, "event": "answer", "text": s.text, "question": is_q, "options": options}),
+                        json!({"idleUi": true, "event": "answer", "text": clean_text, "question": is_q, "options": options}),
                     );
                 }
-                BrainEvent::LiveTranscript(tr) if tr.role == Speaker::Agent && tr.is_final == Some(true) => {
-                    if !tr.text.trim().is_empty() {
-                        let _ = app.emit("progress", json!({"idleUi": true, "event": "answer", "text": tr.text}));
+                BrainEvent::LiveTranscript(tr) if tr.role == Speaker::Agent => {
+                    let is_final = tr.is_final == Some(true);
+                    let is_q = tr.kind.as_deref() == Some("question");
+                    let raw_opts = if is_q {
+                        clean_options(tr.options.as_deref())
+                    } else {
+                        Vec::new()
+                    };
+                    let (clean_text, options) = strip_legacy_confirmation(&tr.text, is_q, raw_opts);
+                    if !clean_text.trim().is_empty() {
+                        let _ = app.emit(
+                            "progress",
+                            json!({"idleUi": true, "event": "answer", "text": clean_text, "final": is_final, "question": is_q, "options": options}),
+                        );
                     }
                 }
                 BrainEvent::ConfirmRequest(r) => {
@@ -1149,10 +1931,13 @@ fn execute_idle_ui_turn(
                         &scope_desc,
                         r,
                         confirmation::LIVE_LIMIT,
+                        false,
+                        None,
+                        None,
                     );
                 }
                 BrainEvent::Error(e) => {
-                    let msg = friendly_problem(&e.message, &provider_name);
+                    let msg = friendly_problem_with_code(Some(e.code.as_str()), &e.message, &provider_name);
                     let _ = app.emit("progress", json!({"idleUi": true, "event": "error", "text": msg}));
                 }
                 BrainEvent::Label(l) => {
@@ -1182,10 +1967,10 @@ fn execute_idle_ui_turn(
     };
 
     if let Some(ref mut s) = *slot {
-        fail_closed_confirm(app, &mut s.client, &mut pending_confirm);
+        fail_closed_confirm(app, &mut s.client, &mut pending_confirm, None);
         let _ = s.client.release_input();
     } else if let Some(card) = pending_confirm.take() {
-        dismiss_card(app, &card, false);
+        dismiss_card(app, &card, false, false);
     }
     if drop_session {
         *slot = None;
@@ -1201,6 +1986,7 @@ fn run_session_worker(
     shutdown_flag: Arc<AtomicBool>,
     active: Active,
     active_cleared: Arc<Condvar>,
+    live_idle: Arc<AtomicBool>,
     live_audio: Arc<Mutex<Option<Arc<LiveAudioBridge>>>>,
     voice_player: Arc<NativeVoicePlayer>,
     voice_enabled: Arc<AtomicBool>,
@@ -1251,11 +2037,19 @@ fn run_session_worker(
                     };
                 }
             }
-            Ok(HostCmd::MemorySync { text, enabled, clear }) => {
-                if let Some(ref mut s) = session
-                    && s.client.send_memory_set(&text, enabled, clear).is_err()
+            Ok(HostCmd::MemorySync {
+                provider,
+                text,
+                enabled,
+                clear,
+            }) => {
+                let resident = session.as_ref().map(|s| s.provider.as_str());
+                if memory_sync_matches(&provider, resident) {
+                    handle_memory_sync(&mut session, &provider, &text, enabled, clear);
+                } else if should_mark_deferred_fastbrain_clear(&provider, resident, clear)
+                    && let Ok(paths) = BrainRuntimePaths::discover_desktop()
                 {
-                    session = None;
+                    mark_pending_memory_clear(&paths.service_home);
                 }
             }
             Ok(HostCmd::UiAction { app, action }) => {
@@ -1358,7 +2152,10 @@ fn run_session_worker(
                     }
                 }
             }
-            Ok(HostCmd::LiveAudio { .. }) | Ok(HostCmd::LiveText { .. }) | Ok(HostCmd::ConfirmDecision { .. }) => {
+            Ok(HostCmd::LiveAudio { .. })
+            | Ok(HostCmd::LiveText { .. })
+            | Ok(HostCmd::StopTask)
+            | Ok(HostCmd::ConfirmDecision { .. }) => {
                 // Late control messages arriving after a run already exited are safely ignored.
             }
             Ok(HostCmd::RunTask { run, app, req, reply }) => {
@@ -1374,6 +2171,12 @@ fn run_session_worker(
                             .and_then(crate::decode_pcm)
                             .ok_or("录音格式无效。")?;
                         let service = resolve_service(&req, official)?;
+                        let qwen = raixis_profile
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.as_ref().map(|p| p.qwen_realtime))
+                            .unwrap_or(false);
+                        let seed_direct = seed_direct_for(&service.provider, qwen);
                         let (s, _) = ensure_connected_session(
                             &run,
                             &mut session,
@@ -1385,6 +2188,7 @@ fn run_session_worker(
                             &shutdown_flag,
                             &voice_player,
                             &voice_enabled,
+                            seed_direct,
                         )?;
                         transcribe_recording(&run, s, model, &pcm)
                     });
@@ -1396,6 +2200,7 @@ fn run_session_worker(
                     continue;
                 }
                 let started = SystemTime::now();
+                let mut trace = TaskTrace::default();
                 let res = run.input.scoped(|| {
                     execute_task(
                         &run,
@@ -1409,6 +2214,7 @@ fn run_session_worker(
                         &voice_player,
                         &voice_enabled,
                         &raixis_profile,
+                        &mut trace,
                     )
                 });
                 let res = run.finish(&mut session, res);
@@ -1418,7 +2224,9 @@ fn run_session_worker(
                 overlay.clear();
                 let (status_str, result_str) = match &res {
                     Ok(val) => (
-                        if val["needs_input"] == true {
+                        if val["stopped"] == true {
+                            "stopped"
+                        } else if val["needs_input"] == true {
                             "needs_input"
                         } else {
                             "done"
@@ -1435,12 +2243,17 @@ fn run_session_worker(
                         err.clone(),
                     ),
                 };
-                if let Ok(paths) = BrainRuntimePaths::discover_desktop() {
-                    if let Err(message) =
-                        record_task_history(&paths.service_home, &req, status_str, &result_str, started)
-                    {
-                        let _ = app.emit_to("main", "storage-warning", message);
-                    }
+                if let Ok(paths) = BrainRuntimePaths::discover_desktop()
+                    && let Err(message) = record_task_history(
+                        &paths.service_home,
+                        &req,
+                        status_str,
+                        &result_str,
+                        started,
+                        Some(&trace),
+                    )
+                {
+                    let _ = app.emit_to("main", "storage-warning", message);
                 }
                 if req["provider"].as_str().unwrap_or("raixis") == "raixis"
                     || res.as_ref().is_err_and(|e| is_auth_or_billing_error(e))
@@ -1465,6 +2278,7 @@ fn run_session_worker(
                         &req,
                         &rx,
                         &shutdown_flag,
+                        &live_idle,
                         &live_audio,
                         &voice_player,
                         &voice_enabled,
@@ -1480,6 +2294,7 @@ fn run_session_worker(
                     *g = None;
                 }
                 app.state::<NativeAudioService>().interrupt();
+                voice_enabled.store(false, Ordering::Release);
                 voice_player.flush();
                 mark_raixis_profile_stale(&raixis_profile);
                 let _ = app.emit_to("main", "memory-changed", ());
@@ -1518,9 +2333,515 @@ struct ResolvedService {
 }
 
 struct ResolvedScope {
-    private: Option<(TargetBinding, String)>,
     description: String,
     scope_tag: String,
+}
+
+#[derive(Default)]
+struct TaskTrace {
+    steps: Vec<String>,
+    approvals: Vec<Value>,
+}
+
+/// Map a raw wire command line to a closed, redacted action category
+/// (matches macOS `HistoryAction`, never persisting typed text or coordinates).
+fn closed_history_action(line: &str) -> &'static str {
+    match line
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "click" => "点击",
+        "double" => "双击",
+        "drag" => "拖拽",
+        "scroll" => "滚动",
+        "move" => "移动指针",
+        "type" => "输入文本",
+        "press" => "按键",
+        "hold" => "按住按键",
+        "release" => "释放按键",
+        "open" => "打开应用",
+        "wait" => "等待",
+        "copy" => "复制",
+        "point" | "mark" | "circle" | "rect" | "arrow" | "line" => "屏幕标注",
+        _ => "执行操作",
+    }
+}
+
+// Global DPAPI memory (`~/.stardive/memory.bin`) is shared across all memory-enabled
+// providers, so any valid memory provider syncs to any warm resident memory-provider
+// session; only `raixis` resident sessions purge `stardive-memory.sqlite` directly.
+fn memory_sync_matches(provider: &str, resident: Option<&str>) -> bool {
+    is_memory_provider(provider.trim()) && resident.is_some_and(|r| is_memory_provider(r.trim()))
+}
+
+fn uses_managed_fastbrain_db(provider: &str) -> bool {
+    provider.trim() == "raixis"
+}
+
+fn should_mark_deferred_fastbrain_clear(
+    requested_provider: &str,
+    resident_provider: Option<&str>,
+    clear: Option<bool>,
+) -> bool {
+    clear == Some(true)
+        && uses_managed_fastbrain_db(requested_provider)
+        && !resident_provider.is_some_and(uses_managed_fastbrain_db)
+}
+
+fn sender_can_deliver_control(sender: &freefall_client_core::backpressure::PrioritizedSender) -> bool {
+    !sender.is_closed() && sender.fatal_error().is_none()
+}
+
+type MemorySetFrame = (String, Option<bool>, Option<bool>);
+
+fn memory_set_frames_for_sync(
+    provider: &str,
+    text: &str,
+    enabled: Option<bool>,
+    clear: Option<bool>,
+) -> (bool, Vec<MemorySetFrame>) {
+    if clear == Some(true) {
+        if uses_managed_fastbrain_db(provider) {
+            return (true, vec![(text.to_owned(), enabled, Some(true))]);
+        }
+        // Non-raixis providers never own `stardive-memory.sqlite`: revoke in-RAM session layers
+        // via `enabled = false` (`purge = False`) without touching `raixis`'s on-disk SQLite DB,
+        // then restore `enabled = true` with empty text if the provider's switch remains on.
+        let mut frames = vec![(String::new(), Some(false), None)];
+        if enabled == Some(true) {
+            frames.push((String::new(), Some(true), None));
+        }
+        return (false, frames);
+    }
+    (false, vec![(text.to_owned(), enabled, None)])
+}
+
+fn send_provider_memory_sync(
+    client: &mut Client<PrioritizedWsTransport>,
+    sender: &freefall_client_core::backpressure::PrioritizedSender,
+    requested_provider: &str,
+    resident_provider: &str,
+    text: &str,
+    enabled: Option<bool>,
+    clear: Option<bool>,
+) -> bool {
+    if should_mark_deferred_fastbrain_clear(requested_provider, Some(resident_provider), clear)
+        && let Ok(paths) = BrainRuntimePaths::discover_desktop()
+    {
+        mark_pending_memory_clear(&paths.service_home);
+    }
+    let (purge_disk_db, frames) = memory_set_frames_for_sync(resident_provider, text, enabled, clear);
+    if purge_disk_db && let Ok(paths) = BrainRuntimePaths::discover_desktop() {
+        mark_pending_memory_clear(&paths.service_home);
+    }
+    if !sender_can_deliver_control(sender) {
+        return false;
+    }
+    for (frame_text, frame_enabled, frame_clear) in frames {
+        if client.send_memory_set(&frame_text, frame_enabled, frame_clear).is_err()
+            || !sender_can_deliver_control(sender)
+        {
+            return false;
+        }
+    }
+    if purge_disk_db && let Ok(paths) = BrainRuntimePaths::discover_desktop() {
+        clear_pending_memory_clear(&paths.service_home);
+    }
+    true
+}
+
+fn handle_memory_sync(
+    session: &mut Option<PersistentSession>,
+    provider: &str,
+    text: &str,
+    enabled: Option<bool>,
+    clear: Option<bool>,
+) {
+    if let Some(s) = session.as_mut() {
+        let resident_provider = s.provider.clone();
+        if !send_provider_memory_sync(
+            &mut s.client,
+            &s.sender,
+            provider,
+            &resident_provider,
+            text,
+            enabled,
+            clear,
+        ) {
+            *session = None;
+        }
+    } else if should_mark_deferred_fastbrain_clear(provider, None, clear)
+        && let Ok(paths) = BrainRuntimePaths::discover_desktop()
+    {
+        mark_pending_memory_clear(&paths.service_home);
+    }
+}
+
+/// Map a confirmation summary to a closed, redacted action category matching macOS
+/// `HistoryAction(line:)` so raw typed text, AX element values, hotkeys, and coordinates
+/// are never persisted to `task-history.json`.
+fn closed_approval_action(summary: &str) -> &'static str {
+    let trimmed = summary.trim();
+    if trimmed.starts_with("press #") || trimmed.starts_with("click #") {
+        return match trimmed.rsplit(" (").next() {
+            Some("button \"Send\")" | "button \"发送\")") => "点击「发送」",
+            Some("button \"Delete\")" | "button \"删除\")") => "点击「删除」",
+            Some("button \"Submit\")" | "button \"提交\")") => "点击「提交」",
+            _ => "按下控件",
+        };
+    }
+    let verb = trimmed
+        .split(|c: char| c.is_whitespace() || c == '(')
+        .next()
+        .unwrap_or("");
+    match verb.to_ascii_lowercase().as_str() {
+        "click" => "点击",
+        "double" => "双击",
+        "drag" => "拖拽",
+        "scroll" => "滚动",
+        "move" => "移动指针",
+        "type" => "输入文本",
+        "press" => "按键",
+        "hold" => "按住按键",
+        "release" => "释放按键",
+        "focus" => "聚焦控件",
+        "open" => "打开应用",
+        "wait" => "等待",
+        "copy" => "复制",
+        "inspect" => "查看画面",
+        "point" | "mark" | "circle" | "rect" | "arrow" | "line" | "draw" => "屏幕标注",
+        _ => {
+            if summary_mentions_payment(trimmed) {
+                "确认支付"
+            } else if summary_mentions_delete(trimmed) {
+                "确认删除"
+            } else {
+                "高风险操作"
+            }
+        }
+    }
+}
+
+fn token_end(s: &str) -> usize {
+    s.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | '}' | '&' | '<' | '>'))
+        .unwrap_or(s.len())
+}
+
+fn is_ascii_word_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn redact_prefix_tokens(out: &mut String, prefix: &str, min_tail_len: usize, ascii_boundary: bool) {
+    let mut cursor = 0usize;
+    while cursor < out.len() {
+        let Some(rel) = out[cursor..].find(prefix) else {
+            break;
+        };
+        let pos = cursor + rel;
+        let boundary_ok = !ascii_boundary || pos == 0 || !is_ascii_word_char(out.as_bytes()[pos - 1]);
+        let val_start = pos + prefix.len();
+        let tail = &out[val_start..];
+        let tok_len = token_end(tail);
+        if boundary_ok && tok_len >= min_tail_len {
+            let replacement = "[已脱敏]";
+            out.replace_range(pos..val_start + tok_len, replacement);
+            cursor = pos + replacement.len();
+        } else {
+            cursor = val_start;
+        }
+    }
+}
+
+fn redact_auth_schemes(out: &mut String) {
+    for scheme in ["bearer", "basic"] {
+        let mut cursor = 0usize;
+        while cursor < out.len() {
+            let lower = out[cursor..].to_ascii_lowercase();
+            let Some(rel) = lower.find(scheme) else {
+                break;
+            };
+            let pos = cursor + rel;
+            let end_scheme = pos + scheme.len();
+            let left_ok = pos == 0 || !is_ascii_word_char(out.as_bytes()[pos - 1]);
+            if !left_ok || end_scheme >= out.len() {
+                cursor = end_scheme;
+                continue;
+            }
+            let after = &out[end_scheme..];
+            let ws_len = after.find(|c: char| !c.is_whitespace()).unwrap_or(after.len());
+            if ws_len == 0 {
+                cursor = end_scheme;
+                continue;
+            }
+            let val_start = end_scheme + ws_len;
+            let tok_len = token_end(&out[val_start..]);
+            if tok_len >= 6 {
+                let replacement = "[已脱敏]";
+                out.replace_range(val_start..val_start + tok_len, replacement);
+                cursor = val_start + replacement.len();
+            } else {
+                cursor = val_start + tok_len;
+            }
+        }
+    }
+}
+
+fn redact_jwts(out: &mut String) {
+    let mut cursor = 0usize;
+    while cursor < out.len() {
+        let Some(rel) = out[cursor..].find("eyJ") else {
+            break;
+        };
+        let pos = cursor + rel;
+        let left_ok = pos == 0 || !is_ascii_word_char(out.as_bytes()[pos - 1]);
+        let tok_len = token_end(&out[pos..]);
+        let tok = &out[pos..pos + tok_len];
+        let parts: Vec<&str> = tok.split('.').collect();
+        let is_jwt = left_ok
+            && parts.len() == 3
+            && parts[0].len() >= 11
+            && parts[1].len() >= 4
+            && parts[2].len() >= 4
+            && parts
+                .iter()
+                .all(|p| p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'));
+        if is_jwt {
+            let replacement = "[已脱敏]";
+            out.replace_range(pos..pos + tok_len, replacement);
+            cursor = pos + replacement.len();
+        } else {
+            cursor = pos + 3;
+        }
+    }
+}
+
+fn redact_url_userinfo(out: &mut String) {
+    let mut cursor = 0usize;
+    while cursor < out.len() {
+        let Some(rel) = out[cursor..].find("://") else {
+            break;
+        };
+        let auth_start = cursor + rel + 3;
+        let rest = &out[auth_start..];
+        let token_len = rest
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | ')' | '}'))
+            .unwrap_or(rest.len());
+        let segment = &rest[..token_len];
+        let host_end = segment.find('/').unwrap_or(segment.len());
+        if let Some(at) = segment[..host_end].rfind('@')
+            && segment[..at].contains(':')
+        {
+            let replacement = "[已脱敏]";
+            out.replace_range(auth_start..auth_start + at, replacement);
+            cursor = auth_start + replacement.len() + 1;
+        } else {
+            cursor = auth_start;
+        }
+    }
+}
+
+fn redact_en_credential_pairs(out: &mut String) {
+    const EN_KEYS: &[&str] = &[
+        "api_key",
+        "api-key",
+        "api key",
+        "apikey",
+        "access_token",
+        "access-token",
+        "refresh_token",
+        "refresh-token",
+        "id_token",
+        "owner_token",
+        "client_secret",
+        "set-cookie",
+        "authorization",
+        "password",
+        "passcode",
+        "passwd",
+        "cookie",
+        "secret",
+        "token",
+    ];
+    for key in EN_KEYS {
+        let mut cursor = 0usize;
+        while cursor < out.len() {
+            let lower = out[cursor..].to_ascii_lowercase();
+            let Some(rel) = lower.find(key) else {
+                break;
+            };
+            let pos = cursor + rel;
+            let after_key = pos + key.len();
+            let left_ok = pos == 0 || !is_ascii_word_char(out.as_bytes()[pos - 1]);
+            if !left_ok || after_key >= out.len() {
+                cursor = after_key;
+                continue;
+            }
+            let first_after = out[after_key..].chars().next().unwrap_or(' ');
+            if first_after.is_ascii_alphanumeric() || first_after == '_' {
+                cursor = after_key;
+                continue;
+            }
+            let rest = &out[after_key..];
+            let mut sep_len = 0usize;
+            let mut has_delim = false;
+            for ch in rest.chars() {
+                if ch.is_whitespace() || matches!(ch, ':' | '：' | '=' | '是' | '"' | '\'') {
+                    has_delim = true;
+                    sep_len += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let val_start = after_key + sep_len;
+            if !has_delim || val_start >= out.len() || out[val_start..].starts_with("[已脱敏]") {
+                cursor = val_start.max(after_key);
+                continue;
+            }
+            let tok_len = token_end(&out[val_start..]);
+            if tok_len > 0 {
+                let replacement = " [已脱敏]";
+                out.replace_range(after_key..val_start + tok_len, replacement);
+                cursor = after_key + replacement.len();
+            } else {
+                cursor = after_key;
+            }
+        }
+    }
+}
+
+fn redact_credential_pairs(out: &mut String) {
+    const CN_KEYS: &[&str] = &["密码", "密钥", "验证码", "口令"];
+    for key in CN_KEYS {
+        let mut cursor = 0usize;
+        while cursor < out.len() {
+            let Some(rel) = out[cursor..].find(key) else {
+                break;
+            };
+            let pos = cursor + rel;
+            let after_key = pos + key.len();
+            let rest = &out[after_key..];
+            let mut sep_len = 0usize;
+            for ch in rest.chars() {
+                if ch.is_whitespace() || matches!(ch, ':' | '：' | '=' | '是' | '"' | '\'') {
+                    sep_len += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let val_start = after_key + sep_len;
+            if val_start >= out.len() || out[val_start..].starts_with("[已脱敏]") {
+                cursor = val_start.max(after_key);
+                continue;
+            }
+            let tok_len = token_end(&out[val_start..]);
+            if tok_len > 0 {
+                let replacement = " [已脱敏]";
+                out.replace_range(after_key..val_start + tok_len, replacement);
+                cursor = after_key + replacement.len();
+            } else {
+                cursor = after_key;
+            }
+        }
+    }
+    redact_en_credential_pairs(out);
+}
+
+const SECRET_PREFIXES: &[(&str, usize)] = &[
+    ("github_pat_", 20),
+    ("sk-", 8),
+    ("gsk_", 16),
+    ("xai-", 16),
+    ("vck_", 16),
+    ("xoxb-", 8),
+    ("xoxp-", 8),
+    ("xoxa-", 8),
+    ("xoxo-", 8),
+    ("xoxs-", 8),
+    ("xoxr-", 8),
+    ("ghp_", 20),
+    ("gho_", 20),
+    ("ghu_", 20),
+    ("ghs_", 20),
+    ("ghr_", 20),
+    ("AIza", 30),
+    ("AKIA", 16),
+    ("ASIA", 16),
+];
+
+fn redact_problem_secrets(raw: &str) -> String {
+    let mut out = raw.trim().to_string();
+    redact_url_userinfo(&mut out);
+    redact_auth_schemes(&mut out);
+    redact_jwts(&mut out);
+    for &(prefix, min_len) in SECRET_PREFIXES {
+        redact_prefix_tokens(&mut out, prefix, min_len, true);
+    }
+    redact_en_credential_pairs(&mut out);
+    out
+}
+
+/// Redact secrets (API keys, bearer/basic tokens, JWTs, AWS keys, URL credentials,
+/// and Chinese/English password/secret pairs) before persisting task history.
+fn redact_history_text(raw: &str, max_chars: usize) -> String {
+    let mut out = raw.trim().to_string();
+    redact_url_userinfo(&mut out);
+    redact_auth_schemes(&mut out);
+    redact_jwts(&mut out);
+    for &(prefix, min_len) in SECRET_PREFIXES {
+        redact_prefix_tokens(&mut out, prefix, min_len, true);
+    }
+    redact_credential_pairs(&mut out);
+    out.chars().take(max_chars).collect()
+}
+
+impl TaskTrace {
+    fn push_step(&mut self, text: &str) {
+        let label = closed_history_action(text);
+        if self.steps.len() < 32 {
+            self.steps.push(label.to_string());
+        }
+    }
+
+    fn push_approval(&mut self, summary: &str, approved: bool) {
+        if self.approvals.len() < 16 {
+            self.approvals.push(json!({
+                "summary": closed_approval_action(summary),
+                "approved": approved,
+            }));
+        }
+    }
+}
+
+fn resolve_live_mic_uid(req_mic: Option<&str>) -> Result<String, String> {
+    if let Some(uid) = req_mic.map(str::trim).filter(|s| !s.is_empty()) {
+        let valid_hex = uid.len() == 64 && uid.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if uid != "default" && !valid_hex {
+            return Err("麦克风标识无效，请重新选择设备。".into());
+        }
+        return Ok(uid.to_owned());
+    }
+    Ok("default".into())
+}
+
+fn allowed_speech_language(raw: Option<&str>) -> Option<&'static str> {
+    match raw.map(str::trim) {
+        Some("zh") => Some("zh"),
+        Some("yue") => Some("yue"),
+        Some("en") => Some("en"),
+        Some("ja") => Some("ja"),
+        Some("ko") => Some("ko"),
+        Some("es") => Some("es"),
+        Some("fr") => Some("fr"),
+        Some("de") => Some("de"),
+        Some("pt") => Some("pt"),
+        Some("ar") => Some("ar"),
+        Some("hi") => Some("hi"),
+        Some("ru") => Some("ru"),
+        _ => None,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1535,6 +2856,7 @@ fn ensure_connected_session<'a>(
     shutdown_flag: &AtomicBool,
     voice_player: &Arc<NativeVoicePlayer>,
     voice_enabled: &Arc<AtomicBool>,
+    seed_direct: bool,
 ) -> Result<(&'a mut PersistentSession, ResolvedScope), String> {
     run.check()?;
     if shutdown_flag.load(Ordering::Acquire) {
@@ -1546,7 +2868,7 @@ fn ensure_connected_session<'a>(
     let tolerance_str = req["tolerance"].as_str().unwrap_or("standard").to_string();
     let pointer_visual = req["pointer"].as_bool().unwrap_or(true);
 
-    let scope = resolve_scope(req, mode)?;
+    let scope = resolve_scope(req)?;
     run.check()?;
     if mode == Mode::Drive {
         // Dispatch window style update onto the UI thread instead of calling
@@ -1566,25 +2888,13 @@ fn ensure_connected_session<'a>(
     let mut fp = BrainFingerprint::new(service.spec.clone(), official);
     fp.base_url = service.base_url.clone();
     fp.extra_args = vec!["--stt".into(), "off".into()];
-    // These local-only settings participate in the resident brain fingerprint.
-    // A new live call reads its calibration from disk, never from the WebView.
-    if req["op"] == "live" {
-        let uid = req["micProfile"].as_str().unwrap_or("default");
-        if uid != "default" && (uid.len() != 64 || !uid.bytes().all(|b| b.is_ascii_hexdigit())) {
-            return Err("麦克风标识无效，请重新选择设备。".into());
-        }
-        fp.extra_env.insert("STARDIVE_WINDOWS_MIC".into(), uid.to_owned());
-        fp.extra_env.insert(
-            "STARDIVE_SPEAKER".into(),
-            req["speaker"].as_str().unwrap_or("off").trim().to_owned(),
-        );
-    }
-    if let Some(lang) = req["speechLanguage"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+    // Populate mic env on both `live` and single-shot `voice` turns so per-mic calibration
+    // and per-mic DPAPI speaker verification work in OSS/single-shot mode too, while typed
+    // turns (`op == "task"`) omit them and `BrainFingerprint::can_serve()` reuses the Brain.
+    populate_turn_mic_env(&mut fp, req)?;
+    populate_task_token_limit_env(&mut fp, req);
+    if !official && let Some(lang) = allowed_speech_language(req["speechLanguage"].as_str()) {
         fp.extra_env.insert("STARDIVE_SPEECH_LANGUAGE".into(), lang.to_string());
-    }
-    if let Some(pace) = req["pace"].as_u64() {
-        let clamped = pace.min(2);
-        fp.extra_env.insert("STARDIVE_PACE".into(), clamped.to_string());
     }
     let _ = app.emit(
         "progress",
@@ -1606,20 +2916,39 @@ fn ensure_connected_session<'a>(
     }
 
     run.check()?;
-    let desired_key = SessionKey {
-        brain_pid: endpoint.pid,
-        ws_url: endpoint.ws_url.clone(),
+    voice_enabled.store(false, Ordering::Release);
+    voice_player.flush();
+    let drawing_on = req["drawingOn"].as_bool().unwrap_or(true);
+    let draw_visible = !official
+        && drawing_on
+        && app
+            .try_state::<crate::OverlayVisibility>()
+            .is_some_and(|v| v.0.load(Ordering::Acquire));
+    let desired_key = build_session_key(
+        endpoint.pid,
+        &endpoint.ws_url,
         mode,
-        scope_tag: scope.scope_tag.clone(),
+        &scope.scope_tag,
         confirm_risky,
-        pointer_tolerance: tolerance_str.clone(),
+        &tolerance_str,
         pointer_visual,
-        live: req["op"] == "live",
-    };
+        drawing_on,
+        draw_visible,
+        seed_direct,
+    );
 
-    let reusable = slot
+    let mut reusable = slot
         .as_ref()
         .is_some_and(|s| s.key == desired_key && !s.sender.is_closed() && s.sender.fatal_error().is_none());
+    if reusable && let Some(existing) = slot.as_mut() {
+        let fresh_voice = Box::new(SharedVoiceOutput::new(
+            Arc::clone(voice_player),
+            Arc::clone(voice_enabled),
+        ));
+        if !prepare_reused_client(&mut existing.client, mode, &tolerance_str, fresh_voice) {
+            reusable = false;
+        }
+    }
 
     // Pass the selected display explicitly to WinCapture/WinInput instead of
     // mutating process-wide `STARDIVE_DISPLAY` (avoids UB and child env pollution).
@@ -1629,13 +2958,12 @@ fn ensure_connected_session<'a>(
         *slot = None;
 
         let mut backends = freefall_windows::win::backends_with_overlay(
-            scope.private.as_ref().map(|(binding, _)| *binding),
             mode == Mode::Background,
-            Some(overlay.clone()),
+            drawing_on.then(|| overlay.clone()),
             display_key,
         )?;
 
-        if mode == Mode::Drive && scope.private.is_none() {
+        if mode == Mode::Drive {
             backends.input = Box::new(freefall_windows::win::input::WinInput::desktop_with_display(
                 display_key.map(str::to_owned),
             ));
@@ -1654,9 +2982,11 @@ fn ensure_connected_session<'a>(
         cfg.scope = scope.capture_scope(backends.capture.selected_display())?;
         confirmation::configure(&mut cfg, confirm_risky);
         cfg.advertise_live = true;
+        cfg.advertise_seed_direct = seed_direct;
         cfg.advertise_ui_surface = true;
         cfg.advertise_ui_pinned = true;
         cfg.pointer_visual = pointer_visual;
+        cfg.draw_visible = draw_visible;
         cfg.takeover_cooldown_secs = 0.45;
         cfg.owner_token = Some(endpoint.owner_token.clone());
 
@@ -1692,23 +3022,98 @@ fn ensure_connected_session<'a>(
         });
     }
 
-    let session = slot.as_mut().expect("session just initialized");
-    session.client.reset_stopped_for_new_run();
-    run.bind(session)?;
-    // Bind the current run before queuing any post-handshake user data.
-    if !reusable
-        && let Ok(paths) = BrainRuntimePaths::discover_desktop()
-        && matches!(service.provider.as_str(), "raixis" | "ark")
-        && let Ok(mem) = load_dpapi_memory(&paths.service_home, &service.provider)
     {
-        run.check()?;
-        if mem.enabled {
-            let _ = session.client.send_memory_set(&mem.format_context(), Some(true), None);
-        } else {
-            let _ = session.client.send_memory_set("", Some(false), None);
+        let session = slot.as_mut().expect("session just initialized");
+        session.client.reset_stopped_for_new_run();
+        run.bind(session)?;
+    }
+    // Bind the current run before queuing any post-handshake user data.
+    if !reusable && let Ok(paths) = BrainRuntimePaths::discover_desktop() {
+        let pending_clear =
+            uses_managed_fastbrain_db(&service.provider) && has_pending_memory_clear(&paths.service_home);
+        if is_memory_provider(&service.provider)
+            && let Ok(mem) = load_dpapi_memory(&paths.service_home, &service.provider)
+        {
+            run.check()?;
+            let ok = {
+                let session = slot.as_mut().expect("session just initialized");
+                sender_can_deliver_control(&session.sender) && {
+                    let clear_arg = pending_clear.then_some(true);
+                    let res = if mem.enabled {
+                        session
+                            .client
+                            .send_memory_set(&mem.format_context(), Some(true), clear_arg)
+                    } else {
+                        session.client.send_memory_set("", Some(false), clear_arg)
+                    };
+                    res.is_ok() && sender_can_deliver_control(&session.sender)
+                }
+            };
+            if !ok {
+                *slot = None;
+                return Err("本机执行连接中断：记忆状态同步失败。".into());
+            }
+            if pending_clear {
+                clear_pending_memory_clear(&paths.service_home);
+            }
+        } else if pending_clear {
+            run.check()?;
+            let ok = {
+                let session = slot.as_mut().expect("session just initialized");
+                sender_can_deliver_control(&session.sender)
+                    && session.client.send_memory_set("", Some(false), Some(true)).is_ok()
+                    && sender_can_deliver_control(&session.sender)
+            };
+            if !ok {
+                *slot = None;
+                return Err("本机执行连接中断：记忆状态同步失败。".into());
+            }
+            clear_pending_memory_clear(&paths.service_home);
         }
     }
-    Ok((session, scope))
+    Ok((slot.as_mut().expect("session just initialized"), scope))
+}
+
+// A Listening label can also follow a question or an unverified dispatch.
+// Only a completed task can be saved as a successful interaction.
+fn task_completed(state: Option<&str>, needs_input: bool) -> bool {
+    state == Some("done") && !needs_input
+}
+
+const ALLOWED_TASK_TOKEN_LIMITS: [u64; 4] = [0, 1_000_000, 2_000_000, 5_000_000];
+
+fn normalized_task_token_limit(raw: Option<&Value>) -> Option<u64> {
+    let value = raw?;
+    if value.is_null() {
+        return None;
+    }
+    let parsed = value.as_u64().unwrap_or(0);
+    Some(if ALLOWED_TASK_TOKEN_LIMITS.contains(&parsed) {
+        parsed
+    } else {
+        0
+    })
+}
+
+fn populate_task_token_limit_env(fp: &mut BrainFingerprint, req: &Value) {
+    if let Some(limit) = normalized_task_token_limit(req.get("taskTokenLimit")) {
+        fp.extra_env
+            .insert("FREEFALL_LIVE_MAX_TOKENS".into(), limit.to_string());
+    }
+}
+
+fn populate_turn_mic_env(fp: &mut BrainFingerprint, req: &Value) -> Result<(), String> {
+    if matches!(req["op"].as_str(), Some("live" | "voice")) {
+        let uid = resolve_live_mic_uid(req["micProfile"].as_str())?;
+        fp.extra_env.insert("STARDIVE_WINDOWS_MIC".into(), uid);
+        if req["op"] == "live" {
+            fp.extra_env.insert(
+                "STARDIVE_SPEAKER".into(),
+                req["speaker"].as_str().unwrap_or("off").trim().to_owned(),
+            );
+        }
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1724,6 +3129,7 @@ fn execute_task(
     voice_player: &Arc<NativeVoicePlayer>,
     voice_enabled: &Arc<AtomicBool>,
     raixis_profile: &Arc<Mutex<Option<RaixisProfile>>>,
+    trace: &mut TaskTrace,
 ) -> Result<Value, String> {
     let text = req["text"]
         .as_str()
@@ -1745,6 +3151,7 @@ fn execute_task(
         None
     };
 
+    let seed_direct = seed_direct_for(&service.provider, profile.as_ref().is_some_and(|p| p.qwen_realtime));
     let (session, scope) = ensure_connected_session(
         run,
         slot,
@@ -1756,6 +3163,7 @@ fn execute_task(
         shutdown_flag,
         voice_player,
         voice_enabled,
+        seed_direct,
     )?;
 
     let _ = app.emit(
@@ -1773,17 +3181,21 @@ fn execute_task(
         );
     };
     report(crate::funnel::Stage::Share);
-    // Windows grants access per capture target. Do not infer permission from the scope picker.
-    match session.client.capture_once() {
-        Ok(true) => report(crate::funnel::Stage::Permissions),
-        Ok(false) => {}
+    // A held first attempt is normal. Observe the first actual successful frame,
+    // including later paced captures. Never infer access from the scope picker.
+    let mut on_frame = crate::funnel::once_captured(|| {
+        report(crate::funnel::Stage::Permissions);
+    });
+    let first_sent = match session.client.capture_once() {
+        Ok(sent) => sent,
         Err(err) => {
             *slot = None;
             return Err(format!("无法继续捕获所选范围：{err}"));
         }
-    }
+    };
+    on_frame(first_sent);
     if session.client.stopped() {
-        return Err("已连续按两次 Esc 停止。".into());
+        return Ok(json!({"stopped": true, "reason": "escape", "text": "", "needs_input": false}));
     }
 
     let live_provider = if service.provider == "raixis" && profile.as_ref().is_some_and(|p| p.qwen_realtime) {
@@ -1802,7 +3214,11 @@ fn execute_task(
 
     let started = Instant::now();
     let mut pacer = FramePacer::default();
-    pacer.note_sent(started, session.client.last_frame_captured_at());
+    if first_sent {
+        pacer.note_sent(started, session.client.last_frame_captured_at());
+    } else {
+        pacer.note_attempt(started);
+    }
     let mut last_sample = started;
     let mut action_armed_at: Option<Instant> = None;
 
@@ -1816,18 +3232,14 @@ fn execute_task(
     let mut drop_session = false;
     let mut pending_confirm: Option<Card> = None;
 
+    let mut escaped_stop = false;
     let outcome: Result<(), String> = loop {
         run.check()?;
         if shutdown_flag.load(Ordering::Acquire) {
-            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+            fail_closed_confirm(app, &mut session.client, &mut pending_confirm, Some(trace));
             let _ = session.client.send_user_stop();
             drop_session = true;
             break Err("已停止。".into());
-        }
-        if started.elapsed() >= TASK_TIMEOUT {
-            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
-            let _ = session.client.send_user_stop();
-            break Err("任务超时，操作结果待核对。".into());
         }
 
         let mut decision = None;
@@ -1844,16 +3256,37 @@ fn execute_task(
                     };
                 }
                 Ok(HostCmd::ConfirmDecision { confirm_id, approved }) => {
-                    if pending_confirm.as_ref().is_some_and(|c| c.id == confirm_id) {
-                        decision.get_or_insert((confirm_id, approved));
+                    if !approved && pending_confirm.as_ref().is_some_and(|c| c.id == confirm_id) {
+                        decision = Some((confirm_id, false));
                     }
                 }
                 Ok(HostCmd::MemorySync {
+                    provider,
                     text: m,
                     enabled,
                     clear,
                 }) => {
-                    let _ = session.client.send_memory_set(&m, enabled, clear);
+                    let resident_provider = session.provider.clone();
+                    if memory_sync_matches(&provider, Some(&resident_provider)) {
+                        if !send_provider_memory_sync(
+                            &mut session.client,
+                            &session.sender,
+                            &provider,
+                            &resident_provider,
+                            &m,
+                            enabled,
+                            clear,
+                        ) {
+                            fail_closed_confirm(app, &mut session.client, &mut pending_confirm, Some(trace));
+                            drop_session = true;
+                            stop_err = Some("本机执行连接中断：记忆状态同步失败。".into());
+                            break;
+                        }
+                    } else if should_mark_deferred_fastbrain_clear(&provider, Some(&resident_provider), clear)
+                        && let Ok(paths) = BrainRuntimePaths::discover_desktop()
+                    {
+                        mark_pending_memory_clear(&paths.service_home);
+                    }
                 }
                 Ok(HostCmd::UiAction { action, .. }) => {
                     let _ = session.client.send_ui_action(&action);
@@ -1862,7 +3295,7 @@ fn execute_task(
                     let _ = session.client.send_answer_insert(&insert_text);
                 }
                 Ok(HostCmd::Disconnect) => {
-                    fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+                    fail_closed_confirm(app, &mut session.client, &mut pending_confirm, Some(trace));
                     let _ = session.client.send_user_stop();
                     drop_session = true;
                     stop_err = Some("已停止。".into());
@@ -1871,7 +3304,7 @@ fn execute_task(
                 Ok(HostCmd::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => {
                     // Propagate shutdown via `shutdown_flag` so outer `run_session_worker` exits immediately.
                     shutdown_flag.store(true, Ordering::Release);
-                    fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+                    fail_closed_confirm(app, &mut session.client, &mut pending_confirm, Some(trace));
                     let _ = session.client.send_user_stop();
                     drop_session = true;
                     stop_err = Some("已停止。".into());
@@ -1886,19 +3319,24 @@ fn execute_task(
         }
 
         if let Err(err) = session.client.poll_user() {
-            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+            fail_closed_confirm(app, &mut session.client, &mut pending_confirm, Some(trace));
             drop_session = true;
             break Err(format!("键鼠安全监控异常：{err}"));
         }
+        if session.client.take_escape_pressed() && pending_confirm.is_some() {
+            fail_closed_confirm(app, &mut session.client, &mut pending_confirm, Some(trace));
+            voice_player.flush();
+        }
         if session.client.stopped() {
-            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+            fail_closed_confirm(app, &mut session.client, &mut pending_confirm, Some(trace));
             let _ = app.emit_to("island", "ui_surface_escape", json!({}));
             let _ = app.emit_to("pinned", "ui_surface_escape", json!({}));
-            break Err("已连续按两次 Esc 停止。".into());
+            escaped_stop = true;
+            break Ok(());
         }
 
         // Process Stop and physical takeover before acting on a queued click.
-        if let Err(err) = poll_confirmation(app, &mut session.client, &mut pending_confirm, decision) {
+        if let Err(err) = poll_confirmation(app, &mut session.client, &mut pending_confirm, decision, Some(trace)) {
             drop_session = true;
             break Err(format!("确认回传失败：{err}"));
         }
@@ -1926,15 +3364,16 @@ fn execute_task(
             }
         };
         if session.client.stopped() {
-            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+            fail_closed_confirm(app, &mut session.client, &mut pending_confirm, Some(trace));
             let _ = app.emit_to("island", "ui_surface_escape", json!({}));
             let _ = app.emit_to("pinned", "ui_surface_escape", json!({}));
-            break Err("已连续按两次 Esc 停止。".into());
+            escaped_stop = true;
+            break Ok(());
         }
 
         if let Some(ref event) = ev {
             if confirmation::invalidates_card(event) {
-                fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+                fail_closed_confirm(app, &mut session.client, &mut pending_confirm, Some(trace));
             }
             match event {
                 BrainEvent::UiSurface(surface) => {
@@ -1946,29 +3385,58 @@ fn execute_task(
                 }
                 BrainEvent::Say(s) => {
                     let is_q = s.kind.as_deref() == Some("question");
+                    let raw_opts = if is_q {
+                        clean_options(s.options.as_deref())
+                    } else {
+                        Vec::new()
+                    };
+                    let (clean_text, options) = strip_legacy_confirmation(&s.text, is_q, raw_opts);
                     if is_q {
                         needs_input = true;
-                        question_options = clean_options(s.options.as_deref());
+                        question_options = options.clone();
                     } else {
                         question_options.clear();
                     }
-                    answers.push(s.text.clone());
+                    answers.push(clean_text.clone());
+                    crate::log_bridge_note(
+                        "INFO",
+                        "task_say_emit",
+                        None,
+                        None,
+                        Some(clean_text.chars().count() as i64),
+                    );
                     let _ = app.emit(
                         "progress",
-                        json!({"journalId": req["journalId"], "event": "answer", "text": s.text, "question": is_q, "options": question_options}),
+                        json!({"journalId": req["journalId"], "event": "answer", "text": clean_text, "question": is_q, "options": options}),
                     );
                 }
-                BrainEvent::LiveTranscript(tr) if tr.role == Speaker::Agent && tr.is_final == Some(true) => {
+                BrainEvent::LiveTranscript(tr) if tr.role == Speaker::Agent => {
+                    let is_final = tr.is_final == Some(true);
                     let is_q = tr.kind.as_deref() == Some("question");
-                    if is_q {
+                    let raw_opts = if is_q {
+                        clean_options(tr.options.as_deref())
+                    } else {
+                        Vec::new()
+                    };
+                    let (clean_text, options) = strip_legacy_confirmation(&tr.text, is_q, raw_opts);
+                    if is_q && is_final {
                         needs_input = true;
-                        question_options = clean_options(tr.options.as_deref());
+                        question_options = options.clone();
                     }
-                    if !tr.text.trim().is_empty() {
-                        answers.push(tr.text.clone());
+                    if !clean_text.trim().is_empty() {
+                        if is_final {
+                            answers.push(clean_text.clone());
+                            crate::log_bridge_note(
+                                "INFO",
+                                "task_transcript_emit",
+                                None,
+                                None,
+                                Some(clean_text.chars().count() as i64),
+                            );
+                        }
                         let _ = app.emit(
                             "progress",
-                            json!({"journalId": req["journalId"], "event": "answer", "text": tr.text}),
+                            json!({"journalId": req["journalId"], "event": "answer", "text": clean_text, "final": is_final, "question": is_q, "options": options}),
                         );
                     }
                 }
@@ -1981,7 +3449,22 @@ fn execute_task(
                         &scope.description,
                         r,
                         confirmation::task_limit(req),
+                        false,
+                        None,
+                        Some(trace),
                     );
+                }
+                BrainEvent::Commands(cmds) => {
+                    for cmd in &cmds.cmds {
+                        trace.push_step(&cmd.line);
+                    }
+                    if let Some(first) = cmds.cmds.first() {
+                        let verb = first.line.split_whitespace().next().unwrap_or("do");
+                        let _ = app.emit(
+                            "progress",
+                            json!({"journalId": req["journalId"], "event": "step", "verb": verb}),
+                        );
+                    }
                 }
                 BrainEvent::Error(e) => {
                     if is_auth_or_billing_error(&e.message)
@@ -1989,7 +3472,8 @@ fn execute_task(
                     {
                         mark_raixis_profile_stale(raixis_profile);
                     }
-                    last_error = Some(friendly_problem(&e.message, &service.provider));
+                    let msg = friendly_problem_with_code(Some(e.code.as_str()), &e.message, &service.provider);
+                    last_error = Some(msg);
                     if task_state.is_none()
                         && (e.code == "missing_key"
                             || (live_text
@@ -2049,7 +3533,11 @@ fn execute_task(
                             None => t.title == text,
                         };
                         if mine && (our_task_id.is_some() || matches!(t.state.as_str(), "done" | "stopped")) {
+                            needs_input |= t.needs_input == Some(true);
                             task_state = Some(t.state.clone());
+                            if t.needs_input == Some(true) {
+                                needs_input = true;
+                            }
                         }
                         if mine && !busy_seen {
                             match task_state.as_deref() {
@@ -2067,7 +3555,7 @@ fn execute_task(
         }
 
         // Frame pacing refresh while task executes.
-        if let Err(err) = step_frame_pacer(
+        match step_frame_pacer(
             &mut session.client,
             &mut pacer,
             &mut last_sample,
@@ -2075,16 +3563,20 @@ fn execute_task(
             prev_results,
             ev.as_ref(),
         ) {
-            drop_session = true;
-            break Err(format!("画面捕获中断：{err}"));
+            Ok(sent) => on_frame(sent),
+            Err(err) => {
+                drop_session = true;
+                break Err(format!("画面捕获中断：{err}"));
+            }
         }
     };
 
     if let Some(ref mut s) = *slot {
-        fail_closed_confirm(app, &mut s.client, &mut pending_confirm);
+        fail_closed_confirm(app, &mut s.client, &mut pending_confirm, Some(trace));
         let _ = s.client.release_input();
     } else if let Some(card) = pending_confirm.take() {
-        dismiss_card(app, &card, false);
+        trace.push_approval(&card.summary, false);
+        dismiss_card(app, &card, false, false);
     }
     if drop_session {
         *slot = None;
@@ -2095,10 +3587,20 @@ fn execute_task(
     );
 
     outcome?;
+    if escaped_stop {
+        return Ok(json!({
+            "stopped": true,
+            "reason": "escape",
+            "text": "",
+            "needs_input": false,
+        }));
+    }
 
     // Record completed user task into local DPAPI memory so Settings UI stays in sync.
-    if let Ok(paths) = BrainRuntimePaths::discover_desktop()
-        && matches!(service.provider.as_str(), "raixis" | "ark")
+    let completed = task_completed(task_state.as_deref(), needs_input);
+    if completed
+        && let Ok(paths) = BrainRuntimePaths::discover_desktop()
+        && is_memory_provider(&service.provider)
     {
         match record_memory(&paths.service_home, &service.provider, &text) {
             Ok(Some(mem)) => {
@@ -2114,12 +3616,9 @@ fn execute_task(
     }
 
     let mut out = json!({
-        "text": if answers.is_empty() {
-            "任务已结束，请核对结果。".to_string()
-        } else {
-            answers.join("\n")
-        },
+        "text": answers.join("\n"),
         "needs_input": needs_input,
+        "completed": completed,
     });
     if !question_options.is_empty() {
         out["options"] = json!(question_options);
@@ -2137,17 +3636,22 @@ fn execute_live(
     req: &Value,
     rx: &mpsc::Receiver<HostCmd>,
     shutdown_flag: &AtomicBool,
+    live_idle: &AtomicBool,
     live_audio: &Arc<Mutex<Option<Arc<LiveAudioBridge>>>>,
     voice_player: &Arc<NativeVoicePlayer>,
     voice_enabled: &Arc<AtomicBool>,
     raixis_profile: &Arc<Mutex<Option<RaixisProfile>>>,
 ) -> Result<Value, String> {
+    let _live_idle_guard = LiveIdleReset(live_idle);
     let stream_id = req["stream"]
         .as_str()
         .filter(|s| s.len() == 36)
         .ok_or_else(|| "实时语音会话标识无效。".to_string())?
         .to_string();
-    let provider_name = req["provider"].as_str().unwrap_or("raixis");
+    let provider_name = req["provider"].as_str().unwrap_or(if official { "raixis" } else { "" });
+    if !official {
+        return Err("开源自编译版不提供锐识连续语音，请使用本机单次语音或打字。".into());
+    }
     if provider_name != "raixis" {
         return Err("StarDive 仅支持通过锐识网关使用连续语音，请从小岛使用前台或后台模式。".into());
     }
@@ -2167,7 +3671,7 @@ fn execute_live(
         p.validate_for_run()?;
     }
 
-    let (live_provider, speak_voice, hosted) =
+    let (live_provider, supports_voice, hosted) =
         if speech == "raixis-live" && profile.as_ref().is_some_and(|p| p.signed && p.realtime) {
             if profile.as_ref().is_some_and(|p| p.qwen_realtime) {
                 // Fast-brain (ADR 0002): Audio In Only (`speak: false`).
@@ -2180,30 +3684,36 @@ fn execute_live(
             (RAIXIS_SEED, false, false)
         };
 
-    voice_enabled.store(speak_voice, Ordering::Release);
+    let speak_voice = negotiate_playback(official, supports_voice, req["read"].as_bool());
+    // Stay silent until the island rechecks the current preference on live.state.
+    voice_enabled.store(false, Ordering::Release);
     let _ = app.emit_to(
         "island",
         "live",
-        json!({"stream": stream_id, "kind": "route", "hosted": hosted}),
+        json!({"stream": stream_id, "kind": "route", "hosted": hosted, "nativePlayback": speak_voice}),
     );
 
     let service = resolve_service(req, official)?;
-    let (session, scope) = ensure_connected_session(
-        run,
-        slot,
-        official,
-        overlay,
-        app,
-        req,
-        &service,
-        shutdown_flag,
-        voice_player,
-        voice_enabled,
-    )?;
-
-    if session.created.voice_local == Some(true) {
-        return Err("本机服务已启用本地转写，无法开启连续语音。".into());
-    }
+    let mut scope = {
+        let seed_direct = seed_direct_for(&service.provider, profile.as_ref().is_some_and(|p| p.qwen_realtime));
+        let (session, initial_scope) = ensure_connected_session(
+            run,
+            slot,
+            official,
+            overlay,
+            app,
+            req,
+            &service,
+            shutdown_flag,
+            voice_player,
+            voice_enabled,
+            seed_direct,
+        )?;
+        if session.created.voice_local == Some(true) {
+            return Err("本机服务已启用本地转写，无法开启连续语音。".into());
+        }
+        initial_scope
+    };
 
     let report = |stage| {
         crate::funnel::report(
@@ -2215,505 +3725,1073 @@ fn execute_live(
         );
     };
     report(crate::funnel::Stage::Share);
-    // Windows grants access per capture target. Do not infer permission from the scope picker.
-    match session.client.capture_once() {
-        Ok(true) => report(crate::funnel::Stage::Permissions),
-        Ok(false) => {}
-        Err(err) => {
-            *slot = None;
-            return Err(format!("无法继续捕获所选范围：{err}"));
-        }
-    }
-    crate::log_bridge_note("INFO", "live_capture_ok", Some("live"), None, None);
-    if session.client.stopped() {
-        return Err("已连续按两次 Esc 停止。".into());
-    }
-
-    // Bind 20 ms raw WASAPI capture directly to `PrioritizedSender` (kind 2 binary frames)
-    // with a dedicated per-run error channel decoupled from `HostCmd`.
-    let (audio_err_tx, audio_err_rx) = mpsc::sync_channel::<String>(1);
-    let bridge = Arc::new(LiveAudioBridge {
-        run: run.input.token.clone(),
-        stream_id: stream_id.clone(),
-        sender: session.sender.clone(),
-        started: session.client.started_at(),
-        seq: AtomicU32::new(0),
-        active: AtomicBool::new(false),
-        error_tx: audio_err_tx,
+    // A held first attempt is normal. Observe the first actual successful frame,
+    // including later paced captures. Never infer access from the scope picker.
+    let mut on_frame = crate::funnel::once_captured(|| {
+        report(crate::funnel::Stage::Permissions);
+        crate::log_bridge_note("INFO", "live_capture_ok", Some("live"), None, None);
     });
-    if let Ok(mut g) = live_audio.lock() {
-        *g = Some(Arc::clone(&bridge));
-    }
+    let (first_sent, bridge, audio_err_rx, first_captured_at) = {
+        let session = slot.as_mut().expect("live session connected");
+        let sent = match session.client.capture_once() {
+            Ok(sent) => sent,
+            Err(err) => {
+                *slot = None;
+                return Err(format!("无法继续捕获所选范围：{err}"));
+            }
+        };
+        on_frame(sent);
+        if session.client.stopped() {
+            return Ok(json!({"stopped": true, "reason": "escape", "text": ""}));
+        }
 
-    // Drain any stray idle events before starting a new live turn.
-    if !drain_live_backlog(&mut session.client) {
-        *slot = None;
-        return Err("旧语音会话未清空，请重新提交。".into());
-    }
-    run.check()?;
-    let _ = app.emit(
-        "progress",
-        json!({"journalId": req["journalId"], "event": "status", "text": "正在启动语音"}),
-    );
-    if let Err(err) = session.client.start_live(Some(live_provider), speak_voice) {
-        *slot = None;
-        return Err(format!("实时语音启动失败：{err}"));
-    }
-    crate::log_bridge_note("INFO", "live_start_sent", Some("live"), None, None);
+        // Bind 20 ms raw WASAPI capture directly to `PrioritizedSender` (kind 2 binary frames)
+        // with a dedicated per-run error channel decoupled from `HostCmd`.
+        let (audio_err_tx, err_rx) = mpsc::sync_channel::<String>(1);
+        let br = Arc::new(LiveAudioBridge {
+            run: run.input.token.clone(),
+            stream_id: stream_id.clone(),
+            can_play: speak_voice,
+            sender: Mutex::new(session.sender.clone()),
+            started: session.client.started_at(),
+            seq: AtomicU32::new(0),
+            decision_audio: Mutex::new(None),
+            active: AtomicBool::new(false),
+            error_tx: audio_err_tx,
+        });
+        if let Ok(mut g) = live_audio.lock() {
+            *g = Some(Arc::clone(&br));
+        }
+
+        // Drain any stray idle events before starting a new live turn.
+        if !drain_live_backlog(&mut session.client) {
+            *slot = None;
+            return Err("旧语音会话未清空，请重新提交。".into());
+        }
+        run.check()?;
+        let _ = app.emit(
+            "progress",
+            json!({"journalId": req["journalId"], "event": "status", "text": "正在启动语音"}),
+        );
+        if let Err(err) = session.client.start_live(Some(live_provider), speak_voice) {
+            *slot = None;
+            return Err(format!("实时语音启动失败：{err}"));
+        }
+        crate::log_bridge_note("INFO", "live_start_sent", Some("live"), None, None);
+        (sent, br, err_rx, session.client.last_frame_captured_at())
+    };
 
     let started = Instant::now();
+    let mut live_state_started = started;
     let mut saw_live_state = false;
-    let mut resuming_audio = false;
+    let mut audio = LiveMic::Listening;
+    let mut user_muted = false;
     let mut need_stop_drain = false;
     let mut pacer = FramePacer::default();
-    pacer.note_sent(started, session.client.last_frame_captured_at());
+    if first_sent {
+        pacer.note_sent(started, first_captured_at);
+    } else {
+        pacer.note_attempt(started);
+    }
     let mut last_sample = started;
     let mut action_armed_at: Option<Instant> = None;
     let mut task_active = false;
-    let mut muted = false;
+    let mut busy_label = false;
+    let mut turn_starting_until: Option<Instant> = None;
     let mut last_answers: Vec<String> = Vec::new();
     let mut end_error: Option<String> = None;
     let mut ended_muted = false;
     let live_max = freefall_client_core::runner::live_max_duration();
     let mut hit_limit = false;
     let mut pending_confirm: Option<Card> = None;
-    let mut card_audio_floor = u32::MAX;
-    let mut spoken_answer = None;
+    let mut spoken_answer: Option<(String, bool)> = None;
+    let mut reconnect_attempts: usize = 0;
+    let mut terminal_rejected = false;
+    let mut queued_event: Option<BrainEvent> = None;
+    let mut deferred_cmds: std::collections::VecDeque<HostCmd> = std::collections::VecDeque::new();
+    let mut live_history = LiveTaskHistoryTracker::default();
+    let mut turn_started_at: Option<(SystemTime, Instant)> = None;
+    let mut turn_trace = TaskTrace::default();
+    let mut turn_answers: Vec<String> = Vec::new();
+    let mut turn_error: Option<String> = None;
 
     loop {
+        let now_idle = Instant::now();
+        let busy_now = busy_label || live_turn_handoff_active(turn_starting_until, now_idle);
+        let is_idle = compute_live_idle(saw_live_state, task_active, busy_now, pending_confirm.is_some());
+        live_idle.store(is_idle, Ordering::Release);
         run.check()?;
         if shutdown_flag.load(Ordering::Acquire) {
             bridge.active.store(false, Ordering::Release);
-            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
-            let _ = session.client.stop_live(false);
-            let _ = session.client.release_input();
+            bridge.clear_decision_audio();
+            if let Some(ref mut s) = *slot {
+                fail_closed_confirm(app, &mut s.client, &mut pending_confirm, Some(&mut turn_trace));
+                let _ = s.client.stop_live(false);
+                let _ = s.client.release_input();
+            }
             *slot = None;
             return Err("已停止。".into());
         }
+
+        let mut disconnect_failure: Option<(&'static str, String)> = None;
         if let Ok(error) = audio_err_rx.try_recv() {
-            bridge.active.store(false, Ordering::Release);
-            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
-            let _ = session.client.release_input();
-            *slot = None;
-            return Err(format!("实时音频通道已断开：{error}"));
-        }
-        if !saw_live_state && started.elapsed() >= LIVE_START_TIMEOUT {
-            crate::log_bridge_note("WARNING", "live_start_timeout", Some("live"), None, None);
-            bridge.active.store(false, Ordering::Release);
-            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
-            let _ = session.client.stop_live(false);
-            let _ = session.client.release_input();
-            *slot = None;
-            return Err("实时语音启动超时，请重试。".into());
-        }
-        if live_max.is_some_and(|limit| started.elapsed() >= limit) {
-            hit_limit = true;
-            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
-            let _ = session.client.stop_live(false);
-            need_stop_drain = true;
-            break;
+            disconnect_failure = Some(("实时音频通道已断开", error));
         }
 
-        let mut decision = spoken_answer.take();
-        // Process urgent host commands (`LiveAudio`, `LiveText`, `ConfirmDecision`, `MemorySync`).
-        let mut stop_now = false;
-        loop {
-            run.check()?;
-            match rx.try_recv() {
-                Ok(HostCmd::LiveAudio { stream_id: sid, active }) if sid == stream_id => {
-                    if !active {
-                        muted = true;
-                        resuming_audio = false;
-                        bridge.active.store(false, Ordering::Release);
-                        bridge.sender.clear_pending_media();
-                        voice_player.flush();
-                        let keep = task_active;
-                        if let Err(err) = session.client.stop_live(keep) {
-                            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+        if disconnect_failure.is_none() {
+            let session = slot.as_mut().expect("live session connected");
+            if audio.timed_out(Instant::now(), LIVE_START_TIMEOUT) {
+                bridge.active.store(false, Ordering::Release);
+                bridge.clear_decision_audio();
+                fail_closed_confirm(app, &mut session.client, &mut pending_confirm, Some(&mut turn_trace));
+                let _ = session.client.stop_live(false);
+                let _ = session.client.release_input();
+                *slot = None;
+                return Err("等待收音状态超时，通话已停止。请核对最后一步。".into());
+            }
+            if !saw_live_state && live_state_started.elapsed() >= LIVE_START_TIMEOUT {
+                crate::log_bridge_note("WARNING", "live_start_timeout", Some("live"), None, None);
+                bridge.active.store(false, Ordering::Release);
+                bridge.clear_decision_audio();
+                fail_closed_confirm(app, &mut session.client, &mut pending_confirm, Some(&mut turn_trace));
+                let _ = session.client.stop_live(false);
+                let _ = session.client.release_input();
+                *slot = None;
+                return Err("实时语音启动超时，请重试。".into());
+            }
+            if live_max.is_some_and(|limit| started.elapsed() >= limit) {
+                hit_limit = true;
+                bridge.clear_decision_audio();
+                fail_closed_confirm(app, &mut session.client, &mut pending_confirm, Some(&mut turn_trace));
+                let _ = session.client.stop_live(false);
+                need_stop_drain = true;
+                break;
+            }
+
+            // Never buffer a pre-settle spoken approval across loop ticks (matches macOS BuddyModel).
+            let mut decision = spoken_answer.take().filter(|(id, approved)| {
+                pending_confirm
+                    .as_ref()
+                    .is_some_and(|c| c.id == *id && (!*approved || c.is_allow_ready(Instant::now())))
+            });
+            // Process urgent host commands (`LiveAudio`, `LiveText`, `StopTask`, `ConfirmDecision`, `MemorySync`).
+            loop {
+                run.check()?;
+                let next_cmd = match deferred_cmds.pop_front() {
+                    Some(cmd) => Ok(cmd),
+                    None => rx.try_recv(),
+                };
+                match next_cmd {
+                    Ok(HostCmd::LiveAudio {
+                        stream_id: sid,
+                        active,
+                        by_idle_silence,
+                    }) if sid == stream_id => {
+                        user_muted = !active;
+                        if !active {
+                            bridge.active.store(false, Ordering::Release);
+                            if by_idle_silence {
+                                bridge.clear_pending_audio();
+                            }
+                            bridge.clear_decision_audio();
+                            spoken_answer = None;
+                            decision = None;
+                            voice_player.flush();
+                            // Without an active microphone, no voice approval can arrive.
+                            fail_closed_confirm(app, &mut session.client, &mut pending_confirm, Some(&mut turn_trace));
+                        }
+                        if let Err(err) =
+                            audio.request(&mut session.client, active, by_idle_silence, live_provider, speak_voice)
+                        {
+                            fail_closed_confirm(app, &mut session.client, &mut pending_confirm, Some(&mut turn_trace));
                             let _ = session.client.release_input();
                             *slot = None;
                             return Err(format!("实时语音控制失败：{err}"));
                         }
-                        if keep {
-                            let _ = app.emit_to(
-                                "island",
-                                "live",
-                                json!({"stream": stream_id, "kind": "audio_paused", "paused": true}),
-                            );
-                        } else {
-                            ended_muted = true;
-                            let _ = app.emit_to(
-                                "island",
-                                "live",
-                                json!({"stream": stream_id, "kind": "state", "on": false}),
-                            );
-                            need_stop_drain = true;
-                            stop_now = true;
-                            break;
-                        }
-                    } else if let Err(err) = session.client.start_live(Some(live_provider), speak_voice) {
-                        // Roll back muted state when resuming audio fails so UI and host stay in sync.
-                        muted = true;
-                        resuming_audio = false;
-                        bridge.active.store(false, Ordering::Release);
-                        let _ = app.emit_to(
-                            "island",
-                            "live",
-                            json!({
-                                "stream": stream_id,
-                                "kind": "audio_paused",
-                                "paused": true,
-                                "error": format!("恢复收音失败：{err}")
-                            }),
-                        );
-                    } else {
-                        // Wait for Brain `live.state(on=True)` before enabling uplink PCM frames.
-                        muted = false;
-                        resuming_audio = true;
                     }
-                }
-                Ok(HostCmd::LiveText { stream_id: sid, text }) if sid == stream_id => {
-                    fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
-                    if let Err(err) = session.client.send_text(&text) {
+                    Ok(HostCmd::StopTask) => {
+                        let handoff = live_turn_handoff_active(turn_starting_until, Instant::now());
+                        turn_starting_until = None;
+                        turn_started_at = None;
+                        turn_trace = TaskTrace::default();
+                        turn_answers.clear();
+                        turn_error = None;
+                        if task_active || pending_confirm.is_some() || busy_label || handoff {
+                            bridge.clear_decision_audio();
+                            spoken_answer = None;
+                            decision = None;
+                            fail_closed_confirm(app, &mut session.client, &mut pending_confirm, Some(&mut turn_trace));
+                            voice_player.flush();
+                            let _ = session.client.stop_live_task();
+                            task_active = false;
+                            busy_label = false;
+                            let _ = app.emit_to(
+                                "island",
+                                "live",
+                                json!({"stream": stream_id, "kind": "task", "state": "stopped"}),
+                            );
+                        }
+                    }
+                    Ok(HostCmd::LiveText { stream_id: sid, text }) if sid == stream_id => {
+                        bridge.clear_decision_audio();
+                        spoken_answer = None;
+                        decision = None;
+                        fail_closed_confirm(app, &mut session.client, &mut pending_confirm, Some(&mut turn_trace));
+                        if let Err(err) = session.client.send_text_with_live_provider(&text, Some(live_provider)) {
+                            let _ = session.client.release_input();
+                            *slot = None;
+                            return Err(format!("实时文本发送失败：{err}"));
+                        }
+                        let now_inst = Instant::now();
+                        if !task_active {
+                            turn_trace = TaskTrace::default();
+                            turn_answers.clear();
+                            turn_error = None;
+                        }
+                        turn_started_at = Some((SystemTime::now(), now_inst));
+                        turn_starting_until = arm_live_turn_handoff(now_inst);
+                        live_idle.store(false, Ordering::Release);
+                        report(crate::funnel::Stage::Command);
+                    }
+                    Ok(HostCmd::DismissInk { latest }) => {
+                        let _ = if latest {
+                            session.client.dismiss_latest()
+                        } else {
+                            session.client.dismiss_ink()
+                        };
+                    }
+                    Ok(HostCmd::ConfirmDecision { confirm_id, approved }) => {
+                        if !approved && pending_confirm.as_ref().is_some_and(|c| c.id == confirm_id) {
+                            bridge.clear_decision_audio();
+                            decision = Some((confirm_id, false));
+                        }
+                    }
+                    Ok(HostCmd::MemorySync {
+                        provider,
+                        text: m,
+                        enabled,
+                        clear,
+                    }) => {
+                        let resident_provider = session.provider.clone();
+                        if memory_sync_matches(&provider, Some(&resident_provider)) {
+                            if !send_provider_memory_sync(
+                                &mut session.client,
+                                &session.sender,
+                                &provider,
+                                &resident_provider,
+                                &m,
+                                enabled,
+                                clear,
+                            ) {
+                                bridge.active.store(false, Ordering::Release);
+                                bridge.clear_decision_audio();
+                                fail_closed_confirm(
+                                    app,
+                                    &mut session.client,
+                                    &mut pending_confirm,
+                                    Some(&mut turn_trace),
+                                );
+                                let _ = session.client.release_input();
+                                *slot = None;
+                                return Err("本机执行连接中断：记忆状态同步失败。".into());
+                            }
+                        } else if should_mark_deferred_fastbrain_clear(&provider, Some(&resident_provider), clear)
+                            && let Ok(p) = BrainRuntimePaths::discover_desktop()
+                        {
+                            mark_pending_memory_clear(&p.service_home);
+                        }
+                    }
+                    Ok(HostCmd::UiAction { action, .. }) => {
+                        let _ = session.client.send_ui_action(&action);
+                    }
+                    Ok(HostCmd::AnswerInsert { text: insert_text, .. }) => {
+                        let _ = session.client.send_answer_insert(&insert_text);
+                    }
+                    Ok(HostCmd::Disconnect) => {
+                        bridge.active.store(false, Ordering::Release);
+                        fail_closed_confirm(app, &mut session.client, &mut pending_confirm, Some(&mut turn_trace));
+                        let _ = session.client.stop_live(false);
                         let _ = session.client.release_input();
                         *slot = None;
-                        return Err(format!("实时文本发送失败：{err}"));
+                        return Err("已停止。".into());
                     }
-                    report(crate::funnel::Stage::Command);
-                }
-                Ok(HostCmd::DismissInk { latest }) => {
-                    let _ = if latest {
-                        session.client.dismiss_latest()
-                    } else {
-                        session.client.dismiss_ink()
-                    };
-                }
-                Ok(HostCmd::ConfirmDecision { confirm_id, approved }) => {
-                    if pending_confirm.as_ref().is_some_and(|c| c.id == confirm_id) {
-                        decision.get_or_insert((confirm_id, approved));
+                    Ok(HostCmd::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => {
+                        // Propagate shutdown via `shutdown_flag` so outer `run_session_worker` exits immediately.
+                        shutdown_flag.store(true, Ordering::Release);
+                        bridge.active.store(false, Ordering::Release);
+                        fail_closed_confirm(app, &mut session.client, &mut pending_confirm, Some(&mut turn_trace));
+                        let _ = session.client.stop_live(false);
+                        let _ = session.client.release_input();
+                        *slot = None;
+                        return Err("已停止。".into());
                     }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Ok(_) => {}
                 }
-                Ok(HostCmd::MemorySync {
-                    text: m,
-                    enabled,
-                    clear,
-                }) => {
-                    let _ = session.client.send_memory_set(&m, enabled, clear);
-                }
-                Ok(HostCmd::UiAction { action, .. }) => {
-                    let _ = session.client.send_ui_action(&action);
-                }
-                Ok(HostCmd::AnswerInsert { text: insert_text, .. }) => {
-                    let _ = session.client.send_answer_insert(&insert_text);
-                }
-                Ok(HostCmd::Disconnect) => {
-                    bridge.active.store(false, Ordering::Release);
-                    fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
-                    let _ = session.client.stop_live(false);
-                    let _ = session.client.release_input();
-                    *slot = None;
-                    return Err("已停止。".into());
-                }
-                Ok(HostCmd::Shutdown) | Err(mpsc::TryRecvError::Disconnected) => {
-                    // Propagate shutdown via `shutdown_flag` so outer `run_session_worker` exits immediately.
-                    shutdown_flag.store(true, Ordering::Release);
-                    bridge.active.store(false, Ordering::Release);
-                    fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
-                    let _ = session.client.stop_live(false);
-                    let _ = session.client.release_input();
-                    *slot = None;
-                    return Err("已停止。".into());
-                }
-                Err(mpsc::TryRecvError::Empty) => break,
-                Ok(_) => {}
             }
-        }
-        if stop_now {
-            break;
-        }
 
-        if let Err(err) = session.client.poll_user() {
-            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
-            let _ = session.client.release_input();
-            *slot = None;
-            return Err(format!("键鼠安全监控异常：{err}"));
-        }
-        if session.client.stopped() {
-            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
-            let _ = app.emit_to("island", "ui_surface_escape", json!({}));
-            let _ = app.emit_to("pinned", "ui_surface_escape", json!({}));
-            let _ = session.client.stop_live(false);
-            let _ = session.client.release_input();
-            if !drain_live_stop_ack(&mut session.client, LIVE_STOP_DRAIN_TIMEOUT) {
-                *slot = None;
-            }
-            return Err("已连续按两次 Esc 停止。".into());
-        }
-
-        // Process Stop and physical takeover before acting on a queued click.
-        if let Err(err) = poll_confirmation(app, &mut session.client, &mut pending_confirm, decision) {
-            let _ = session.client.release_input();
-            *slot = None;
-            return Err(format!("确认回传失败：{err}"));
-        }
-        let now = Instant::now();
-        let mut wait = if session.client.has_pending_inspect() {
-            Duration::ZERO
-        } else {
-            LOCAL_SAMPLE_INTERVAL
-                .saturating_sub(now.saturating_duration_since(last_sample))
-                .min(Duration::from_millis(20))
-        };
-        if let Some(due) = pacer.next_due_in(now) {
-            wait = wait.min(due);
-        }
-
-        if let Some(card) = &pending_confirm {
-            wait = wait.min(card.deadline.saturating_duration_since(now));
-        }
-        let prev_results = session.client.results_total();
-        let ev = match session.client.pump(wait) {
-            Ok(ev) => ev,
-            Err(err) => {
-                if let Some(card) = pending_confirm.take() {
-                    dismiss_card(app, &card, false);
-                }
+            if let Err(err) = session.client.poll_user() {
+                fail_closed_confirm(app, &mut session.client, &mut pending_confirm, Some(&mut turn_trace));
                 let _ = session.client.release_input();
                 *slot = None;
-                return Err(format!("实时连接已断开：{err}"));
+                return Err(format!("键鼠安全监控异常：{err}"));
             }
-        };
-        if session.client.stopped() {
-            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
-            let _ = app.emit_to("island", "ui_surface_escape", json!({}));
-            let _ = app.emit_to("pinned", "ui_surface_escape", json!({}));
-            let _ = session.client.stop_live(false);
-            let _ = session.client.release_input();
-            if !drain_live_stop_ack(&mut session.client, LIVE_STOP_DRAIN_TIMEOUT) {
-                *slot = None;
+            if session.client.take_escape_pressed() && pending_confirm.is_some() {
+                bridge.clear_decision_audio();
+                spoken_answer = None;
+                decision = None;
+                fail_closed_confirm(app, &mut session.client, &mut pending_confirm, Some(&mut turn_trace));
+                voice_player.flush();
             }
-            return Err("已连续按两次 Esc 停止。".into());
+            if session.client.stopped() {
+                bridge.clear_decision_audio();
+                fail_closed_confirm(app, &mut session.client, &mut pending_confirm, Some(&mut turn_trace));
+                let _ = app.emit_to("island", "ui_surface_escape", json!({}));
+                let _ = app.emit_to("pinned", "ui_surface_escape", json!({}));
+                let _ = session.client.stop_live(false);
+                let _ = session.client.release_input();
+                if !drain_live_stop_ack(&mut session.client, LIVE_STOP_DRAIN_TIMEOUT) {
+                    *slot = None;
+                }
+                return Ok(json!({"stopped": true, "reason": "escape", "text": ""}));
+            }
+
+            // Process Stop and physical takeover before acting on a queued click.
+            let had_confirm = pending_confirm.is_some();
+            if let Err(err) = poll_confirmation(
+                app,
+                &mut session.client,
+                &mut pending_confirm,
+                decision,
+                Some(&mut turn_trace),
+            ) {
+                if !sender_can_deliver_control(&session.sender) || is_ws_transport_error(&err) {
+                    disconnect_failure = Some(("确认回传失败", err));
+                } else {
+                    bridge.clear_decision_audio();
+                    let _ = session.client.release_input();
+                    *slot = None;
+                    return Err(format!("确认回传失败：{err}"));
+                }
+            }
+            if had_confirm && pending_confirm.is_none() {
+                bridge.clear_decision_audio();
+                spoken_answer = None;
+            }
         }
 
-        if let Some(ref event) = ev {
-            if confirmation::invalidates_card(event) {
-                fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+        if disconnect_failure.is_none() {
+            let session = slot.as_mut().expect("live session connected");
+            let now = Instant::now();
+            let mut wait = if session.client.has_pending_inspect() {
+                Duration::ZERO
+            } else {
+                LOCAL_SAMPLE_INTERVAL
+                    .saturating_sub(now.saturating_duration_since(last_sample))
+                    .min(Duration::from_millis(20))
+            };
+            if let Some(due) = pacer.next_due_in(now) {
+                wait = wait.min(due);
             }
-            match event {
-                BrainEvent::UiSurface(surface) => {
-                    emit_ui_surface(app, surface);
+            if let Some(card) = &pending_confirm {
+                wait = wait.min(card.deadline.saturating_duration_since(now));
+            }
+            let prev_results = session.client.results_total();
+            let ev = if let Some(ready_ev) = queued_event.take() {
+                Some(ready_ev)
+            } else {
+                match session.client.pump(wait) {
+                    Ok(ev) => ev,
+                    Err(err) => {
+                        disconnect_failure = Some(("实时连接已断开", err));
+                        None
+                    }
                 }
-                BrainEvent::UiSurfaceClose(close) => {
-                    let _ = app.emit_to("island", "ui_surface_close", close);
-                    let _ = app.emit_to("pinned", "ui_surface_close", close);
-                }
-                BrainEvent::LiveState(st) => {
-                    saw_live_state = true;
-                    crate::log_bridge_note(
-                        "INFO",
-                        if st.on { "live_state_on" } else { "live_state_off" },
-                        Some("live"),
-                        None,
-                        None,
-                    );
-                    if !st.on && st.task_active == Some(true) {
-                        muted = true;
-                        resuming_audio = false;
-                        bridge.active.store(false, Ordering::Release);
-                        let _ = app.emit_to(
-                            "island",
-                            "live",
-                            json!({"stream": stream_id, "kind": "audio_paused", "paused": true}),
-                        );
+            };
+
+            if disconnect_failure.is_none() {
+                for (diag_ev, diag_op, diag_code) in session.client.drain_dialogue_diagnostics() {
+                    let level = if diag_ev == "dialogue_retry_reject" {
+                        "WARNING"
                     } else {
-                        let live_on = st.on;
-                        if let Some(active) = st.task_active {
-                            task_active = active;
+                        "INFO"
+                    };
+                    crate::log_bridge_note(level, diag_ev, diag_op, None, diag_code);
+                }
+                if session.client.stopped() {
+                    fail_closed_confirm(app, &mut session.client, &mut pending_confirm, Some(&mut turn_trace));
+                    let _ = app.emit_to("island", "ui_surface_escape", json!({}));
+                    let _ = app.emit_to("pinned", "ui_surface_escape", json!({}));
+                    let _ = session.client.stop_live(false);
+                    let _ = session.client.release_input();
+                    if !drain_live_stop_ack(&mut session.client, LIVE_STOP_DRAIN_TIMEOUT) {
+                        *slot = None;
+                    }
+                    return Ok(json!({"stopped": true, "reason": "escape", "text": ""}));
+                }
+
+                let mut broke_live = false;
+                if let Some(ref event) = ev {
+                    if event_clears_live_turn_handoff(event) {
+                        turn_starting_until = None;
+                    }
+                    if confirmation::invalidates_card(event) {
+                        bridge.clear_decision_audio();
+                        spoken_answer = None;
+                        fail_closed_confirm(app, &mut session.client, &mut pending_confirm, Some(&mut turn_trace));
+                    }
+                    match event {
+                        BrainEvent::UiSurface(surface) => {
+                            emit_ui_surface(app, surface);
                         }
-                        bridge.active.store(live_on && !muted, Ordering::Release);
-                        if live_on && !muted && resuming_audio {
-                            resuming_audio = false;
+                        BrainEvent::UiSurfaceClose(close) => {
+                            let _ = app.emit_to("island", "ui_surface_close", close);
+                            let _ = app.emit_to("pinned", "ui_surface_close", close);
+                        }
+                        BrainEvent::LiveState(st) => {
+                            saw_live_state = true;
+                            let has_error = st.error.as_deref().is_some_and(|e| !e.is_empty());
+                            crate::log_bridge_note(
+                                "INFO",
+                                if st.on { "live_state_on" } else { "live_state_off" },
+                                Some("live"),
+                                None,
+                                None,
+                            );
+                            if let Some(active) = st.task_active {
+                                task_active = active;
+                                if !active {
+                                    busy_label = false;
+                                }
+                            }
+                            match audio.observe(st.on, st.task_active.filter(|_| !has_error)) {
+                                MicUpdate::Ignored => {}
+                                MicUpdate::Paused => {
+                                    task_active = true;
+                                    bridge.active.store(false, Ordering::Release);
+                                    bridge.clear_decision_audio();
+                                    let _ = app.emit_to(
+                                        "island",
+                                        "live",
+                                        json!({
+                                            "stream": stream_id,
+                                            "kind": "audio_paused",
+                                            "paused": true,
+                                            "taskActive": true,
+                                        }),
+                                    );
+                                }
+                                MicUpdate::Listening => {
+                                    reconnect_attempts = 0;
+                                    bridge.active.store(true, Ordering::Release);
+                                    let _ = app.emit_to(
+                                        "island",
+                                        "live",
+                                        json!({"stream": stream_id, "kind": "state", "on": true}),
+                                    );
+                                }
+                                MicUpdate::Ended { muted, resuming } => {
+                                    bridge.active.store(false, Ordering::Release);
+                                    bridge.clear_decision_audio();
+                                    let _ = app.emit_to(
+                                        "island",
+                                        "live",
+                                        json!({"stream": stream_id, "kind": "state", "on": false}),
+                                    );
+                                    if let Some(err) = st.error.as_deref().filter(|e| !e.is_empty()) {
+                                        if is_non_retryable_live_error(err) {
+                                            terminal_rejected = true;
+                                        }
+                                        if is_auth_or_billing_error(err) {
+                                            mark_raixis_profile_stale(raixis_profile);
+                                        }
+                                        end_error = Some(friendly_problem(err, "raixis"));
+                                    } else if resuming {
+                                        // The kept job retired before the resume reached the server.
+                                        // Do not reuse a socket that may already have a new live.start.
+                                        end_error = Some("任务已结束，请重新开启麦克风。".into());
+                                    } else {
+                                        ended_muted = muted;
+                                    }
+                                    broke_live = true;
+                                }
+                            }
+                        }
+                        BrainEvent::LiveTranscript(tr) if tr.confirm_id.is_some() => {
+                            let now = Instant::now();
+                            if let Some(card) = &pending_confirm
+                                && now < card.deadline
+                                && (!card.wire_id.starts_with("local-") || session.client.review_active(&card.wire_id))
+                                && bridge.active.load(Ordering::Acquire)
+                                && let Some(approved) = spoken_decision(tr, &card.wire_id, &card.summary, |seq, ok| {
+                                    bridge.take_decision_audio(seq, ok)
+                                })
+                            {
+                                // Discard pre-settle approvals immediately (never buffer across ticks).
+                                if !approved || card.is_allow_ready(now) {
+                                    // Drain Stop, disconnect and physical takeover before acting.
+                                    spoken_answer = Some((card.id.clone(), approved));
+                                }
+                            }
+                        }
+                        BrainEvent::LiveTranscript(tr) => {
+                            let role = match tr.role {
+                                Speaker::User => "user",
+                                Speaker::Agent => "agent",
+                            };
+                            let is_final = tr.is_final == Some(true);
+                            if crate::funnel::final_voice(
+                                bridge.active.load(Ordering::Acquire),
+                                role,
+                                is_final,
+                                tr.after_reply,
+                            ) {
+                                report(crate::funnel::Stage::Command);
+                            }
+                            let is_question = role == "agent" && tr.kind.as_deref() == Some("question");
+                            let raw_opts = if is_question {
+                                clean_options(tr.options.as_deref())
+                            } else {
+                                Vec::new()
+                            };
+                            let (clean_text, options) = if role == "agent" {
+                                strip_legacy_confirmation(&tr.text, is_question, raw_opts)
+                            } else {
+                                (tr.text.clone(), Vec::new())
+                            };
+                            if role == "agent" && is_final && !clean_text.trim().is_empty() {
+                                last_answers.push(clean_text.clone());
+                                turn_answers.push(clean_text.clone());
+                                crate::log_bridge_note(
+                                    "INFO",
+                                    "live_agent_transcript",
+                                    None,
+                                    None,
+                                    Some(clean_text.chars().count() as i64),
+                                );
+                            }
+                            let mut payload = json!({
+                                "stream": stream_id,
+                                "kind": "transcript",
+                                "role": role,
+                                "final": is_final,
+                                "text": clean_text.chars().take(16000).collect::<String>(),
+                            });
+                            if is_question {
+                                payload["question"] = json!(true);
+                                if !options.is_empty() {
+                                    payload["options"] = json!(options);
+                                }
+                            }
+                            if tr.after_reply == Some(true) {
+                                payload["after_reply"] = json!(true);
+                            }
+                            if tr.acting == Some(true) {
+                                payload["acting"] = json!(true);
+                            }
+                            let _ = app.emit_to("island", "live", payload);
+                        }
+                        BrainEvent::LiveActivity(act) => {
+                            let now_inst = Instant::now();
+                            if act.who.as_deref() == Some("user")
+                                && act.active == Some(true)
+                                && act.manual_input != Some(true)
+                            {
+                                if !task_active {
+                                    turn_trace = TaskTrace::default();
+                                    turn_answers.clear();
+                                    turn_error = None;
+                                }
+                                turn_started_at = Some((SystemTime::now(), now_inst));
+                            }
+                            if crate::funnel::voice_end(act.who.as_deref(), act.active, act.manual_input) {
+                                if turn_started_at.is_none() {
+                                    turn_started_at = Some((SystemTime::now(), now_inst));
+                                }
+                                turn_starting_until = arm_live_turn_handoff(now_inst);
+                                report(crate::funnel::Stage::Command);
+                            }
+                            if act.interrupted == Some(true) && act.cancel_actions != Some(false) {
+                                let _ =
+                                    app.emit_to("island", "live", json!({"stream": stream_id, "kind": "interrupted"}));
+                            } else if act.who.as_deref() == Some("user") && act.manual_input != Some(true) {
+                                let _ = app.emit_to(
+                                    "island",
+                                    "live",
+                                    json!({
+                                        "stream": stream_id,
+                                        "kind": "user_turn",
+                                        "active": act.active == Some(true),
+                                    }),
+                                );
+                            }
+                        }
+                        BrainEvent::TaskUpdated(t) => {
+                            if let Some(stage) = crate::funnel::Stage::user_task(&t.state, t.origin.as_deref()) {
+                                report(stage);
+                            }
+                            let fallback_res = if !turn_answers.is_empty() {
+                                turn_answers.join("\n")
+                            } else if matches!(t.state.as_str(), "failed" | "stopped" | "cancelled") {
+                                turn_error.clone().unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
+                            if let Some(done_task) = live_history.observe(
+                                t,
+                                SystemTime::now(),
+                                Instant::now(),
+                                turn_started_at,
+                                &fallback_res,
+                            ) {
+                                let started_ms = done_task
+                                    .started_at
+                                    .duration_since(UNIX_EPOCH)
+                                    .unwrap_or_default()
+                                    .as_millis() as u64;
+                                let scope_label = req["label"]
+                                    .as_str()
+                                    .or_else(|| req["scope"].as_str())
+                                    .unwrap_or(&scope.description);
+                                if let Err(message) = persist_task_history_entry(
+                                    &paths.service_home,
+                                    &done_task.raw_title,
+                                    req["mode"].as_str().unwrap_or("drive"),
+                                    &service.provider,
+                                    scope_label,
+                                    done_task.status,
+                                    &done_task.result,
+                                    started_ms,
+                                    done_task.duration_ms,
+                                    Some(&turn_trace),
+                                ) {
+                                    let _ = app.emit_to("main", "storage-warning", message);
+                                }
+                                if done_task.record_to_memory && is_memory_provider(&service.provider) {
+                                    match record_memory(&paths.service_home, &service.provider, &done_task.raw_title) {
+                                        Ok(Some(mem)) => {
+                                            let _ = session.client.send_memory_set(
+                                                &mem.format_context(),
+                                                Some(mem.enabled),
+                                                None,
+                                            );
+                                        }
+                                        Err(message) => {
+                                            let _ = app.emit_to("main", "storage-warning", message);
+                                        }
+                                        Ok(None) => {}
+                                    }
+                                }
+                                let _ = app.emit_to("main", "memory-changed", ());
+                                turn_started_at = None;
+                                turn_trace = TaskTrace::default();
+                                turn_answers.clear();
+                                turn_error = None;
+                            }
+                            task_active = t.state == "active";
+                            if !task_active {
+                                busy_label = false;
+                            }
                             let _ = app.emit_to(
                                 "island",
                                 "live",
-                                json!({"stream": stream_id, "kind": "audio_paused", "paused": false}),
+                                json!({
+                                    "stream": stream_id,
+                                    "kind": "task",
+                                    "state": t.state,
+                                    "taskId": t.task_id,
+                                    "needs_input": t.needs_input == Some(true)
+                                }),
                             );
                         }
-                        let _ = app.emit_to(
-                            "island",
-                            "live",
-                            json!({"stream": stream_id, "kind": "state", "on": live_on}),
-                        );
-                        if !live_on {
-                            if let Some(err) = st.error.as_deref().filter(|e| !e.is_empty()) {
-                                if is_auth_or_billing_error(err) {
-                                    mark_raixis_profile_stale(raixis_profile);
+                        BrainEvent::Label(l) => {
+                            let next_busy = matches!(l.label.as_str(), "Thinking" | "Working" | "Waiting for you");
+                            if matches!(l.label.as_str(), "Thinking" | "Working")
+                                && !busy_label
+                                && !task_active
+                                && turn_started_at.is_none()
+                            {
+                                turn_started_at = Some((SystemTime::now(), Instant::now()));
+                            } else if l.label == "Listening" && !task_active {
+                                turn_started_at = None;
+                                turn_trace = TaskTrace::default();
+                                turn_answers.clear();
+                                turn_error = None;
+                            }
+                            busy_label = next_busy;
+                            if matches!(
+                                l.label.as_str(),
+                                "Listening" | "Thinking" | "Working" | "Waiting for you"
+                            ) {
+                                let _ = app.emit_to(
+                                    "island",
+                                    "live",
+                                    json!({"stream": stream_id, "kind": "status", "label": l.label}),
+                                );
+                            }
+                        }
+                        BrainEvent::Commands(cmds) => {
+                            for cmd in &cmds.cmds {
+                                turn_trace.push_step(&cmd.line);
+                            }
+                            if let Some(first) = cmds.cmds.first() {
+                                let verb = first.line.split_whitespace().next().unwrap_or("do");
+                                let _ = app.emit(
+                                    "progress",
+                                    json!({"journalId": req["journalId"], "event": "step", "verb": verb}),
+                                );
+                            }
+                        }
+                        BrainEvent::Say(s) => {
+                            if !s.text.trim().is_empty() {
+                                let is_q = s.kind.as_deref() == Some("question");
+                                let raw_opts = if is_q {
+                                    clean_options(s.options.as_deref())
+                                } else {
+                                    Vec::new()
+                                };
+                                let (clean_text, options) = strip_legacy_confirmation(&s.text, is_q, raw_opts);
+                                last_answers.push(clean_text.clone());
+                                turn_answers.push(clean_text.clone());
+                                crate::log_bridge_note(
+                                    "INFO",
+                                    "live_say_emit",
+                                    None,
+                                    None,
+                                    Some(clean_text.chars().count() as i64),
+                                );
+                                let mut payload = json!({
+                                    "stream": stream_id,
+                                    "kind": "transcript",
+                                    "role": "agent",
+                                    "final": true,
+                                    "text": clean_text.chars().take(16000).collect::<String>(),
+                                });
+                                if is_q {
+                                    payload["question"] = json!(true);
+                                    if !options.is_empty() {
+                                        payload["options"] = json!(options);
+                                    }
                                 }
-                                end_error = Some(friendly_problem(err, "raixis"));
-                            } else if muted {
-                                ended_muted = true;
-                            }
-                            break;
-                        }
-                    }
-                }
-                BrainEvent::LiveTranscript(tr) if tr.confirm_id.is_some() => {
-                    if let Some(card) = &pending_confirm
-                        && Instant::now() < card.deadline
-                        && session.client.review_active(&card.wire_id)
-                        && bridge.active.load(Ordering::Acquire)
-                        && let Some(approved) =
-                            spoken_decision(tr, &card.wire_id, card_audio_floor, bridge.seq.load(Ordering::Acquire))
-                    {
-                        // Drain Stop, disconnect and physical takeover before a spoken answer, too.
-                        spoken_answer = Some((card.id.clone(), approved));
-                    }
-                }
-                BrainEvent::LiveTranscript(tr) => {
-                    let role = match tr.role {
-                        Speaker::User => "user",
-                        Speaker::Agent => "agent",
-                    };
-                    let is_final = tr.is_final == Some(true);
-                    if crate::funnel::final_voice(bridge.active.load(Ordering::Acquire), role, is_final, tr.after_reply)
-                    {
-                        report(crate::funnel::Stage::Command);
-                    }
-                    let is_question = role == "agent" && tr.kind.as_deref() == Some("question");
-                    let options = if is_question {
-                        clean_options(tr.options.as_deref())
-                    } else {
-                        Vec::new()
-                    };
-                    if role == "agent" && is_final && !tr.text.trim().is_empty() {
-                        last_answers.push(tr.text.clone());
-                    }
-                    let mut payload = json!({
-                        "stream": stream_id,
-                        "kind": "transcript",
-                        "role": role,
-                        "final": is_final,
-                        "text": tr.text.chars().take(400).collect::<String>(),
-                    });
-                    if is_question {
-                        payload["question"] = json!(true);
-                        if !options.is_empty() {
-                            payload["options"] = json!(options);
-                        }
-                    }
-                    if tr.after_reply == Some(true) {
-                        payload["after_reply"] = json!(true);
-                    }
-                    if tr.acting == Some(true) {
-                        payload["acting"] = json!(true);
-                    }
-                    let _ = app.emit_to("island", "live", payload);
-                }
-                BrainEvent::LiveActivity(act) => {
-                    if crate::funnel::voice_end(act.who.as_deref(), act.active, act.manual_input) {
-                        report(crate::funnel::Stage::Command);
-                    }
-                    if act.interrupted == Some(true) {
-                        let _ = app.emit_to("island", "live", json!({"stream": stream_id, "kind": "interrupted"}));
-                    } else if act.who.as_deref() == Some("user") && act.active == Some(false) {
-                        let _ = app.emit_to("island", "live", json!({"stream": stream_id, "kind": "user_turn"}));
-                    }
-                }
-                BrainEvent::TaskUpdated(t) => {
-                    if let Some(stage) = crate::funnel::Stage::user_task(&t.state, t.origin.as_deref()) {
-                        report(stage);
-                    }
-                    task_active = t.state == "active";
-                    let _ = app.emit_to(
-                        "island",
-                        "live",
-                        json!({"stream": stream_id, "kind": "task", "state": t.state}),
-                    );
-                }
-                BrainEvent::Label(l) => {
-                    if matches!(l.label.as_str(), "Listening" | "Working") {
-                        let _ = app.emit_to(
-                            "island",
-                            "live",
-                            json!({"stream": stream_id, "kind": "status", "label": l.label}),
-                        );
-                    }
-                }
-                BrainEvent::Say(s) => {
-                    if !s.text.trim().is_empty() {
-                        last_answers.push(s.text.clone());
-                        let is_q = s.kind.as_deref() == Some("question");
-                        let options = if is_q {
-                            clean_options(s.options.as_deref())
-                        } else {
-                            Vec::new()
-                        };
-                        let mut payload = json!({
-                            "stream": stream_id,
-                            "kind": "transcript",
-                            "role": "agent",
-                            "final": true,
-                            "text": s.text.chars().take(400).collect::<String>(),
-                        });
-                        if is_q {
-                            payload["question"] = json!(true);
-                            if !options.is_empty() {
-                                payload["options"] = json!(options);
+                                let _ = app.emit_to("island", "live", payload);
                             }
                         }
-                        let _ = app.emit_to("island", "live", payload);
+                        BrainEvent::ConfirmRequest(r) => {
+                            // Ignore duplicate ConfirmRequest before flushing playback or resetting decision_audio.
+                            if pending_confirm.as_ref().is_some_and(|c| c.wire_id == r.confirm_id) {
+                                continue;
+                            }
+                            spoken_answer = None;
+                            bridge.clear_decision_audio();
+                            let can_hear = bridge.active.load(Ordering::Acquire) && matches!(audio, LiveMic::Listening);
+                            voice_player.flush();
+                            begin_island_confirm(
+                                app,
+                                &mut session.client,
+                                &mut pending_confirm,
+                                &req["journalId"],
+                                &scope.description,
+                                r,
+                                confirmation::LIVE_LIMIT,
+                                can_hear,
+                                Some(&stream_id),
+                                Some(&mut turn_trace),
+                            );
+                            // Arm exact post-visibility non-zero audio set only after the island is visible.
+                            if let Some(card) = &pending_confirm {
+                                bridge.arm_decision_audio(card.allow_from(), card.deadline);
+                            }
+                        }
+                        BrainEvent::Error(e) => {
+                            if !task_active {
+                                busy_label = false;
+                            }
+                            if is_terminal_live_rejection_code(&e.code) || is_non_retryable_live_error(&e.message) {
+                                terminal_rejected = true;
+                            }
+                            if is_auth_or_billing_error(&e.message)
+                                || matches!(e.code.as_str(), "insufficient_credits" | "auth_expired")
+                            {
+                                mark_raixis_profile_stale(raixis_profile);
+                            }
+                            let msg = friendly_problem_with_code(Some(e.code.as_str()), &e.message, "raixis");
+                            turn_error = Some(msg.clone());
+                            let _ = app.emit_to(
+                                "island",
+                                "live",
+                                json!({"stream": stream_id, "kind": "turn_error", "text": msg}),
+                            );
+                        }
+                        _ => {}
                     }
                 }
-                BrainEvent::ConfirmRequest(r) => {
-                    // No speech already in flight can authorize this card. Discard 300 ms of settling audio.
-                    voice_player.flush();
-                    card_audio_floor = bridge.seq.load(Ordering::Acquire).saturating_add(15);
-                    begin_island_confirm(
-                        app,
+                if broke_live {
+                    break;
+                }
+
+                let now_idle = Instant::now();
+                let busy_now = busy_label || live_turn_handoff_active(turn_starting_until, now_idle);
+                let is_idle = compute_live_idle(saw_live_state, task_active, busy_now, pending_confirm.is_some());
+                live_idle.store(is_idle, Ordering::Release);
+
+                if !user_muted || task_active {
+                    match step_frame_pacer(
                         &mut session.client,
-                        &mut pending_confirm,
-                        &req["journalId"],
-                        &scope.description,
-                        r,
-                        confirmation::LIVE_LIMIT,
-                    );
-                }
-                BrainEvent::Error(e) => {
-                    if is_auth_or_billing_error(&e.message)
-                        || matches!(e.code.as_str(), "insufficient_credits" | "auth_expired")
-                    {
-                        mark_raixis_profile_stale(raixis_profile);
+                        &mut pacer,
+                        &mut last_sample,
+                        &mut action_armed_at,
+                        prev_results,
+                        ev.as_ref(),
+                    ) {
+                        Ok(sent) => on_frame(sent),
+                        Err(err) => {
+                            if !sender_can_deliver_control(&session.sender) || is_ws_transport_error(&err) {
+                                disconnect_failure = Some(("画面捕获中断", err));
+                            } else {
+                                bridge.active.store(false, Ordering::Release);
+                                fail_closed_confirm(
+                                    app,
+                                    &mut session.client,
+                                    &mut pending_confirm,
+                                    Some(&mut turn_trace),
+                                );
+                                let _ = session.client.release_input();
+                                *slot = None;
+                                return Err(format!("画面捕获中断：{err}"));
+                            }
+                        }
                     }
-                    let msg = friendly_problem(&e.message, "raixis");
-                    let _ = app.emit_to(
-                        "island",
-                        "live",
-                        json!({"stream": stream_id, "kind": "turn_error", "text": msg}),
-                    );
                 }
-                _ => {}
             }
         }
 
-        if let Err(err) = step_frame_pacer(
-            &mut session.client,
-            &mut pacer,
-            &mut last_sample,
-            &mut action_armed_at,
-            prev_results,
-            ev.as_ref(),
-        ) {
-            fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
+        if let Some((err_prefix, raw_err)) = disconnect_failure {
+            let client_stopped = slot.as_ref().is_some_and(|s| s.client.stopped());
+            let run_stopped = run.input.token.stopped() || run.check().is_err();
+            let is_shutdown = shutdown_flag.load(Ordering::Acquire);
+            bridge.active.store(false, Ordering::Release);
+            bridge.clear_decision_audio();
+            bridge.clear_pending_audio();
+            spoken_answer = None;
+            voice_enabled.store(false, Ordering::Release);
+            voice_player.flush();
+            if let Some(card) = pending_confirm.take() {
+                turn_trace.push_approval(&card.summary, false);
+                dismiss_card(app, &card, false, false);
+            }
+            if let Some(ref mut s) = *slot {
+                let _ = s.client.release_input();
+            }
             *slot = None;
-            return Err(format!("画面捕获中断：{err}"));
+
+            if should_reconnect_live_disconnect(
+                reconnect_attempts,
+                run_stopped,
+                is_shutdown,
+                client_stopped,
+                terminal_rejected,
+                &raw_err,
+            )
+            .is_none()
+            {
+                return Err(format!("{err_prefix}：{raw_err}"));
+            }
+
+            if task_active || busy_label {
+                let _ = app.emit_to(
+                    "island",
+                    "live",
+                    json!({"stream": stream_id, "kind": "task", "state": "stopped"}),
+                );
+            }
+            task_active = false;
+            busy_label = false;
+            turn_starting_until = None;
+            turn_started_at = None;
+            turn_trace = TaskTrace::default();
+            turn_answers.clear();
+            turn_error = None;
+            let mut last_reconnect_err = raw_err;
+            let reconnected = loop {
+                let now_run_stopped = run.input.token.stopped() || run.check().is_err();
+                let now_shutdown = shutdown_flag.load(Ordering::Acquire);
+                let Some(delay) = should_reconnect_live_disconnect(
+                    reconnect_attempts,
+                    now_run_stopped,
+                    now_shutdown,
+                    false,
+                    terminal_rejected,
+                    &last_reconnect_err,
+                ) else {
+                    break false;
+                };
+                reconnect_attempts += 1;
+                crate::log_bridge_note(
+                    "WARNING",
+                    "live_ws_reconnecting",
+                    Some("live"),
+                    None,
+                    Some(reconnect_attempts as i64),
+                );
+                if !sleep_for_live_reconnect(delay, LIVE_RECONNECT_SLICE, || {
+                    let shutting_down = shutdown_flag.load(Ordering::Acquire);
+                    shutting_down || run.input.token.stopped() || run.check().is_err()
+                }) {
+                    run.check()?;
+                    return Err("已停止。".into());
+                }
+
+                loop {
+                    run.check()?;
+                    match rx.try_recv() {
+                        Ok(cmd) => {
+                            let step = process_pre_reconnect_cmd(
+                                cmd,
+                                &stream_id,
+                                &mut user_muted,
+                                &mut deferred_cmds,
+                                |by_idle_silence| {
+                                    bridge.active.store(false, Ordering::Release);
+                                    if by_idle_silence {
+                                        bridge.clear_pending_audio();
+                                    }
+                                    bridge.clear_decision_audio();
+                                    spoken_answer = None;
+                                    voice_player.flush();
+                                },
+                                || {
+                                    turn_starting_until = None;
+                                    turn_started_at = None;
+                                    turn_trace = TaskTrace::default();
+                                    turn_answers.clear();
+                                    turn_error = None;
+                                    voice_player.flush();
+                                },
+                                || {
+                                    if let Ok(p) = BrainRuntimePaths::discover_desktop() {
+                                        mark_pending_memory_clear(&p.service_home);
+                                    }
+                                },
+                            );
+                            if let Err(abort) = step {
+                                if abort == PreReconnectAbort::Shutdown {
+                                    shutdown_flag.store(true, Ordering::Release);
+                                }
+                                bridge.active.store(false, Ordering::Release);
+                                bridge.clear_pending_audio();
+                                *slot = None;
+                                return Err("已停止。".into());
+                            }
+                        }
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            shutdown_flag.store(true, Ordering::Release);
+                            bridge.active.store(false, Ordering::Release);
+                            bridge.clear_pending_audio();
+                            *slot = None;
+                            return Err("已停止。".into());
+                        }
+                        Err(mpsc::TryRecvError::Empty) => break,
+                    }
+                }
+
+                let attempt_res: Result<Option<BrainEvent>, String> = (|| {
+                    let seed_direct =
+                        seed_direct_for(&service.provider, profile.as_ref().is_some_and(|p| p.qwen_realtime));
+                    let (re_session, new_scope) = ensure_connected_session(
+                        run,
+                        slot,
+                        official,
+                        overlay,
+                        app,
+                        req,
+                        &service,
+                        shutdown_flag,
+                        voice_player,
+                        voice_enabled,
+                        seed_direct,
+                    )?;
+                    scope = new_scope;
+                    if re_session.created.voice_local == Some(true) {
+                        return Err("本机服务已启用本地转写，无法开启连续语音。".into());
+                    }
+                    re_session.client.set_voice_output(Box::new(SharedVoiceOutput::new(
+                        Arc::clone(voice_player),
+                        Arc::clone(voice_enabled),
+                    )));
+                    bridge.active.store(false, Ordering::Release);
+                    bridge.rebind_sender(re_session.sender.clone());
+                    bridge.clear_pending_audio();
+                    while audio_err_rx.try_recv().is_ok() {}
+
+                    let now_re = Instant::now();
+                    pacer = FramePacer::default();
+                    last_sample = now_re;
+                    action_armed_at = None;
+                    if user_muted {
+                        // Preserve muted state without leaking screen or microphone frames.
+                        audio = LiveMic::Paused;
+                        saw_live_state = true;
+                        re_session.client.pump(Duration::from_millis(20))
+                    } else {
+                        let sent = re_session.client.capture_once()?;
+                        on_frame(sent);
+                        if sent {
+                            pacer.note_sent(now_re, re_session.client.last_frame_captured_at());
+                        } else {
+                            pacer.note_attempt(now_re);
+                        }
+                        audio = LiveMic::Listening;
+                        saw_live_state = false;
+                        live_state_started = Instant::now();
+                        re_session.client.start_live(Some(live_provider), speak_voice)?;
+                        re_session.client.pump(Duration::from_millis(50))
+                    }
+                })();
+
+                match attempt_res {
+                    Ok(first_ev) => {
+                        if should_reset_live_reconnect_attempts(user_muted, first_ev.as_ref()) {
+                            reconnect_attempts = 0;
+                            if user_muted {
+                                let _ = app.emit_to(
+                                    "island",
+                                    "live",
+                                    json!({
+                                        "stream": stream_id,
+                                        "kind": "audio_paused",
+                                        "paused": true,
+                                        "taskActive": false,
+                                    }),
+                                );
+                            }
+                        }
+                        queued_event = first_ev;
+                        crate::log_bridge_note("INFO", "live_ws_reconnected", Some("live"), None, None);
+                        break true;
+                    }
+                    Err(err) => {
+                        *slot = None;
+                        last_reconnect_err = err;
+                    }
+                }
+            };
+
+            if !reconnected {
+                return Err(format!("{err_prefix}：{last_reconnect_err}"));
+            }
         }
     }
 
     bridge.active.store(false, Ordering::Release);
-    fail_closed_confirm(app, &mut session.client, &mut pending_confirm);
-    let _ = session.client.release_input();
-    if need_stop_drain && !drain_live_stop_ack(&mut session.client, LIVE_STOP_DRAIN_TIMEOUT) {
-        *slot = None;
+    if let Some(ref mut s) = *slot {
+        fail_closed_confirm(app, &mut s.client, &mut pending_confirm, Some(&mut turn_trace));
+        let _ = s.client.release_input();
+        if need_stop_drain && !drain_live_stop_ack(&mut s.client, LIVE_STOP_DRAIN_TIMEOUT) {
+            *slot = None;
+        }
+    } else if let Some(card) = pending_confirm.take() {
+        turn_trace.push_approval(&card.summary, false);
+        dismiss_card(app, &card, false, false);
     }
 
     if let Some(err) = end_error {
@@ -2727,20 +4805,12 @@ fn execute_live(
     }
     if ended_muted {
         return Ok(json!({
-            "text": if last_answers.is_empty() {
-                "已暂停聆听，停止语音和画面共享。".to_string()
-            } else {
-                last_answers.join("\n")
-            },
+            "text": last_answers.join("\n"),
             "muted": true,
         }));
     }
     Ok(json!({
-        "text": if last_answers.is_empty() {
-            "已停止语音和画面共享。".to_string()
-        } else {
-            last_answers.join("\n")
-        }
+        "text": last_answers.join("\n"),
     }))
 }
 
@@ -2751,12 +4821,17 @@ fn step_frame_pacer(
     action_armed_at: &mut Option<Instant>,
     prev_results: usize,
     ev: Option<&BrainEvent>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let now = Instant::now();
+    // Keep live cursor / frontmost client.state fresh for the brain's 6 s pointer trail.
+    let _ = client.sync_state();
     let mut flush_now = false;
+    if matches!(ev, Some(BrainEvent::Commands(c)) if !c.cmds.is_empty()) {
+        pacer.end_verification();
+    }
     if let Some(posted) = client.take_action_posted_at() {
         *action_armed_at = Some(posted);
-        if pacer.note_boundary(Some(posted), true) {
+        if pacer.note_boundary_with_verification(Some(posted), true, true) {
             flush_now = true;
         }
     } else if prev_results != client.results_total() {
@@ -2770,82 +4845,87 @@ fn step_frame_pacer(
     {
         flush_now = true;
     }
+    if matches!(
+        ev,
+        Some(BrainEvent::Label(l)) if matches!(l.label.as_str(), "Idle" | "Paused" | "Listening")
+    ) || matches!(
+        ev,
+        Some(BrainEvent::TaskUpdated(t))
+            if matches!(t.state.as_str(), "done" | "stopped" | "failed" | "cancelled")
+    ) {
+        pacer.end_verification();
+    }
 
     if let Some(max_edge) = client.take_pending_inspect() {
         pacer.note_attempt(now);
         if client.capture_inspect(max_edge)? {
-            let done = Instant::now();
-            pacer.note_sent(done, client.last_frame_captured_at());
-            if !pacer.has_action_boundary() {
-                *action_armed_at = None;
+            if !client.last_inspect_was_roi() {
+                let done = Instant::now();
+                pacer.note_sent(done, client.last_frame_captured_at());
+                if !pacer.has_action_boundary() {
+                    *action_armed_at = None;
+                }
+                *last_sample = done;
             }
-            *last_sample = done;
-            return Ok(());
+            return Ok(true);
         }
     }
 
     if flush_now {
         pacer.note_attempt(now);
-        let _ = client.capture_once()?;
+        if !client.capture_once()? {
+            return Ok(false);
+        }
         let done = Instant::now();
         pacer.note_sent(done, client.last_frame_captured_at());
         if !pacer.has_action_boundary() {
             *action_armed_at = None;
         }
         *last_sample = done;
-        return Ok(());
+        return Ok(true);
     }
 
     if now.saturating_duration_since(*last_sample) >= LOCAL_SAMPLE_INTERVAL
         || pacer.next_due_in(now).is_some_and(|d| d.is_zero())
-        || action_armed_at.is_some()
     {
         *last_sample = now;
-        match client.sample_for_pacing()? {
-            SampleResult::Unsupported => {
-                if pacer.next_due_in(now).is_some_and(|d| d.is_zero()) {
-                    pacer.note_attempt(now);
-                    let _ = client.capture_once()?;
-                    let done = Instant::now();
-                    pacer.note_sent(done, client.last_frame_captured_at());
-                }
-            }
+        let mut confirmed_idle = None;
+        let mut sample_changed = false;
+        let send = match client.sample_for_pacing()? {
+            SampleResult::Unsupported => pacer.next_due_in(now).is_some_and(|d| d.is_zero()),
             SampleResult::Sampled {
                 changed, captured_at, ..
             } => {
-                if pacer.on_sample(changed, now, captured_at, false) == PaceDecision::SendNow {
-                    pacer.note_attempt(now);
-                    let _ = client.capture_once()?;
-                    let done = Instant::now();
-                    pacer.note_sent(done, client.last_frame_captured_at());
-                    if !pacer.has_action_boundary() {
-                        *action_armed_at = None;
-                    }
-                }
+                sample_changed = changed;
+                pacer.on_sample(changed, now, captured_at, false) == PaceDecision::SendNow
             }
             SampleResult::Idle { captured_at } => {
-                let confirmed_idle = action_armed_at
+                confirmed_idle = action_armed_at
                     .filter(|&posted| now.saturating_duration_since(posted) >= ACTION_IDLE_CONFIRM)
                     .map(|_| now);
-                if pacer.on_idle(now, confirmed_idle.or(captured_at)) == PaceDecision::SendNow {
-                    pacer.note_attempt(now);
-                    let prev_cap = client.last_frame_captured_at();
-                    let _ = if confirmed_idle.is_some() {
-                        client.capture_idle_confirm()?
-                    } else {
-                        client.capture_once()?
-                    };
-                    let done = Instant::now();
-                    let sent_cap = client.last_frame_captured_at();
-                    pacer.note_sent(done, sent_cap);
-                    if !pacer.has_action_boundary() || (confirmed_idle.is_some() && sent_cap == prev_cap) {
-                        *action_armed_at = None;
-                    }
+                pacer.on_idle(now, confirmed_idle.or(captured_at)) == PaceDecision::SendNow
+            }
+        };
+        if send {
+            pacer.note_attempt(now);
+            let prev_cap = client.last_frame_captured_at();
+            let sent = if confirmed_idle.is_some() {
+                client.capture_idle_confirm()?
+            } else {
+                client.capture_once()?
+            };
+            if sent {
+                let done = Instant::now();
+                let sent_cap = client.last_frame_captured_at();
+                pacer.note_sent_changed(done, sent_cap, sample_changed.then_some(done));
+                if !pacer.has_action_boundary() || (confirmed_idle.is_some() && sent_cap == prev_cap) {
+                    *action_armed_at = None;
                 }
             }
+            return Ok(sent);
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 // ---------------------------------------------------------------------------
@@ -2853,8 +4933,14 @@ fn step_frame_pacer(
 // ---------------------------------------------------------------------------
 
 fn resolve_service(req: &Value, official: bool) -> Result<ResolvedService, String> {
-    let provider = req["provider"].as_str().unwrap_or("raixis").trim();
+    let provider = req["provider"]
+        .as_str()
+        .unwrap_or(if official { "raixis" } else { "" })
+        .trim();
     if provider == "raixis" {
+        if !official {
+            return Err("开源自编译版仅支持自有密钥或本地模型，不提供锐识账号接入。".into());
+        }
         return Ok(ResolvedService {
             provider: "raixis".into(),
             spec: RAIXIS_SEED.into(),
@@ -2888,6 +4974,30 @@ fn resolve_oss_service(provider: &str, req: &Value, service_home: &Path) -> Resu
             provider: "ollama".into(),
             spec: format!("ollama:{model}"),
             base_url,
+            keys: BTreeMap::new(),
+        });
+    }
+
+    if provider == "chatgpt" {
+        let raw_model = req["model"].as_str().unwrap_or("").trim();
+        let spec = if raw_model.is_empty() {
+            "chatgpt:".to_string()
+        } else {
+            format!("chatgpt:{}", validate_model_id("chatgpt", raw_model)?)
+        };
+        return Ok(ResolvedService {
+            provider: "chatgpt".into(),
+            spec,
+            base_url: None,
+            keys: BTreeMap::new(),
+        });
+    }
+
+    if provider == "fake" {
+        return Ok(ResolvedService {
+            provider: "fake".into(),
+            spec: "fake".into(),
+            base_url: None,
             keys: BTreeMap::new(),
         });
     }
@@ -2962,6 +5072,7 @@ fn validate_model_id(provider: &str, raw: &str) -> Result<String, String> {
 
 fn recording_model(req: &Value, official: bool) -> Result<String, String> {
     match req["speech"].as_str() {
+        Some("raixis") if !official => Err("开源自编译版不提供锐识云端语音，请使用本机转写或本机 Whisper。".into()),
         Some("raixis") if req["provider"] == "raixis" => Ok("raixis".into()),
         Some("whisper-local") if !official => Ok("whisper-local".into()),
         Some("local") if !official => resolve_windows_asr_model(req),
@@ -3005,7 +5116,10 @@ fn transcribe_recording(
                 {
                     return Ok(json!({"text": t.text}));
                 }
-                BrainEvent::Error(e) => return Err(friendly_problem(&e.message, &session.provider)),
+                BrainEvent::Error(e) => {
+                    let msg = friendly_problem_with_code(Some(e.code.as_str()), &e.message, &session.provider);
+                    return Err(msg);
+                }
                 _ => {}
             },
             _ => {}
@@ -3098,61 +5212,29 @@ fn validate_base_url(raw: &str) -> Result<String, String> {
 
 impl ResolvedScope {
     fn capture_scope(&self, selected_display: Option<u32>) -> Result<CaptureScope, String> {
-        if let Some((binding, name)) = &self.private {
-            return Ok(CaptureScope::Private {
-                display: 1,
-                binding: *binding,
-                name: name.clone(),
-            });
-        }
         // A Windows HMONITOR is not the one-based display index used by capture.
         let display = selected_display.ok_or("请重新选择共享范围。")?;
         Ok(CaptureScope::FullScreen { display })
     }
 }
 
-fn resolve_scope(req: &Value, mode: Mode) -> Result<ResolvedScope, String> {
+fn resolve_scope(req: &Value) -> Result<ResolvedScope, String> {
     let kind = req["scope"].as_str().unwrap_or("screen");
     let target = req["target"].as_str().unwrap_or("pointer");
-    if kind == "app" {
-        let apps = desktop_enum::apps()?;
-        let found = apps
-            .into_iter()
-            .find(|a| a.key == target)
-            .ok_or_else(|| "所选应用已关闭或重启，请重新选择。".to_string())?;
-        let (pid_s, st_s) = found
-            .key
-            .split_once(',')
-            .ok_or_else(|| "所选应用标识无效，请重新选择。".to_string())?;
-        let expected = TargetBinding {
-            pid: pid_s.parse().map_err(|_| "所选应用标识无效。".to_string())?,
-            start_time: st_s.parse().map_err(|_| "所选应用标识无效。".to_string())?,
-        };
-        let binding = freefall_windows::win::prepare_target(&found.exec, Some(expected), mode == Mode::Background)?;
-        if binding != expected {
-            return Err("所选应用已变化，请重新选择。".into());
-        }
-        return Ok(ResolvedScope {
-            private: Some((binding, found.exec)),
-            description: format!("仅共享应用 {} 的窗口", found.display_name),
-            scope_tag: format!("app:{}", found.key),
-        });
+    if kind != "screen" {
+        return Err("仅支持共享一个屏幕，请重新选择共享范围。".into());
     }
-    if kind == "screen" {
-        let screens = desktop_enum::screens()?;
-        let chosen = if target == "pointer" {
-            screens.iter().find(|s| s.pointer).or_else(|| screens.first())
-        } else {
-            screens.iter().find(|s| s.key == target)
-        }
-        .ok_or_else(|| "请重新选择共享范围。".to_string())?;
-        return Ok(ResolvedScope {
-            private: None,
-            description: format!("{} 上所有可见内容（可跨应用）", chosen.label),
-            scope_tag: format!("screen:{}", chosen.key),
-        });
+    let screens = desktop_enum::screens()?;
+    let chosen = if target == "pointer" {
+        screens.iter().find(|s| s.pointer).or_else(|| screens.first())
+    } else {
+        screens.iter().find(|s| s.key == target)
     }
-    Err("请重新选择共享范围。".into())
+    .ok_or_else(|| "请重新选择共享范围。".to_string())?;
+    Ok(ResolvedScope {
+        description: format!("共享一个屏幕（{}）", chosen.label),
+        scope_tag: format!("screen:{}", chosen.key),
+    })
 }
 
 fn verify_disclosure(created: &SessionCreated, service: &ResolvedService) -> Result<(), String> {
@@ -3407,7 +5489,28 @@ fn clean_memory_text(text: &str, limit: usize) -> String {
     words.join(" ").chars().take(limit).collect()
 }
 
-fn memory_path(home: &Path, provider: &str) -> PathBuf {
+pub(crate) fn is_memory_provider(provider: &str) -> bool {
+    matches!(
+        provider,
+        "raixis"
+            | "ark"
+            | "ollama"
+            | "openai-compatible"
+            | "deepseek"
+            | "bailian"
+            | "openai"
+            | "anthropic"
+            | "gemini"
+            | "openrouter"
+            | "chatgpt"
+    )
+}
+
+fn memory_path(home: &Path) -> PathBuf {
+    home.join(".stardive").join(GLOBAL_MEMORY_FILE)
+}
+
+fn legacy_memory_path(home: &Path, provider: &str) -> PathBuf {
     home.join(".stardive").join(format!("memory-{provider}.bin"))
 }
 
@@ -3445,6 +5548,74 @@ fn memory_entries(value: &Value) -> Result<Vec<String>, String> {
         .collect()
 }
 
+fn append_unique_memory_entries(dst: &mut Vec<String>, entries: Vec<String>) {
+    for item in entries {
+        if dst.len() >= MEMORY_ENTRY_LIMIT {
+            break;
+        }
+        let lower = item.to_lowercase();
+        if !dst.iter().any(|existing| existing.to_lowercase() == lower) {
+            dst.push(item);
+        }
+    }
+}
+
+fn migrate_legacy_memory(home: &Path, provider: &str) -> (Value, bool) {
+    let mut first_obj: Option<serde_json::Map<String, Value>> = None;
+    let mut requested_enabled: Option<bool> = None;
+    let mut any_disabled = false;
+    let mut merged_tasks = Vec::new();
+    let mut merged_prefs = Vec::new();
+    let scan_order = std::iter::once(provider).chain(
+        LEGACY_MEMORY_PROVIDERS
+            .iter()
+            .copied()
+            .filter(|&candidate| candidate != provider),
+    );
+    for candidate in scan_order {
+        let legacy = legacy_memory_path(home, candidate);
+        let Ok(Some(bytes)) = storage::read(&legacy) else {
+            continue;
+        };
+        let legacy_tag = format!("stardive-memory-{candidate}-v1\0");
+        let Ok(val) = decode_memory(&bytes, &legacy_tag) else {
+            continue;
+        };
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+        let Some(enabled) = val["enabled"].as_bool() else {
+            continue;
+        };
+        let Ok(tasks) = memory_entries(&val["tasks"]) else {
+            continue;
+        };
+        let Ok(prefs) = memory_entries(&val["preferences"]) else {
+            continue;
+        };
+        if first_obj.is_none() {
+            first_obj = Some(obj.clone());
+        }
+        if candidate == provider {
+            requested_enabled = Some(enabled);
+        }
+        if !enabled {
+            any_disabled = true;
+        }
+        append_unique_memory_entries(&mut merged_tasks, tasks);
+        append_unique_memory_entries(&mut merged_prefs, prefs);
+    }
+    if let Some(mut base) = first_obj {
+        let enabled = requested_enabled.unwrap_or(!any_disabled);
+        base.insert("enabled".into(), json!(enabled));
+        base.insert("tasks".into(), json!(merged_tasks));
+        base.insert("preferences".into(), json!(merged_prefs));
+        (Value::Object(base), true)
+    } else {
+        (json!({"enabled": true, "tasks": [], "preferences": []}), false)
+    }
+}
+
 fn load_dpapi_memory(home: &Path, provider: &str) -> Result<LocalMemory, String> {
     memory_transaction(home, provider, None).map(|(mem, _)| mem)
 }
@@ -3453,15 +5624,17 @@ fn record_memory(home: &Path, provider: &str, text: &str) -> Result<Option<Local
     memory_transaction(home, provider, Some(text)).map(|(mem, changed)| changed.then_some(mem))
 }
 
-// Use the same provider-scoped encrypted delta, privacy epoch and committed
-// retry id as windows_memory.py. Never replay an old snapshot over settings.
+// Use the same global encrypted delta, privacy epoch and committed retry id
+// as windows_memory.py. Never replay an old snapshot over settings.
 fn memory_transaction(home: &Path, provider: &str, text: Option<&str>) -> Result<(LocalMemory, bool), String> {
-    let path = memory_path(home, provider);
+    if !is_memory_provider(provider) {
+        return Err("不支持的记忆服务类型".into());
+    }
+    let path = memory_path(home);
     let (_guard, raw) = storage::lock(&path).map_err(|_| "无法锁定本机记忆")?;
-    let tag = format!("stardive-memory-{provider}-v1\0");
-    let mut data = match &raw {
-        None => json!({"enabled":true,"tasks":[],"preferences":[]}),
-        Some(bytes) => decode_memory(bytes, &tag)?,
+    let (mut data, migrated) = match &raw {
+        None => migrate_legacy_memory(home, provider),
+        Some(bytes) => (decode_memory(bytes, GLOBAL_MEMORY_TAG)?, false),
     };
     let mut mem = LocalMemory {
         enabled: data["enabled"].as_bool().ok_or("记忆开关异常")?,
@@ -3469,16 +5642,18 @@ fn memory_transaction(home: &Path, provider: &str, text: Option<&str>) -> Result
         preferences: memory_entries(&data["preferences"])?,
     };
     if !mem.enabled {
+        if migrated && let Ok(encrypted) = encode_memory(&data, GLOBAL_MEMORY_TAG) {
+            let _ = storage::replace(&path, &encrypted, raw.as_deref());
+        }
         return Ok((mem, false));
     }
     let pending = path.with_extension("pending.bin");
-    let retry_tag = format!("stardive-memory-{provider}-pending-v1\0");
     let previous = storage::read(&pending).map_err(|_| "无法读取暂存记忆")?;
     let mut retry_tasks = Vec::new();
     let mut retry_prefs = Vec::new();
     let mut replay = false;
     if let Some(bytes) = &previous {
-        let delta = decode_memory(bytes, &retry_tag)?;
+        let delta = decode_memory(bytes, GLOBAL_MEMORY_PENDING_TAG)?;
         let id = delta["id"].as_str().ok_or("暂存记忆标记异常")?;
         if delta["epoch"] == data["_storageEpoch"] && data["_appliedRetry"] != id {
             retry_tasks = memory_entries(&delta["tasks"])?;
@@ -3497,19 +5672,25 @@ fn memory_transaction(home: &Path, provider: &str, text: Option<&str>) -> Result
     if added || replay {
         data["tasks"] = json!(mem.tasks);
         data["preferences"] = json!(mem.preferences);
-        let encrypted = encode_memory(&data, &tag)?;
+        let encrypted = encode_memory(&data, GLOBAL_MEMORY_TAG)?;
         if storage::replace(&path, &encrypted, raw.as_deref()).is_err() {
             if added {
                 push_recent(&mut retry_tasks, mem.tasks[0].clone());
                 let id = windows::core::GUID::new().map_err(|_| "无法生成暂存编号")?;
-                let delta = json!({"id":format!("{id:?}"),"tasks":retry_tasks,
-                    "preferences":retry_prefs,"epoch":data["_storageEpoch"]});
-                let bytes = encode_memory(&delta, &retry_tag)?;
+                let delta = json!({
+                    "id": format!("{id:?}"),
+                    "tasks": retry_tasks,
+                    "preferences": retry_prefs,
+                    "epoch": data["_storageEpoch"],
+                });
+                let bytes = encode_memory(&delta, GLOBAL_MEMORY_PENDING_TAG)?;
                 storage::replace(&pending, &bytes, previous.as_deref())
                     .map_err(|_| "本机记忆未保存，请检查存储权限。")?;
             }
             return Err("本机记忆已加密暂存，恢复访问后将重试。".into());
         }
+    } else if migrated && let Ok(encrypted) = encode_memory(&data, GLOBAL_MEMORY_TAG) {
+        let _ = storage::replace(&path, &encrypted, raw.as_deref());
     }
     if previous.is_some() && storage::read(&pending).is_ok_and(|current| current == previous) {
         let _ = fs::remove_file(pending);
@@ -3536,26 +5717,68 @@ fn wait_for_island(rx: &mpsc::Receiver<bool>, deadline: Instant, run: &RunInterr
     false
 }
 
+const CONFIRM_UNAVAILABLE_NOTICE: &str = "当前无法通过语音确认，这一步没有执行。请在原应用中手动完成。";
+
+/// Dialogue Consent (macOS parity): the UI may only decline (`approved == false`).
+pub(crate) fn accept_ui_confirm_decision(approved: bool) -> bool {
+    !approved
+}
+
+/// Mirror macOS `ClientSession.confirm`: voice confirmation is only available when
+/// the Brain explicitly authorized voice on the request AND the live microphone is open.
+pub(crate) fn can_hear_voice_confirm(request_voice: Option<bool>, mic_live_and_unmuted: bool) -> bool {
+    request_voice == Some(true) && mic_live_and_unmuted
+}
+
+fn summary_mentions_delete(summary: &str) -> bool {
+    let lower = summary.to_ascii_lowercase();
+    ["删除", "删掉", "废纸篓", "回收站", "delete", "trash"]
+        .iter()
+        .any(|kw| lower.contains(kw))
+}
+
+fn summary_mentions_payment(summary: &str) -> bool {
+    let lower = summary.to_ascii_lowercase();
+    ["支付", "付款", "pay"].iter().any(|kw| lower.contains(kw))
+}
+
+/// Mirror macOS `ClientSession.agrees(_:with:)` + explicit spoken declines,
+/// verifying exact post-settle non-zero audio packet membership (`consume_audio`).
 fn spoken_decision(
     tr: &freefall_client_core::protocol::brain::LiveTranscript,
     id: &str,
-    floor: u32,
-    latest: u32,
+    summary: &str,
+    mut consume_audio: impl FnMut(u32, bool) -> bool,
 ) -> Option<bool> {
-    if tr.role != Speaker::User
-        || tr.is_final != Some(true)
-        || tr.confirm_id.as_deref() != Some(id)
-        || !tr.audio_seq.is_some_and(|seq| seq > floor && seq <= latest)
-    {
+    if tr.role != Speaker::User || tr.is_final != Some(true) || tr.confirm_id.as_deref() != Some(id) {
         return None;
     }
-    match tr.text.as_str() {
-        "确认" | "允许本次" | "allow once" => Some(true),
-        "取消" | "拒绝" => Some(false),
-        _ => None,
-    }
+    let phrase = tr.text.trim().to_ascii_lowercase();
+    let decision = match phrase.as_str() {
+        "允许本次" | "同意" | "确认" | "确定" | "可以" | "确定执行" | "确认执行" | "继续吧" | "allow once" | "yes"
+        | "confirm" | "go ahead" => true,
+        "删掉吧" | "删除吧" | "确认删除" | "确定删除" | "确定，删掉吧" | "确定,删掉吧" | "确定删掉吧" | "delete it" =>
+        {
+            if !summary_mentions_delete(summary) {
+                return None;
+            }
+            true
+        }
+        "确认支付" | "确定支付" | "支付吧" | "付款吧" | "pay now" => {
+            if !summary_mentions_payment(summary) {
+                return None;
+            }
+            true
+        }
+        "取消" | "拒绝" | "cancel" | "decline" => false,
+        _ => return None,
+    };
+    tr.audio_seq
+        .is_some_and(|seq| consume_audio(seq, decision))
+        .then_some(decision)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn begin_island_confirm(
     app: &AppHandle,
     client: &mut Client<PrioritizedWsTransport>,
@@ -3564,6 +5787,9 @@ fn begin_island_confirm(
     scope_note: &str,
     request: &freefall_client_core::protocol::ConfirmRequest,
     limit: Duration,
+    can_hear_decision: bool,
+    live_stream: Option<&str>,
+    mut trace: Option<&mut TaskTrace>,
 ) {
     let Some(run) = client.final_gate().run() else { return };
     if run.stopped() {
@@ -3573,13 +5799,55 @@ fn begin_island_confirm(
     if pending.as_ref().is_some_and(|c| c.wire_id == request.confirm_id) {
         return; // A duplicate cannot extend the original deadline.
     }
-    fail_closed_confirm(app, client, pending);
+    fail_closed_confirm(app, client, pending, trace.as_deref_mut());
     let local = request.confirm_id.starts_with("local-");
     if local && !client.review_active(&request.confirm_id) {
+        if let Some(tr) = trace {
+            tr.push_approval(&request.summary, false);
+        }
         let _ = client.send_confirm_reply(&request.confirm_id, false);
         return;
     }
-    let Some(card) = Card::new(&request.confirm_id, request.countdown_s, limit, now) else {
+    if !can_hear_voice_confirm(request.voice, can_hear_decision) {
+        // Dialogue Consent fail-closed (1:1 with macOS ClientSession.swift):
+        // no trusted live microphone can answer this request, and there are no click buttons.
+        freefall_windows::win::monitor::set_confirm_window(0);
+        if let Some(tr) = trace {
+            tr.push_approval(&request.summary, false);
+        }
+        let _ = client.send_confirm_reply(&request.confirm_id, false);
+        if let Some(stream_id) = live_stream {
+            let _ = app.emit_to(
+                "island",
+                "live",
+                json!({
+                    "stream": stream_id,
+                    "kind": "transcript",
+                    "role": "agent",
+                    "final": true,
+                    "text": CONFIRM_UNAVAILABLE_NOTICE,
+                }),
+            );
+        } else {
+            let mut payload = json!({
+                "journalId": journal_id,
+                "event": "answer",
+                "text": CONFIRM_UNAVAILABLE_NOTICE,
+            });
+            if journal_id.is_null() {
+                payload["idleUi"] = json!(true);
+            }
+            let _ = app.emit("progress", payload);
+        }
+        return;
+    }
+    let interrupt_ts = client.final_gate().last_interrupt_ts();
+    let Some(mut card) = Card::new(&request.confirm_id, request.countdown_s, limit, now)
+        .map(|c| c.with_summary(&request.summary).with_interrupt_ts(interrupt_ts))
+    else {
+        if let Some(tr) = trace {
+            tr.push_approval(&request.summary, false);
+        }
         let _ = client.send_confirm_reply(&request.confirm_id, false);
         return;
     };
@@ -3594,19 +5862,16 @@ fn begin_island_confirm(
             let visible = Instant::now() < deadline
                 && !ui_run.stopped()
                 && app_ui.get_webview_window("island").is_some_and(|win| {
-                    use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
-                    crate::island::set_no_activate(&win, true);
-                    let Ok(hwnd) = win.hwnd() else { return false };
-                    // SAFETY: the owned island is shown without activating it.
-                    unsafe {
-                        let _ = ShowWindow(windows::Win32::Foundation::HWND(hwnd.0 as _), SW_SHOWNOACTIVATE);
-                    }
-                    win.is_visible().unwrap_or(false)
+                    crate::wake_island_no_activate(&app_ui, true);
+                    crate::island::is_hwnd_visible(&win)
                 });
             let _ = tx.send(visible);
         })
         .is_ok()
         && wait_for_island(&rx, deadline, &run);
+    if shown {
+        card.arm_settle(Instant::now());
+    }
     let remaining = card.deadline.saturating_duration_since(Instant::now()).as_millis();
     let expires = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -3636,18 +5901,16 @@ fn begin_island_confirm(
             .is_err()
     {
         freefall_windows::win::monitor::set_confirm_window(0);
+        if let Some(tr) = trace {
+            tr.push_approval(&card.summary, false);
+        }
         let _ = client.send_confirm_reply(&card.wire_id, false);
         return;
     }
     *pending = Some(card);
     if run.stopped() {
-        fail_closed_confirm(app, client, pending);
-        return;
+        fail_closed_confirm(app, client, pending, trace);
     }
-    let _ = app.emit(
-        "progress",
-        json!({"journalId": journal_id, "event": "status", "text": "等待操作确认 · 请核对目标"}),
-    );
 }
 
 fn poll_confirmation(
@@ -3655,38 +5918,50 @@ fn poll_confirmation(
     client: &mut Client<PrioritizedWsTransport>,
     pending: &mut Option<Card>,
     decision: Option<(String, bool)>,
+    trace: Option<&mut TaskTrace>,
 ) -> Result<(), String> {
     let Some(card) = pending.as_ref() else {
         return Ok(());
     };
     let visible = app
         .get_webview_window("island")
-        .is_some_and(|w| w.is_visible().unwrap_or(false));
+        .is_some_and(|w| crate::island::is_hwnd_visible(&w));
     let cancelled = !visible
         || (card.wire_id.starts_with("local-") && !client.review_active(&card.wire_id))
         || client.stopped()
-        || client.interrupted();
+        || client.final_gate().last_interrupt_ts() > card.interrupt_ts;
     let answer = decision.as_ref().map(|(id, ok)| (id.as_str(), *ok));
     let now = Instant::now();
     if let Some((card, approved)) = Card::decide(pending, answer, now, cancelled) {
-        dismiss_card(app, &card, now >= card.deadline);
+        if let Some(tr) = trace {
+            tr.push_approval(&card.summary, approved);
+        }
+        dismiss_card(app, &card, now >= card.deadline, approved);
         client.send_confirm_reply(&card.wire_id, approved)?;
     }
     Ok(())
 }
 
-fn dismiss_card(app: &AppHandle, card: &Card, expired: bool) {
+fn dismiss_card(app: &AppHandle, card: &Card, expired: bool, approved: bool) {
     freefall_windows::win::monitor::set_confirm_window(0);
     let _ = app.emit_to(
         "island",
         "confirm_dismiss",
-        json!({"confirmId": card.id, "expired": expired}),
+        json!({"confirmId": card.id, "expired": expired, "approved": approved}),
     );
 }
 
-fn fail_closed_confirm(app: &AppHandle, client: &mut Client<PrioritizedWsTransport>, pending: &mut Option<Card>) {
+fn fail_closed_confirm(
+    app: &AppHandle,
+    client: &mut Client<PrioritizedWsTransport>,
+    pending: &mut Option<Card>,
+    trace: Option<&mut TaskTrace>,
+) {
     if let Some(card) = pending.take() {
-        dismiss_card(app, &card, false);
+        if let Some(tr) = trace {
+            tr.push_approval(&card.summary, false);
+        }
+        dismiss_card(app, &card, false, false);
         let _ = client.send_confirm_reply(&card.wire_id, false);
     }
 }
@@ -3697,6 +5972,7 @@ fn record_task_history(
     status: &str,
     result: &str,
     started: SystemTime,
+    trace: Option<&TaskTrace>,
 ) -> Result<(), String> {
     let title = req["text"].as_str().unwrap_or("").trim();
     if title.is_empty() {
@@ -3704,18 +5980,57 @@ fn record_task_history(
     }
     let started_ms = started.duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
     let duration_ms = started.elapsed().unwrap_or_default().as_millis() as u64;
+    persist_task_history_entry(
+        service_home,
+        title,
+        req["mode"].as_str().unwrap_or("drive"),
+        req["provider"].as_str().unwrap_or("raixis"),
+        req["label"].as_str().or_else(|| req["scope"].as_str()).unwrap_or(""),
+        status,
+        result,
+        started_ms,
+        duration_ms,
+        trace,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_task_history_entry(
+    service_home: &Path,
+    title: &str,
+    mode: &str,
+    provider: &str,
+    scope: &str,
+    status: &str,
+    result: &str,
+    started_ms: u64,
+    duration_ms: u64,
+    trace: Option<&TaskTrace>,
+) -> Result<(), String> {
+    let clean_title = redact_history_text(title, 200);
+    if clean_title.is_empty() {
+        return Ok(());
+    }
     let id = format!("{:?}", windows::core::GUID::new().map_err(|_| "无法生成任务记录编号")?);
-    let entry = json!({
+    let mut entry = json!({
         "id": id,
-        "title": title.chars().take(200).collect::<String>(),
+        "title": clean_title,
         "status": status,
-        "mode": req["mode"].as_str().unwrap_or("drive"),
-        "provider": req["provider"].as_str().unwrap_or("raixis"),
-        "scope": req["label"].as_str().or_else(|| req["scope"].as_str()).unwrap_or(""),
-        "result": result.chars().take(600).collect::<String>(),
+        "mode": mode,
+        "provider": provider,
+        "scope": scope,
+        "result": redact_history_text(result, 600),
         "startedAt": started_ms,
         "durationMs": duration_ms,
     });
+    if let Some(tr) = trace {
+        if !tr.steps.is_empty() {
+            entry["steps"] = json!(tr.steps);
+        }
+        if !tr.approvals.is_empty() {
+            entry["approvals"] = json!(tr.approvals);
+        }
+    }
     let dir = service_home.join(".stardive");
     if append_history(&dir, &entry).is_err() {
         let files = pending_history(&dir).map_err(|_| "无法读取暂存目录")?;
@@ -3808,6 +6123,23 @@ fn append_history(dir: &Path, entry: &Value) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Matches macOS AppState.swift:4047-4058: strip legacy clickable authorization
+/// choices `["允许本次", "取消"]` and the companion button hint so Dialogue Consent
+/// remains strictly voice-driven without clickable approval buttons.
+fn strip_legacy_confirmation(text: &str, question: bool, options: Vec<String>) -> (String, Vec<String>) {
+    let legacy = question && options.len() == 2 && options[0] == "允许本次" && options[1] == "取消";
+    let mut cleaned = text.trim().to_string();
+    const LEGACY_HINT: &str = "可直接说「允许」或点击下方按钮确认。";
+    if legacy && let Some(prefix) = cleaned.strip_suffix(LEGACY_HINT) {
+        cleaned = prefix.trim().to_string();
+    }
+    if legacy {
+        (cleaned, Vec::new())
+    } else {
+        (cleaned, options)
+    }
+}
+
 fn clean_options(raw: Option<&[String]>) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -3837,31 +6169,126 @@ fn label_cn(label: &str) -> String {
     }
 }
 
+fn auth_problem_for_provider(provider: &str) -> String {
+    if provider == "raixis" {
+        "锐识账号未登录或登录已过期，请重新登录锐识账号。".into()
+    } else {
+        "模型服务鉴权失败（401），请在「模型与语音」核对 API Key。".into()
+    }
+}
+
 fn friendly_problem(message: &str, provider: &str) -> String {
+    friendly_problem_with_code(None, message, provider)
+}
+
+fn friendly_problem_with_code(code: Option<&str>, message: &str, provider: &str) -> String {
     let trimmed = message.trim();
-    if provider == "ollama" {
+    let norm_code = code.map(str::trim);
+    let has_cjk = contains_cjk(trimmed);
+    if trimmed.is_empty() || !has_cjk {
+        if norm_code == Some("auth_expired") {
+            return auth_problem_for_provider(provider);
+        }
+        if norm_code == Some("insufficient_credits") {
+            return "请检查账号积分或余额。".into();
+        }
+    }
+    if trimmed.is_empty() {
+        return "模型请求未完成，请检查网络和服务状态。".into();
+    }
+    if provider == "ollama" && is_ollama_unreachable(trimmed) {
         return "请检查 Ollama 服务是否已启动、接口地址是否正确，以及所选模型是否支持看图。".into();
     }
-    if trimmed.contains("401") {
-        return if provider == "raixis" {
-            "请重新验证锐识登录状态。".into()
-        } else {
-            "模型服务鉴权失败（401），请在「模型与语音」核对 API Key。".into()
-        };
+    if !has_cjk && has_structured_auth_code(trimmed) {
+        return auth_problem_for_provider(provider);
     }
-    if trimmed.contains("402") || trimmed.contains("积分") {
+    if !has_cjk && has_structured_credit_code(trimmed) {
         return "请检查账号积分或余额。".into();
     }
-    if !trimmed.is_empty() && trimmed.chars().count() <= 160 {
-        trimmed.to_string()
+    let scrubbed = redact_problem_secrets(trimmed);
+    let char_count = scrubbed.chars().count();
+    if char_count <= MAX_PROBLEM_CHARS {
+        scrubbed
     } else {
-        "模型请求未完成，请检查网络和服务状态。".into()
+        let mut out: String = scrubbed.chars().take(MAX_PROBLEM_CHARS - 1).collect();
+        out.push('…');
+        out
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_sync_matches_global_memory_providers_and_protects_raixis_fastbrain_sqlite() {
+        let resident = Some("ollama");
+        assert!(memory_sync_matches("ollama", resident));
+        assert!(memory_sync_matches(" ollama ", resident));
+        assert!(memory_sync_matches("chatgpt", resident));
+        assert!(memory_sync_matches("raixis", resident));
+        assert!(memory_sync_matches("openai-compatible", resident));
+        assert!(!memory_sync_matches("fake", resident));
+        assert!(!memory_sync_matches("ollama", Some("fake")));
+        assert!(!memory_sync_matches("ollama", None));
+        assert!(!memory_sync_matches("chatgpt", None));
+
+        assert!(uses_managed_fastbrain_db("raixis"));
+        assert!(uses_managed_fastbrain_db(" raixis "));
+        assert!(!uses_managed_fastbrain_db("chatgpt"));
+        assert!(!uses_managed_fastbrain_db("ollama"));
+        assert!(!uses_managed_fastbrain_db("qwen"));
+
+        // Deferred fast-brain SQLite clear flag is armed when requested provider is raixis
+        // and the resident session does not manage fastbrain SQLite (or no session is resident).
+        assert!(should_mark_deferred_fastbrain_clear("raixis", Some("ark"), Some(true)));
+        assert!(should_mark_deferred_fastbrain_clear("raixis", None, Some(true)));
+        assert!(!should_mark_deferred_fastbrain_clear(
+            "raixis",
+            Some("raixis"),
+            Some(true)
+        ));
+        assert!(!should_mark_deferred_fastbrain_clear("ark", Some("ollama"), Some(true)));
+        assert!(!should_mark_deferred_fastbrain_clear("raixis", Some("ark"), None));
+
+        // Raixis resident explicit clear sets clear=Some(true) and arms on-disk SQLite purge flag.
+        let (purge_raixis, frames_raixis) = memory_set_frames_for_sync("raixis", "", Some(true), Some(true));
+        assert!(purge_raixis);
+        assert_eq!(frames_raixis, vec![(String::new(), Some(true), Some(true))]);
+
+        // Non-raixis resident explicit clear revokes RAM layers without `clear: true` so `raixis`'s
+        // shared `stardive-memory.sqlite` is never wiped by a non-raixis Brain.
+        let (purge_on, frames_on) = memory_set_frames_for_sync("chatgpt", "", Some(true), Some(true));
+        assert!(!purge_on);
+        assert_eq!(
+            frames_on,
+            vec![(String::new(), Some(false), None), (String::new(), Some(true), None)]
+        );
+
+        let (purge_off, frames_off) = memory_set_frames_for_sync("chatgpt", "", Some(false), Some(true));
+        assert!(!purge_off);
+        assert_eq!(frames_off, vec![(String::new(), Some(false), None)]);
+
+        // Normal global update sends a single non-clear frame to any warm memory-provider session.
+        let (purge_upd, frames_upd) = memory_set_frames_for_sync("ollama", "pref", Some(true), None);
+        assert!(!purge_upd);
+        assert_eq!(frames_upd, vec![("pref".to_owned(), Some(true), None)]);
+    }
+
+    #[test]
+    fn strip_legacy_confirmation_removes_allow_cancel_choices_and_hint() {
+        let (text, opts) = strip_legacy_confirmation(
+            "准备删除 test.txt。确定要继续吗？\n可直接说「允许」或点击下方按钮确认。",
+            true,
+            vec!["允许本次".into(), "取消".into()],
+        );
+        assert_eq!(text, "准备删除 test.txt。确定要继续吗？");
+        assert!(opts.is_empty());
+
+        let (q_text, q_opts) = strip_legacy_confirmation("你想查看哪一天？", true, vec!["今天".into(), "明天".into()]);
+        assert_eq!(q_text, "你想查看哪一天？");
+        assert_eq!(q_opts, vec!["今天", "明天"]);
+    }
 
     fn fake_run() -> (Arc<Run>, mpsc::Receiver<Instant>) {
         let (wake, rx) = mpsc::channel();
@@ -3871,6 +6298,7 @@ mod tests {
                 input: InputRun::default(),
                 monitor: Mutex::new(None),
                 sender: Mutex::new(None),
+                stop_reason: Mutex::new(None),
                 wake,
                 is_idle_ui: false,
             }),
@@ -3927,6 +6355,7 @@ mod tests {
             shutdown_flag: Default::default(),
             active: Active::default(),
             active_cleared: Arc::new(Condvar::new()),
+            live_idle: Default::default(),
             live_audio: Default::default(),
             voice_player: Arc::new(NativeVoicePlayer::new()),
             voice_enabled: Default::default(),
@@ -4026,7 +6455,7 @@ mod tests {
     #[test]
     fn idle_session_never_dispatches_late_desktop_commands() {
         use freefall_client_core::transport::{Transport, mem_pair};
-        let (backends, _) = freefall_client_core::fakes::backends(None);
+        let (backends, _) = freefall_client_core::fakes::backends();
         let (end, mut peer) = mem_pair();
         let mut client = Client::new(ClientConfig::new("stardive-windows/0.1"), end, backends);
         peer.send_text(r#"{"type":"computer.commands","data":{"cmds":[{"cmd_id":"stale","line":"say 1","mode":"drive","frame_seq":1}]}}"#.into())
@@ -4050,9 +6479,11 @@ mod tests {
         let bridge = LiveAudioBridge {
             run: RunInterrupt::default(),
             stream_id: "current".into(),
-            sender: transport.sender(),
+            can_play: false,
+            sender: Mutex::new(transport.sender()),
             started: Instant::now(),
             seq: AtomicU32::new(0),
+            decision_audio: Mutex::new(None),
             active: AtomicBool::new(true),
             error_tx: mpsc::sync_channel(1).0,
         };
@@ -4064,7 +6495,6 @@ mod tests {
     #[test]
     fn full_screen_requires_the_display_pinned_by_capture() {
         let scope = ResolvedScope {
-            private: None,
             description: String::new(),
             scope_tag: "screen:65539,-1280,0,0,720".into(),
         };
@@ -4073,6 +6503,81 @@ mod tests {
             Ok(CaptureScope::FullScreen { display: 2 })
         ));
         assert!(scope.capture_scope(None).is_err());
+    }
+
+    #[test]
+    fn resolve_scope_rejects_app_scope() {
+        let err = resolve_scope(&json!({"scope": "app", "target": "123,456"})).err();
+        assert!(err.is_some(), "single-app scope must be rejected");
+        assert!(err.unwrap().contains("共享一个屏幕"));
+    }
+
+    #[test]
+    fn voice_turn_populates_per_mic_uid_and_stays_reusable_for_typed_tasks() {
+        let mic_uid = "a".repeat(64);
+        let mut fp_voice = BrainFingerprint::new("ollama:qwen3-vl:4b", false);
+        populate_turn_mic_env(
+            &mut fp_voice,
+            &json!({"op": "voice", "micProfile": mic_uid, "speaker": "saved"}),
+        )
+        .unwrap();
+        assert_eq!(
+            fp_voice.extra_env.get("STARDIVE_WINDOWS_MIC").map(String::as_str),
+            Some(mic_uid.as_str())
+        );
+        assert!(!fp_voice.extra_env.contains_key("STARDIVE_SPEAKER"));
+
+        let fp_task = BrainFingerprint::new("ollama:qwen3-vl:4b", false);
+        assert!(
+            fp_voice.can_serve(&fp_task),
+            "resident Brain started for single-shot voice must be reusable by follow-up typed task"
+        );
+    }
+
+    #[test]
+    fn task_token_limit_normalizes_allowlist_and_restarts_brain_when_changed() {
+        assert_eq!(normalized_task_token_limit(None), None);
+        assert_eq!(normalized_task_token_limit(Some(&Value::Null)), None);
+        assert_eq!(normalized_task_token_limit(Some(&json!(0))), Some(0));
+        assert_eq!(normalized_task_token_limit(Some(&json!(1_000_000))), Some(1_000_000));
+        assert_eq!(normalized_task_token_limit(Some(&json!(2_000_000))), Some(2_000_000));
+        assert_eq!(normalized_task_token_limit(Some(&json!(5_000_000))), Some(5_000_000));
+        assert_eq!(normalized_task_token_limit(Some(&json!(-99))), Some(0));
+        assert_eq!(normalized_task_token_limit(Some(&json!(250_000))), Some(0));
+        assert_eq!(normalized_task_token_limit(Some(&json!("1000000"))), Some(0));
+
+        let mut fp_live_default = BrainFingerprint::new(RAIXIS_SEED, true);
+        populate_turn_mic_env(
+            &mut fp_live_default,
+            &json!({"op": "live", "micProfile": "default", "speaker": "off"}),
+        )
+        .unwrap();
+        populate_task_token_limit_env(&mut fp_live_default, &json!({"taskTokenLimit": 0}));
+        assert_eq!(
+            fp_live_default
+                .extra_env
+                .get("FREEFALL_LIVE_MAX_TOKENS")
+                .map(String::as_str),
+            Some("0")
+        );
+
+        // Matching typed task reuses the warm live Brain.
+        let mut fp_task_default = BrainFingerprint::new(RAIXIS_SEED, true);
+        populate_task_token_limit_env(&mut fp_task_default, &json!({"taskTokenLimit": 0}));
+        assert!(fp_live_default.can_serve(&fp_task_default));
+
+        // Changing the configured limit invalidates the Brain fingerprint so the resident
+        // Python Brain restarts cleanly with the updated FREEFALL_LIVE_MAX_TOKENS value.
+        let mut fp_task_capped = BrainFingerprint::new(RAIXIS_SEED, true);
+        populate_task_token_limit_env(&mut fp_task_capped, &json!({"taskTokenLimit": 2_000_000}));
+        assert_eq!(
+            fp_task_capped
+                .extra_env
+                .get("FREEFALL_LIVE_MAX_TOKENS")
+                .map(String::as_str),
+            Some("2000000")
+        );
+        assert!(!fp_live_default.can_serve(&fp_task_capped));
     }
 
     #[test]
@@ -4109,9 +6614,11 @@ mod tests {
         let bridge = LiveAudioBridge {
             run: RunInterrupt::default(),
             stream_id: "current".into(),
-            sender: transport.sender(),
+            can_play: false,
+            sender: Mutex::new(transport.sender()),
             started: Instant::now(),
             seq: AtomicU32::new(0),
+            decision_audio: Mutex::new(None),
             active: AtomicBool::new(false),
             error_tx,
         };
@@ -4142,6 +6649,17 @@ mod tests {
         assert!(err.contains("不支持连续语音"), "unexpected error: {err}");
         assert!(validate_live_speech_mode("whisper-local").is_err());
         assert!(validate_live_speech_mode("").is_err());
+    }
+
+    #[test]
+    fn live_and_text_fingerprints_reuse_resident_brain_without_stale_mic() {
+        assert_eq!(resolve_live_mic_uid(None).unwrap(), "default");
+        let mic_hash = "a".repeat(64);
+        assert_eq!(resolve_live_mic_uid(Some(&mic_hash)).unwrap(), mic_hash);
+        // Switching back to omitted micProfile on a live turn must resolve strictly to "default".
+        assert_eq!(resolve_live_mic_uid(None).unwrap(), "default");
+        assert_eq!(resolve_live_mic_uid(Some("")).unwrap(), "default");
+        assert!(resolve_live_mic_uid(Some("bad-mic")).is_err());
     }
 
     #[test]
@@ -4204,6 +6722,7 @@ mod tests {
         let req_raixis = json!({"provider": "raixis"});
         let resolved = resolve_service(&req_raixis, true).unwrap();
         assert_eq!(resolved.spec, RAIXIS_SEED);
+        assert!(resolve_service(&req_raixis, false).is_err());
         assert!(resolved.base_url.is_none());
         assert!(resolved.keys.is_empty());
 
@@ -4217,6 +6736,31 @@ mod tests {
         .unwrap();
         assert_eq!(ollama.spec, "ollama:qwen3-vl:4b-instruct");
         assert_eq!(ollama.base_url.as_deref(), Some("http://127.0.0.1:11434/v1"));
+        let chatgpt = resolve_oss_service("chatgpt", &json!({}), &temp).unwrap();
+        assert_eq!(chatgpt.spec, "chatgpt:");
+        assert!(chatgpt.keys.is_empty());
+        let chatgpt_custom = resolve_oss_service("chatgpt", &json!({"model": "gpt-5.4"}), &temp).unwrap();
+        assert_eq!(chatgpt_custom.spec, "chatgpt:gpt-5.4");
+        let fake = resolve_oss_service("fake", &json!({}), &temp).unwrap();
+        assert_eq!(fake.spec, "fake");
+        assert!(fake.keys.is_empty());
+        for provider in [
+            "raixis",
+            "ark",
+            "ollama",
+            "openai-compatible",
+            "deepseek",
+            "bailian",
+            "openai",
+            "anthropic",
+            "gemini",
+            "openrouter",
+            "chatgpt",
+        ] {
+            assert!(is_memory_provider(provider), "expected memory support for {provider}");
+        }
+        assert!(!is_memory_provider("fake"));
+        assert!(!is_memory_provider("../escape"));
         assert!(validate_base_url("http://example.com/v1").is_err());
         assert!(validate_base_url("https://example.com/v1").is_ok());
         let _ = fs::remove_dir_all(&temp);
@@ -4224,7 +6768,7 @@ mod tests {
 
     #[test]
     fn dpapi_round_trip_and_memory_formatting_match_python_contract() {
-        let sample = b"stardive-memory-ark-v1\0{\"enabled\":true}";
+        let sample = b"stardive-memory-global-v1\0{\"enabled\":true}";
         let protected = dpapi_protect(sample).unwrap();
         assert_ne!(protected.as_slice(), sample);
         let restored = dpapi_unprotect(&protected).unwrap();
@@ -4270,7 +6814,7 @@ mod tests {
             assert!(status.success());
         };
         record_memory(&home, "ark", "native").unwrap();
-        let path = memory_path(&home, "ark");
+        let path = memory_path(&home);
         let guard = storage::lock(&path).unwrap();
         run(r#"
 import sys
@@ -4299,7 +6843,7 @@ store.update(dict(action="add", text="python"))
         assert_eq!(saved.tasks, ["next", "native"]);
         assert_eq!(saved.preferences, ["python"]);
         let old = fs::read(&path).unwrap();
-        let tag = "stardive-memory-ark-v1\0";
+        let tag = GLOBAL_MEMORY_TAG;
         let mut data = decode_memory(&old, tag).unwrap();
         data["future"] = json!({"keep": [1, "ok"]});
         storage::replace(&path, &encode_memory(&data, tag).unwrap(), Some(&old)).unwrap();
@@ -4373,14 +6917,14 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
         fs::create_dir(&home).unwrap();
         let dir = home.join(".stardive");
         record_memory(&home, "ark", "first").unwrap();
-        let path = memory_path(&home, "ark");
+        let path = memory_path(&home);
         let old = fs::read(&path).unwrap();
         let hold = fs::File::options().read(true).share_mode(1).open(&path).unwrap();
         assert!(record_memory(&home, "ark", "second").is_err());
         assert_eq!(fs::read(&path).unwrap(), old);
         drop(hold);
         assert_eq!(load_dpapi_memory(&home, "ark").unwrap().tasks, ["second", "first"]);
-        let corrupt = dpapi_protect(b"stardive-memory-ark-v1\0{}").unwrap();
+        let corrupt = dpapi_protect(b"stardive-memory-global-v1\0{}").unwrap();
         fs::write(&path, &corrupt).unwrap();
         assert!(record_memory(&home, "ark", "third").is_err());
         assert_eq!(fs::read(&path).unwrap(), corrupt);
@@ -4391,7 +6935,7 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
         let bytes = serde_json::to_vec(&old).unwrap();
         fs::write(&history, &bytes).unwrap();
         let hold = fs::File::options().read(true).share_mode(0).open(&history).unwrap();
-        let record = || record_task_history(&home, &json!({"text":"new"}), "done", "ok", SystemTime::now());
+        let record = || record_task_history(&home, &json!({"text":"new"}), "done", "ok", SystemTime::now(), None);
         assert!(record().is_err());
         drop(hold);
         assert_eq!(fs::read(&history).unwrap(), bytes);
@@ -4443,7 +6987,7 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
         use freefall_client_core::fakes;
         use freefall_client_core::transport::{Transport, mem_pair};
 
-        let (backends, _) = fakes::backends(None);
+        let (backends, _) = fakes::backends();
         let (end, mut peer) = mem_pair();
         let mut client = Client::new(ClientConfig::new("stardive-windows/0.1"), end, backends);
 
@@ -4482,6 +7026,14 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
     }
 
     #[test]
+    fn only_confirmed_completion_counts_for_memory_and_starters() {
+        assert!(task_completed(Some("done"), false));
+        assert!(!task_completed(Some("done"), true));
+        assert!(!task_completed(Some("stopped"), false));
+        assert!(!task_completed(None, false));
+    }
+
+    #[test]
     fn idle_ui_turn_tracker_tracks_task_lifecycle_and_settle_timeouts() {
         use freefall_client_core::protocol::{LabelUpdated, Say, TaskUpdated};
 
@@ -4507,14 +7059,22 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             title: "t".into(),
             state: "active".into(),
             origin: Some("user".into()),
+            notes: None,
+            needs_input: None,
+            routine: None,
         });
         assert!(!task_tracker.on_event(&active, t0 + Duration::from_millis(50)));
         assert!(!task_tracker.timed_out(t0 + Duration::from_secs(10), false));
+        // Brain owns task duration/token budget: no client-side 150 s hard kill.
+        assert!(!task_tracker.timed_out(t0 + Duration::from_secs(300), false));
         let done = BrainEvent::TaskUpdated(TaskUpdated {
             task_id: json!(1),
             title: "t".into(),
             state: "done".into(),
             origin: Some("user".into()),
+            notes: None,
+            needs_input: None,
+            routine: None,
         });
         assert!(!task_tracker.on_event(&done, t0 + Duration::from_secs(2)));
         let listening = BrainEvent::Label(LabelUpdated {
@@ -4568,9 +7128,690 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
         assert!(invalidated.needs_refresh(Duration::from_secs(60)));
 
         assert!(is_auth_or_billing_error("HTTP 402"));
+        assert!(is_auth_or_billing_error("ws close 4401"));
+        assert!(is_auth_or_billing_error("gateway closed with code 4402"));
+        assert_eq!(
+            friendly_problem("ws close 4401", "raixis"),
+            "锐识账号未登录或登录已过期，请重新登录锐识账号。"
+        );
+        assert_eq!(friendly_problem("ws close 4402", "raixis"), "请检查账号积分或余额。");
         assert!(is_auth_or_billing_error("锐识积分不足，请充值后恢复监听。"));
         assert!(is_auth_or_billing_error("锐识登录已过期，请重新登录。"));
         assert!(!is_auth_or_billing_error("网络超时，请重试。"));
+        assert!(!is_auth_or_billing_error("请查看 401室 与 402室 的积分明细"));
+        assert!(!is_auth_or_billing_error("Connection to 127.0.0.1:11401 timed out"));
+    }
+
+    #[test]
+    fn friendly_problem_preserves_brain_copy_long_errors_and_avoids_substring_false_positives() {
+        let ollama_hint = "请检查 Ollama 服务是否已启动、接口地址是否正确，以及所选模型是否支持看图。";
+        let key_401 = "模型服务鉴权失败（401），请在「模型与语音」核对 API Key。";
+        let raixis_401 = "锐识账号未登录或登录已过期，请重新登录锐识账号。";
+        let credit_402 = "请检查账号积分或余额。";
+        let generic_err = "模型请求未完成，请检查网络和服务状态。";
+
+        // 1. Ollama: only raw connection-refused / unreachable transport errors map to daemon hint.
+        let refused = "Task failed: Model call failed (ollama:qwen3-vl): ConnectError: All connection attempts failed";
+        assert_eq!(friendly_problem(refused, "ollama"), ollama_hint);
+        assert_eq!(friendly_problem("ECONNREFUSED 127.0.0.1:11434", "ollama"), ollama_hint);
+        let ollama_cn = "已执行 12 步，达到当前步数上限，请核对当前画面。";
+        assert_eq!(friendly_problem(ollama_cn, "ollama"), ollama_cn);
+        let ollama_404 = "HTTP 404 from 127.0.0.1: model 'qwen3-vl:99b' not found; try ollama pull qwen3-vl:99b";
+        assert_eq!(friendly_problem(ollama_404, "ollama"), ollama_404);
+
+        // 2. Structured auth/credit codes match without hijacking bare 401/402/积分 or upstream 502.
+        assert_eq!(friendly_problem("HTTP 401 Unauthorized", "openai"), key_401);
+        assert_eq!(friendly_problem("unauthorized", "raixis"), raixis_401);
+        assert_eq!(friendly_problem("insufficient_credits", "raixis"), credit_402);
+        assert_eq!(friendly_problem("HTTP 402 Payment Required", "raixis"), credit_402);
+        let room_msg = "请把 401室 和 402室 的积分表格整理到桌面";
+        assert_eq!(friendly_problem(room_msg, "raixis"), room_msg);
+        let port_msg = "Connection to 127.0.0.1:11401 failed on worker 1402";
+        assert_eq!(friendly_problem(port_msg, "openai"), port_msg);
+        let upstream_502 = "Raixis HTTP 502 (upstream HTTP 401)";
+        assert_eq!(friendly_problem(upstream_502, "raixis"), upstream_502);
+
+        // 3. Long brain messages (> 160 chars) are preserved up to 600 chars and cleanly truncated with '…'.
+        let msg_240 = "长".repeat(240);
+        assert_eq!(friendly_problem(&msg_240, "raixis"), msg_240);
+        let msg_750 = "详".repeat(750);
+        let bounded = friendly_problem(&msg_750, "raixis");
+        assert_eq!(bounded.chars().count(), MAX_PROBLEM_CHARS);
+        assert!(bounded.ends_with('…'));
+        assert_eq!(friendly_problem("   ", "raixis"), generic_err);
+
+        // 4. Structured error codes (`auth_expired` / `insufficient_credits`) map empty or non-CJK messages.
+        let got_raixis = friendly_problem_with_code(Some("auth_expired"), "", "raixis");
+        assert_eq!(got_raixis, raixis_401);
+        let got_ark = friendly_problem_with_code(Some("auth_expired"), "token expired", "ark");
+        assert_eq!(got_ark, key_401);
+        let got_credit = friendly_problem_with_code(Some("insufficient_credits"), "quota depleted", "raixis");
+        assert_eq!(got_credit, credit_402);
+        let cjk_credit = "锐识积分不足，请充值后恢复监听。";
+        let got_cjk = friendly_problem_with_code(Some("insufficient_credits"), cjk_credit, "raixis");
+        assert_eq!(got_cjk, cjk_credit);
+
+        // 5. Secret redaction scrubs leaked keys/tokens/URLs without mangling "核对密钥".
+        let synth_sk = ["sk", "-live-secret-987654321"].concat();
+        let synth_jwt = [
+            "ey",
+            "J0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.",
+            "ey",
+            "JzdWIiOiIxMjMifQ.",
+            "sig9999",
+        ]
+        .concat();
+        let synth_url = ["https://bob:", "p4ssw0rd@example.com/v1"].concat();
+        let synth_kv = ["api", "_key", "=", "secretvalue123"].concat();
+        let cjk_401 = format!("网关鉴权失败（HTTP 401）：{synth_sk} Bearer {synth_jwt} {synth_url} {synth_kv}");
+        let scrubbed_401 = friendly_problem_with_code(Some("task"), &cjk_401, "openai");
+        for leaked in [synth_sk.as_str(), &synth_jwt[..16], "p4ssw0rd", "secretvalue123"] {
+            assert!(!scrubbed_401.contains(leaked), "leaked {leaked} in {scrubbed_401}");
+        }
+        let cn_copy = "请在「模型与语音」核对密钥后重试，验证码与口令说明保持原样。";
+        assert_eq!(friendly_problem(cn_copy, "ark"), cn_copy);
+        let long_secret = format!("{}{synth_sk}", "前".repeat(595));
+        let scrubbed_long = friendly_problem(&long_secret, "openai");
+        assert!(!scrubbed_long.contains(&synth_sk));
+        assert!(!scrubbed_long.contains("sk-live"));
+    }
+
+    #[test]
+    fn task_execution_state_distinguishes_idle_live_from_active_turns() {
+        assert!(!compute_task_executing(false, false));
+        assert!(!compute_task_executing(false, true));
+        assert!(compute_task_executing(true, false));
+        assert!(!compute_task_executing(true, true));
+
+        assert!(!compute_live_idle(false, false, false, false));
+        assert!(compute_live_idle(true, false, false, false));
+        assert!(!compute_live_idle(true, true, false, false));
+        assert!(!compute_live_idle(true, false, true, false));
+        assert!(!compute_live_idle(true, false, false, true));
+
+        // Bounded pre-label handoff window after LiveText / voice_end prevents busy_label latch.
+        let t0 = Instant::now();
+        let deadline = arm_live_turn_handoff(t0);
+        let active_handoff = live_turn_handoff_active(deadline, t0 + Duration::from_secs(1));
+        assert!(active_handoff);
+        assert!(!compute_live_idle(true, false, active_handoff, false));
+        let expired_handoff = live_turn_handoff_active(deadline, t0 + LIVE_TURN_HANDOFF_WINDOW);
+        assert!(!expired_handoff);
+        assert!(compute_live_idle(true, false, expired_handoff, false));
+
+        let parse_ev = |raw: &str| BrainEvent::parse(raw).unwrap();
+        let agent_final = parse_ev(r#"{"type":"live.transcript","data":{"role":"agent","text":"好","final":true}}"#);
+        let agent_part = parse_ev(r#"{"type":"live.transcript","data":{"role":"agent","text":"好","final":false}}"#);
+        let user_final = parse_ev(r#"{"type":"live.transcript","data":{"role":"user","text":"你好","final":true}}"#);
+        let err_ev = parse_ev(r#"{"type":"error","data":{"code":"task","message":"bad"}}"#);
+        assert!(event_clears_live_turn_handoff(&agent_final));
+        assert!(!event_clears_live_turn_handoff(&agent_part));
+        assert!(!event_clears_live_turn_handoff(&user_final));
+        assert!(event_clears_live_turn_handoff(&err_ev));
+    }
+
+    #[test]
+    fn pending_memory_clear_flag_persists_offline_and_clears_on_sync() {
+        let temp = std::env::temp_dir().join(format!("stardive-mem-clear-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp);
+        assert!(!has_pending_memory_clear(&temp));
+        mark_pending_memory_clear(&temp);
+        assert!(has_pending_memory_clear(&temp));
+        clear_pending_memory_clear(&temp);
+        assert!(!has_pending_memory_clear(&temp));
+        let _ = fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn validate_speaker_mode_supports_per_mic_profile_and_legacy_fallback() {
+        let temp = std::env::temp_dir().join(format!("stardive-mic-speaker-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&temp);
+        let dir = temp.join(".stardive");
+        fs::create_dir_all(&dir).unwrap();
+
+        let (scoped_a, legacy) = windows_speaker_profile_paths(&temp, Some("usb-mic-a"));
+        let (scoped_b, _) = windows_speaker_profile_paths(&temp, Some("bt-mic-b"));
+        assert_ne!(scoped_a, scoped_b);
+        assert_eq!(legacy, Some(dir.join(WINDOWS_SPEAKER_PROFILE_FILE)));
+
+        // Per-mic file for mic-a satisfies mic-a without satisfying mic-b.
+        fs::write(&scoped_a, b"dpapi-a").unwrap();
+        assert_eq!(
+            validate_speaker_mode(&json!({"speaker": "saved", "micProfile": "usb-mic-a"}), &temp),
+            Ok("saved".into())
+        );
+        assert!(validate_speaker_mode(&json!({"speaker": "saved", "micProfile": "bt-mic-b"}), &temp).is_err());
+
+        // Legacy fallback satisfies mic-b seamlessly.
+        fs::write(dir.join(WINDOWS_SPEAKER_PROFILE_FILE), b"legacy").unwrap();
+        assert_eq!(
+            validate_speaker_mode(&json!({"speaker": "saved", "micProfile": "bt-mic-b"}), &temp),
+            Ok("saved".into())
+        );
+        let _ = fs::remove_dir_all(&temp);
+    }
+    #[test]
+    fn seed_direct_follows_the_macos_rule() {
+        assert!(seed_direct_for("ark", false));
+        assert!(seed_direct_for("raixis", true));
+        assert!(!seed_direct_for("raixis", false));
+    }
+
+    #[test]
+    fn session_key_reuses_persistent_ws_across_text_and_live_runs_cleanly() {
+        use freefall_client_core::fakes;
+        use freefall_client_core::session::VoiceOutput;
+        use freefall_client_core::transport::{Transport, mem_pair};
+
+        let text_key = build_session_key(
+            4242,
+            "ws://127.0.0.1:8765/v1/session",
+            Mode::Drive,
+            "screen:65537,0,0,1920,1080",
+            true,
+            "standard",
+            true,
+            true,
+            false,
+            false,
+        );
+        let live_key = build_session_key(
+            4242,
+            "ws://127.0.0.1:8765/v1/session",
+            Mode::Drive,
+            "screen:65537,0,0,1920,1080",
+            true,
+            "standard",
+            true,
+            true,
+            false,
+            false,
+        );
+        assert_eq!(text_key, live_key);
+
+        struct ProbeVoice {
+            flushed: Arc<AtomicBool>,
+            played: Arc<AtomicU32>,
+        }
+        impl VoiceOutput for ProbeVoice {
+            fn push_pcm16(&mut self, _ts: f64, _seq: u32, _pcm: &[u8]) {
+                self.played.fetch_add(1, Ordering::Relaxed);
+            }
+            fn flush(&mut self) {
+                self.flushed.store(true, Ordering::Release);
+            }
+        }
+
+        let (backends, _) = fakes::backends();
+        let (end, mut peer) = mem_pair();
+        let mut cfg = ClientConfig::new("stardive-windows/0.1");
+        cfg.advertise_live = true;
+        let mut client = Client::new(cfg, end, backends);
+        let old_flushed = Arc::new(AtomicBool::new(false));
+        let old_played = Arc::new(AtomicU32::new(0));
+        client.set_voice_output(Box::new(ProbeVoice {
+            flushed: Arc::clone(&old_flushed),
+            played: Arc::clone(&old_played),
+        }));
+        let stale = r#"{"type":"live.transcript","data":{"role":"agent","text":"stale"}}"#;
+        peer.send_text(stale.into()).unwrap();
+
+        let next_flushed = Arc::new(AtomicBool::new(false));
+        let next_played = Arc::new(AtomicU32::new(0));
+        let ok = prepare_reused_client(
+            &mut client,
+            Mode::Drive,
+            "standard",
+            Box::new(ProbeVoice {
+                flushed: Arc::clone(&next_flushed),
+                played: Arc::clone(&next_played),
+            }),
+        );
+        assert!(ok);
+        assert!(old_flushed.load(Ordering::Acquire));
+        assert!(!client.stopped());
+        assert!(client.pump(Duration::ZERO).unwrap().is_none());
+
+        drop(peer);
+        let closed_ok = prepare_reused_client(
+            &mut client,
+            Mode::Drive,
+            "standard",
+            Box::new(ProbeVoice {
+                flushed: next_flushed,
+                played: next_played,
+            }),
+        );
+        assert!(!closed_ok);
+    }
+
+    #[test]
+    fn global_dpapi_memory_shares_across_providers_and_migrates_legacy_files() {
+        assert_eq!(
+            LEGACY_MEMORY_PROVIDERS,
+            &[
+                "raixis",
+                "ark",
+                "ollama",
+                "openai-compatible",
+                "deepseek",
+                "bailian",
+                "openai",
+                "anthropic",
+                "gemini",
+                "openrouter",
+                "chatgpt",
+            ]
+        );
+        let home = std::env::temp_dir().join(format!("gmem-{:?}", windows::core::GUID::new().unwrap()));
+        fs::create_dir(&home).unwrap();
+
+        assert_eq!(memory_path(&home), home.join(".stardive").join("memory.bin"));
+        assert!(record_memory(&home, "invalid-provider", "task").is_err());
+
+        record_memory(&home, "ark", "整理周报").unwrap();
+        let raw = fs::read(memory_path(&home)).unwrap();
+        let decoded = decode_memory(&raw, GLOBAL_MEMORY_TAG).unwrap();
+        assert_eq!(decoded["tasks"], json!(["整理周报"]));
+        let shared = load_dpapi_memory(&home, "raixis").unwrap();
+        assert_eq!(shared.tasks, vec!["整理周报"]);
+        let _ = fs::remove_dir_all(&home);
+
+        // Legacy one-way migration: requested provider first, exact 11-provider order
+        // (`raixis`, `ark`, `ollama`, `openai-compatible`, ...), case-insensitive dedup,
+        // enabled from requested provider, and unknown top-level fields from first found file.
+        let mig = std::env::temp_dir().join(format!("lmig-{:?}", windows::core::GUID::new().unwrap()));
+        fs::create_dir(&mig).unwrap();
+        drop(storage::lock(&legacy_memory_path(&mig, "ark")).unwrap());
+        let ark_snap = json!({
+            "enabled": true,
+            "tasks": ["ark-1", "Shared Task"],
+            "preferences": ["用中文", "Concise"],
+            "future": {"schema": 2}
+        });
+        let raixis_snap = json!({
+            "enabled": true,
+            "tasks": ["raixis-1", "shared task", "raixis-2"],
+            "preferences": ["concise", "深色主题"],
+            "ignoredExtra": true
+        });
+        let ollama_snap = json!({
+            "enabled": false,
+            "tasks": ["ollama-1"],
+            "preferences": []
+        });
+        let compat_snap = json!({
+            "enabled": true,
+            "tasks": ["compat-1"],
+            "preferences": []
+        });
+        storage::replace(
+            &legacy_memory_path(&mig, "ark"),
+            &encode_memory(&ark_snap, "stardive-memory-ark-v1\0").unwrap(),
+            None,
+        )
+        .unwrap();
+        storage::replace(
+            &legacy_memory_path(&mig, "raixis"),
+            &encode_memory(&raixis_snap, "stardive-memory-raixis-v1\0").unwrap(),
+            None,
+        )
+        .unwrap();
+        storage::replace(
+            &legacy_memory_path(&mig, "ollama"),
+            &encode_memory(&ollama_snap, "stardive-memory-ollama-v1\0").unwrap(),
+            None,
+        )
+        .unwrap();
+        storage::replace(
+            &legacy_memory_path(&mig, "openai-compatible"),
+            &encode_memory(&compat_snap, "stardive-memory-openai-compatible-v1\0").unwrap(),
+            None,
+        )
+        .unwrap();
+
+        let migrated = load_dpapi_memory(&mig, "ark").unwrap();
+        assert!(migrated.enabled);
+        assert_eq!(
+            migrated.tasks,
+            vec!["ark-1", "Shared Task", "raixis-1", "raixis-2", "ollama-1", "compat-1"]
+        );
+        assert_eq!(migrated.preferences, vec!["用中文", "Concise", "深色主题"]);
+        let persisted = decode_memory(&fs::read(memory_path(&mig)).unwrap(), GLOBAL_MEMORY_TAG).unwrap();
+        assert_eq!(persisted["future"], json!({"schema": 2}));
+        assert!(persisted.get("ignoredExtra").is_none());
+        let _ = fs::remove_dir_all(&mig);
+
+        // When requested provider has no legacy file, any disabled legacy file disables global memory,
+        // and merged entries cap at MEMORY_ENTRY_LIMIT (12).
+        let mig2 = std::env::temp_dir().join(format!("lmig2-{:?}", windows::core::GUID::new().unwrap()));
+        fs::create_dir(&mig2).unwrap();
+        drop(storage::lock(&legacy_memory_path(&mig2, "ark")).unwrap());
+        let tasks_a: Vec<String> = (1..=8).map(|i| format!("a-{i}")).collect();
+        let tasks_b: Vec<String> = (1..=8).map(|i| format!("b-{i}")).collect();
+        storage::replace(
+            &legacy_memory_path(&mig2, "ark"),
+            &encode_memory(
+                &json!({"enabled": true, "tasks": tasks_a, "preferences": []}),
+                "stardive-memory-ark-v1\0",
+            )
+            .unwrap(),
+            None,
+        )
+        .unwrap();
+        storage::replace(
+            &legacy_memory_path(&mig2, "ollama"),
+            &encode_memory(
+                &json!({"enabled": false, "tasks": tasks_b, "preferences": []}),
+                "stardive-memory-ollama-v1\0",
+            )
+            .unwrap(),
+            None,
+        )
+        .unwrap();
+        let migrated2 = load_dpapi_memory(&mig2, "raixis").unwrap();
+        assert!(!migrated2.enabled);
+        assert_eq!(migrated2.tasks.len(), MEMORY_ENTRY_LIMIT);
+        let _ = fs::remove_dir_all(&mig2);
+    }
+
+    #[test]
+    fn live_task_history_tracker_filters_non_user_and_deduplicates_terminal_updates() {
+        use freefall_client_core::protocol::TaskUpdated;
+
+        let mut tracker = LiveTaskHistoryTracker::default();
+        let t0_sys = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let t0_inst = Instant::now();
+
+        let mk_event = |id: &str, state: &str, title: &str, origin: Option<&str>| -> TaskUpdated {
+            serde_json::from_value(json!({
+                "task_id": id,
+                "state": state,
+                "title": title,
+                "origin": origin,
+            }))
+            .unwrap()
+        };
+
+        // Ignore model-originated or blank-title tasks.
+        let model_ev = mk_event("m1", "done", "后台子任务", Some("model"));
+        assert!(tracker.observe(&model_ev, t0_sys, t0_inst, None, "ok").is_none());
+        let blank_ev = mk_event("u0", "done", "   ", Some("user"));
+        assert!(tracker.observe(&blank_ev, t0_sys, t0_inst, None, "ok").is_none());
+
+        // Fast-brain synthetic `fb_1` sequence: turn starts earlier (`turn_started_at`),
+        // steps & answers are collected during execution, then back-to-back synthetic
+        // `TaskUpdated("fb_1", "active")` + `TaskUpdated("fb_1", "done")` arrive at turn end.
+        let turn_start = Some((t0_sys, t0_inst));
+        let mut turn_trace = TaskTrace::default();
+        turn_trace.push_step("open calculator");
+        turn_trace.push_approval("press #4 (button \"Send\")", true);
+        let turn_answers = ["已打开计算器".to_string()];
+
+        let end_inst = t0_inst + Duration::from_millis(640);
+        let end_sys = t0_sys + Duration::from_millis(640);
+        let active_ev = mk_event("fb_1", "active", "打开计算器", Some("user"));
+        assert!(tracker.observe(&active_ev, end_sys, end_inst, turn_start, "").is_none());
+
+        let done_inst = end_inst + Duration::from_millis(1);
+        let done_sys = end_sys + Duration::from_millis(1);
+        let done_ev = mk_event("fb_1", "done", "打开计算器", None);
+        let fallback_answer = turn_answers.join("\n");
+        let completed = tracker
+            .observe(&done_ev, done_sys, done_inst, turn_start, &fallback_answer)
+            .expect("expected terminal completion");
+        assert_eq!(completed.raw_title, "打开计算器");
+        assert_eq!(completed.status, "done");
+        assert_eq!(completed.result, "已打开计算器");
+        assert_eq!(completed.started_at, t0_sys);
+        assert_eq!(completed.duration_ms, 641);
+        assert!(completed.record_to_memory);
+        assert_eq!(turn_trace.steps, vec!["打开应用"]);
+        assert_eq!(turn_trace.approvals.len(), 1);
+
+        // End-to-end history persistence preserves steps, approvals, answer, and durationMs.
+        let home = std::env::temp_dir().join(format!("lhist-{:?}", windows::core::GUID::new().unwrap()));
+        fs::create_dir(&home).unwrap();
+        persist_task_history_entry(
+            &home,
+            &completed.raw_title,
+            "drive",
+            "raixis",
+            "共享一个屏幕（主显示器）",
+            completed.status,
+            &completed.result,
+            completed.started_at.duration_since(UNIX_EPOCH).unwrap().as_millis() as u64,
+            completed.duration_ms,
+            Some(&turn_trace),
+        )
+        .unwrap();
+        let saved: Vec<Value> = serde_json::from_slice(&fs::read(home.join(".stardive/task-history.json")).unwrap())
+            .expect("valid history json");
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0]["title"], "打开计算器");
+        assert_eq!(saved[0]["result"], "已打开计算器");
+        assert_eq!(saved[0]["durationMs"], 641);
+        assert_eq!(saved[0]["steps"], json!(["打开应用"]));
+        assert_eq!(saved[0]["approvals"][0]["summary"], "点击「发送」");
+        let _ = fs::remove_dir_all(&home);
+
+        let dup_routine: TaskUpdated = serde_json::from_value(json!({
+            "task_id": "fb_1",
+            "state": "done",
+            "title": "打开计算器",
+            "origin": "user",
+            "routine": {"name": "calc"}
+        }))
+        .unwrap();
+        let later_inst = done_inst + Duration::from_millis(30);
+        let dup = tracker.observe(&dup_routine, done_sys, later_inst, turn_start, "dup");
+        assert!(dup.is_none());
+
+        // Failed / cancelled tasks map to history statuses without recording to memory.
+        let fail_ev = mk_event("fb_2", "failed", "导出报表", Some("user"));
+        let failed = tracker
+            .observe(&fail_ev, done_sys, done_inst, None, "连接超时")
+            .expect("expected failed completion");
+        assert_eq!(failed.status, "error");
+        assert!(!failed.record_to_memory);
+
+        let cancel_ev = mk_event("fb_3", "cancelled", "搜索文档", Some("user"));
+        let cancelled = tracker
+            .observe(&cancel_ev, done_sys, done_inst, None, "")
+            .expect("expected cancelled completion");
+        assert_eq!(cancelled.status, "stopped");
+        assert!(!cancelled.record_to_memory);
+    }
+
+    #[test]
+    fn live_ws_reconnect_policy_enforces_backoff_stop_cancellation_and_rebind() {
+        use freefall_client_core::media::{self, MediaKind};
+        use freefall_client_core::transport::{Incoming, Transport, mem_pair};
+
+        assert_eq!(live_reconnect_delay(0), Some(Duration::from_millis(300)));
+        assert_eq!(live_reconnect_delay(1), Some(Duration::from_millis(800)));
+        assert_eq!(live_reconnect_delay(2), Some(Duration::from_millis(1800)));
+        assert_eq!(live_reconnect_delay(3), None);
+
+        // Transient drop retries up to 3 attempts.
+        assert_eq!(
+            should_reconnect_live_disconnect(0, false, false, false, false, "connection closed"),
+            Some(Duration::from_millis(300))
+        );
+        assert_eq!(
+            should_reconnect_live_disconnect(2, false, false, false, false, "websocket reset"),
+            Some(Duration::from_millis(1800))
+        );
+        assert_eq!(
+            should_reconnect_live_disconnect(3, false, false, false, false, "websocket reset"),
+            None
+        );
+
+        // Stop, shutdown, client double-Esc, and terminal auth/quota/another_stardive never retry.
+        for (rs, sh, cs, tr) in [
+            (true, false, false, false),
+            (false, true, false, false),
+            (false, false, true, false),
+            (false, false, false, true),
+        ] {
+            let res = should_reconnect_live_disconnect(0, rs, sh, cs, tr, "connection closed");
+            assert!(res.is_none());
+        }
+        for fatal in [
+            "ws close 4401",
+            "ws close 4402",
+            "another_stardive",
+            "close 1008: this brain serves only the app that started it",
+            "锐识积分不足，请充值后恢复监听",
+        ] {
+            let res = should_reconnect_live_disconnect(0, false, false, false, false, fatal);
+            assert!(res.is_none(), "expected non-retryable for {fatal}");
+        }
+
+        // Interruptible backoff cancels immediately when stop triggers mid-sleep.
+        let mut polls = 0usize;
+        let finished = sleep_for_live_reconnect(Duration::from_millis(800), Duration::from_millis(10), || {
+            polls += 1;
+            polls >= 2
+        });
+        assert!(!finished);
+        assert_eq!(polls, 2);
+        let slept = sleep_for_live_reconnect(Duration::from_millis(20), Duration::from_millis(10), || false);
+        assert!(slept);
+
+        // Unmuted reconnect only resets attempt counter once `LiveState(on=true)` arrives,
+        // while muted reconnect resets immediately unless an error or `on=false` arrived.
+        let state_on = BrainEvent::parse(r#"{"type":"live.state","data":{"on":true}}"#).unwrap();
+        let state_off = BrainEvent::parse(r#"{"type":"live.state","data":{"on":false}}"#).unwrap();
+        let err_ev = BrainEvent::parse(r#"{"type":"error","data":{"code":"live_error","message":"boom"}}"#).unwrap();
+        assert!(!should_reset_live_reconnect_attempts(false, None));
+        assert!(!should_reset_live_reconnect_attempts(false, Some(&state_off)));
+        assert!(!should_reset_live_reconnect_attempts(false, Some(&err_ev)));
+        assert!(should_reset_live_reconnect_attempts(false, Some(&state_on)));
+        assert!(should_reset_live_reconnect_attempts(true, None));
+        assert!(!should_reset_live_reconnect_attempts(true, Some(&err_ev)));
+
+        // Pre-reconnect command drain applies mute immediately, preserves MemorySync/LiveText,
+        // drops queued LiveText on StopTask, and aborts immediately on Disconnect/Shutdown.
+        let mut muted = false;
+        let mut mute_calls = Vec::new();
+        let mut stopped_turns = 0usize;
+        let mut fastbrain_clears = 0usize;
+        let mut deferred = std::collections::VecDeque::new();
+        process_pre_reconnect_cmd(
+            HostCmd::LiveAudio {
+                stream_id: "live-1".into(),
+                active: false,
+                by_idle_silence: true,
+            },
+            "live-1",
+            &mut muted,
+            &mut deferred,
+            |idle| mute_calls.push(idle),
+            || stopped_turns += 1,
+            || fastbrain_clears += 1,
+        )
+        .unwrap();
+        assert!(muted);
+        assert_eq!(mute_calls, vec![true]);
+        process_pre_reconnect_cmd(
+            HostCmd::LiveText {
+                stream_id: "live-1".into(),
+                text: "打开设置".into(),
+            },
+            "live-1",
+            &mut muted,
+            &mut deferred,
+            |_| {},
+            || {},
+            || {},
+        )
+        .unwrap();
+        process_pre_reconnect_cmd(
+            HostCmd::MemorySync {
+                provider: "raixis".into(),
+                text: String::new(),
+                enabled: Some(true),
+                clear: Some(true),
+            },
+            "live-1",
+            &mut muted,
+            &mut deferred,
+            |_| {},
+            || {},
+            || fastbrain_clears += 1,
+        )
+        .unwrap();
+        assert_eq!(fastbrain_clears, 1);
+        assert_eq!(deferred.len(), 2);
+        process_pre_reconnect_cmd(
+            HostCmd::StopTask,
+            "live-1",
+            &mut muted,
+            &mut deferred,
+            |_| {},
+            || stopped_turns += 1,
+            || {},
+        )
+        .unwrap();
+        assert_eq!(stopped_turns, 1);
+        assert_eq!(deferred.len(), 1);
+        assert!(matches!(deferred.front(), Some(HostCmd::MemorySync { .. })));
+        let disc = process_pre_reconnect_cmd(
+            HostCmd::Disconnect,
+            "live-1",
+            &mut muted,
+            &mut deferred,
+            |_| {},
+            || {},
+            || {},
+        );
+        assert_eq!(disc, Err(PreReconnectAbort::Disconnect));
+        let shut = process_pre_reconnect_cmd(
+            HostCmd::Shutdown,
+            "live-1",
+            &mut muted,
+            &mut deferred,
+            |_| {},
+            || {},
+            || {},
+        );
+        assert_eq!(shut, Err(PreReconnectAbort::Shutdown));
+
+        // LiveAudioBridge::rebind_sender routes ongoing WASAPI frames to the new socket seamlessly.
+        let (c1, mut peer1) = mem_pair();
+        let t1 = PrioritizedWsTransport::from_transport(c1, BackpressureConfig::default());
+        let bridge = LiveAudioBridge {
+            run: RunInterrupt::default(),
+            stream_id: "live-1".into(),
+            can_play: false,
+            sender: Mutex::new(t1.sender()),
+            started: Instant::now(),
+            seq: AtomicU32::new(0),
+            decision_audio: Mutex::new(None),
+            active: AtomicBool::new(true),
+            error_tx: mpsc::sync_channel(1).0,
+        };
+        let pcm = [0x33u8; freefall_windows::audio::LIVE_PACKET_BYTES];
+        bridge.send_20ms("live-1", &pcm);
+        let Some(Incoming::Binary(f1)) = peer1.recv(Duration::from_secs(1)).unwrap() else {
+            panic!("expected frame on socket 1");
+        };
+        let (k1, _, seq1, _) = media::decode(&f1).unwrap();
+        assert_eq!(k1, MediaKind::AudioIn);
+        assert_eq!(seq1, 1);
+
+        let (c2, mut peer2) = mem_pair();
+        let t2 = PrioritizedWsTransport::from_transport(c2, BackpressureConfig::default());
+        bridge.rebind_sender(t2.sender());
+        bridge.send_20ms("live-1", &pcm);
+        assert!(peer1.recv(Duration::from_millis(20)).unwrap().is_none());
+        let Some(Incoming::Binary(f2)) = peer2.recv(Duration::from_secs(1)).unwrap() else {
+            panic!("expected frame on rebound socket 2");
+        };
+        let (k2, _, seq2, _) = media::decode(&f2).unwrap();
+        assert_eq!(k2, MediaKind::AudioIn);
+        assert_eq!(seq2, 2);
     }
 }
 
@@ -4580,24 +7821,167 @@ fn spoken_authority_is_final_exact_and_bound_to_fresh_microphone_audio() {
         json!({"role":"user","text":"确认","final":true,"confirm_id":"local-c1","audio_seq":50}),
     )
     .unwrap();
-    let decide = |t: &freefall_client_core::protocol::brain::LiveTranscript| spoken_decision(t, "local-c1", 30, 70);
-    assert_eq!(decide(&tr), Some(true));
-    tr.text = "取消".into();
-    assert_eq!(decide(&tr), Some(false));
-    tr.text = "不确认".into();
-    assert_eq!(decide(&tr), None);
+    let decide = |t: &freefall_client_core::protocol::brain::LiveTranscript, summary: &str| {
+        let mut allowed = HashSet::from([50u32]);
+        spoken_decision(t, "local-c1", summary, |seq, _ok| allowed.remove(&seq))
+    };
+    assert_eq!(decide(&tr, "发送邮件"), Some(true));
+    for yes in ["允许本次", "同意", "确定", "可以", "继续吧", "Yes", "Go Ahead"] {
+        tr.text = yes.into();
+        assert_eq!(decide(&tr, "发送邮件"), Some(true), "expected approval for {yes}");
+    }
+    tr.text = "删掉吧".into();
+    assert_eq!(decide(&tr, "删除桌面临时文件"), Some(true));
+    assert_eq!(decide(&tr, "发送邮件"), None);
+    tr.text = "确认支付".into();
+    assert_eq!(decide(&tr, "完成订单付款"), Some(true));
+    assert_eq!(decide(&tr, "删除桌面临时文件"), None);
+    for no in ["取消", "拒绝", "Cancel", "decline"] {
+        tr.text = no.into();
+        assert_eq!(decide(&tr, "发送邮件"), Some(false), "expected decline for {no}");
+    }
+    for rejected in ["不确认", "确认？", "不要删除", "确定吗"] {
+        tr.text = rejected.into();
+        assert_eq!(decide(&tr, "删除文件"), None, "expected None for {rejected}");
+    }
     tr.text = "确认".into();
     for seq in [None, Some(30), Some(71)] {
         tr.audio_seq = seq;
-        assert_eq!(decide(&tr), None);
+        assert_eq!(decide(&tr, "发送邮件"), None);
     }
     tr.audio_seq = Some(50);
     tr.role = Speaker::Agent;
-    assert_eq!(decide(&tr), None);
+    assert_eq!(decide(&tr, "发送邮件"), None);
     tr.role = Speaker::User;
     tr.is_final = Some(false);
-    assert_eq!(decide(&tr), None);
+    assert_eq!(decide(&tr, "发送邮件"), None);
     tr.is_final = Some(true);
     tr.confirm_id = Some("old".into());
-    assert_eq!(decide(&tr), None);
+    assert_eq!(decide(&tr, "发送邮件"), None);
+
+    // Exact decision_audio set rejects silent packets even if a later packet has signal,
+    // and consumes each valid post-settle seq exactly once.
+    use freefall_client_core::transport::mem_pair;
+    let (client, _peer) = mem_pair();
+    let transport = PrioritizedWsTransport::from_transport(client, BackpressureConfig::default());
+    let bridge = LiveAudioBridge {
+        run: RunInterrupt::default(),
+        stream_id: "s1".into(),
+        can_play: false,
+        sender: Mutex::new(transport.sender()),
+        started: Instant::now(),
+        seq: AtomicU32::new(0),
+        decision_audio: Mutex::new(None),
+        active: AtomicBool::new(true),
+        error_tx: mpsc::sync_channel(1).0,
+    };
+    let silent = [0u8; freefall_windows::audio::LIVE_PACKET_BYTES];
+    let loud = [0x55u8; freefall_windows::audio::LIVE_PACKET_BYTES];
+    let now = Instant::now();
+    // Pre-settle loud packet (seq 1) must NOT authorize approval, but can authorize decline.
+    bridge.arm_decision_audio(now + Duration::from_secs(60), now + Duration::from_secs(120));
+    bridge.send_20ms("s1", &loud);
+    assert!(!bridge.take_decision_audio(1, true));
+    assert!(bridge.take_decision_audio(1, false));
+    // Post-settle silent packet (seq 2) followed by loud packet (seq 3): seq 2 rejected, seq 3 accepted once.
+    bridge.arm_decision_audio(now - Duration::from_millis(10), now + Duration::from_secs(30));
+    bridge.send_20ms("s1", &silent);
+    bridge.send_20ms("s1", &loud);
+    assert!(!bridge.take_decision_audio(2, true));
+    assert!(bridge.take_decision_audio(3, true));
+    assert!(!bridge.take_decision_audio(3, true));
+}
+
+#[test]
+fn format_cancel_notice_maps_all_session_lock_reasons() {
+    assert_eq!(
+        format_cancel_notice("display_off"),
+        "已停止：显示器已关闭，已自动暂停监听。"
+    );
+    for reason in ["lock", "screen_lock", "session_disconnect", "system_suspend"] {
+        assert_eq!(
+            format_cancel_notice(reason),
+            "已停止：系统锁屏或休眠，已自动停止监听。",
+            "reason={reason}"
+        );
+    }
+}
+
+#[test]
+fn redact_history_text_handles_multiple_secrets_credentials_and_closed_approvals() {
+    // Assemble synthetic fixtures at runtime so static secret scanners never flag test inputs.
+    let synth_sk = ["sk", "-real-secret-12345678"].concat();
+    let synth_jwt = [
+        "ey",
+        "J0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.",
+        "ey",
+        "JzdWIiOiIxMjMifQ.",
+        "sig1234",
+    ]
+    .concat();
+    let multi_input = format!("sk-abc then {synth_sk} and Bearer x Bearer {synth_jwt}");
+    let multi = redact_history_text(&multi_input, 400);
+    assert!(!multi.contains(&synth_sk), "leaked sk: {multi}");
+    assert!(!multi.contains(&synth_jwt[..16]), "leaked jwt: {multi}");
+
+    let synth_aws = ["AK", "IAIOSFODNN7EXAMPLE"].concat();
+    let synth_gh = ["github_", "pat_1234567890abcdefghij"].concat();
+    let synth_api = ["api", "_key", "=", "abc", "1234567"].concat();
+    let synth_url = ["https://alice:", "s3cr3t@example.com/v1"].concat();
+    let creds_input =
+        format!("密码：MyP@ss99 验证码: 839201 password=topsecret {synth_api} {synth_aws} {synth_gh} {synth_url}");
+    let creds = redact_history_text(&creds_input, 500);
+    for secret in [
+        "MyP@ss99",
+        "839201",
+        "topsecret",
+        "abc1234567",
+        synth_aws.as_str(),
+        synth_gh.as_str(),
+        "s3cr3t",
+    ] {
+        assert!(!creds.contains(secret), "leaked {secret} in: {creds}");
+    }
+
+    // TaskTrace::push_approval stores only closed vocabulary labels, never raw confirmation summaries.
+    let mut trace = TaskTrace::default();
+    trace.push_approval("press #12 (button \"Delete\")", true);
+    trace.push_approval("type secret-password-123 into box (120, 340)", false);
+    trace.push_approval("确认支付 998 元给私有账号 622202123456", true);
+    assert_eq!(trace.approvals[0]["summary"], "点击「删除」");
+    assert_eq!(trace.approvals[1]["summary"], "输入文本");
+    assert_eq!(trace.approvals[2]["summary"], "确认支付");
+    let dumped = serde_json::to_string(&trace.approvals).unwrap();
+    assert!(!dumped.contains("secret-password-123"));
+    assert!(!dumped.contains("622202123456"));
+}
+
+#[test]
+fn resolve_live_mic_uid_and_speech_language_are_strictly_validated() {
+    assert_eq!(resolve_live_mic_uid(None).unwrap(), "default");
+    assert_eq!(resolve_live_mic_uid(Some("")).unwrap(), "default");
+    assert_eq!(resolve_live_mic_uid(Some("default")).unwrap(), "default");
+    let lower64 = "a".repeat(64);
+    assert_eq!(resolve_live_mic_uid(Some(&lower64)).unwrap(), lower64);
+    let upper64 = "A".repeat(64);
+    assert!(resolve_live_mic_uid(Some(&upper64)).is_err());
+    assert!(resolve_live_mic_uid(Some("bad-uid")).is_err());
+
+    assert_eq!(allowed_speech_language(Some("zh")), Some("zh"));
+    assert_eq!(allowed_speech_language(Some("yue")), Some("yue"));
+    assert_eq!(allowed_speech_language(Some("ru")), Some("ru"));
+    assert_eq!(allowed_speech_language(Some("zz")), None);
+    assert_eq!(allowed_speech_language(Some("zh;rm -rf")), None);
+}
+
+#[test]
+fn dialogue_consent_requires_voice_request_and_live_mic_and_forbids_ui_approval() {
+    assert!(can_hear_voice_confirm(Some(true), true));
+    assert!(!can_hear_voice_confirm(Some(true), false));
+    assert!(!can_hear_voice_confirm(Some(false), true));
+    assert!(!can_hear_voice_confirm(None, true));
+    assert!(!can_hear_voice_confirm(None, false));
+
+    assert!(accept_ui_confirm_decision(false));
+    assert!(!accept_ui_confirm_decision(true));
 }
