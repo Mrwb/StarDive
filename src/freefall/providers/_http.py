@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import json
 import re
 import ssl as _ssl
@@ -449,7 +450,17 @@ async def _sse_lines(resp: httpx.Response) -> AsyncIterator[str]:
 async def _sse_data(resp: httpx.Response, lines: AsyncIterator[str], *, responses: bool) -> AsyncIterator[str | None]:
     """Mark event boundaries with None, including a missing final blank line."""
     saw_data = False
+    first_line = True
     async for line in lines:
+        if first_line:
+            first_line = False
+            # SSE allows one leading UTF-8 BOM. A utf-8-sig decoder already consumed it.
+            if (
+                line.startswith("\ufeff")
+                and resp.headers.get("content-type", "").partition(";")[0].strip().lower() == "text/event-stream"
+                and codecs.lookup(resp.encoding or "utf-8").name == "utf-8"
+            ):
+                line = line[1:]
         if not line:
             yield None
         elif line.startswith("data:"):

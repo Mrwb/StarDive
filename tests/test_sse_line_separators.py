@@ -92,6 +92,33 @@ class _CountingStream(httpx.AsyncByteStream):
             yield chunk
 
 
+def test_one_utf8_bom_is_stream_framing_even_across_empty_chunks():
+    async def read(prefix: str, *, content_type: str = "text/event-stream", multiline: bool = False):
+        first = 'data: {"weather":"晴\ufeff天"}'
+        if multiline:
+            first = 'data: {\r\ndata: "weather": "晴\ufeff天"}'
+        payload = (prefix + first + '\r\n\r\ndata: {"weather":"雨"}\r\n\r\n').encode()
+        chunks = [b"", payload[:1], b"", payload[1:2], b"", payload[2:3], payload[3:]]
+        stream = _CountingStream(chunks)
+        headers = {"content-type": content_type}
+        transport = httpx.MockTransport(lambda _: httpx.Response(200, headers=headers, stream=stream))
+        async with httpx.AsyncClient(transport=transport) as client:
+            with patch.object(_http, "client", return_value=client):
+                events = _http.sse_json("https://example.invalid/weather", headers={}, payload={})
+                return [event["weather"] async for event in events]
+
+    async def check():
+        assert await read("\ufeff") == ["晴\ufeff天", "雨"]
+        mime = "Text/Event-Stream; charset=UTF-8"
+        assert await read("\ufeff", content_type=mime, multiline=True) == ["晴\ufeff天", "雨"]
+        for prefix in ("\ufeff\ufeff", "\r\n\ufeff", ": weather\n\ufeff"):
+            assert await read(prefix) == ["雨"]
+        assert await read("\ufeff", content_type="text/plain") == ["雨"]
+        assert await read("\ufeff\ufeff", content_type="text/event-stream; charset=utf-8-sig") == ["雨"]
+
+    asyncio.run(check())
+
+
 async def _first_event_reads(stream: _CountingStream) -> tuple[dict, int]:
     transport = httpx.MockTransport(lambda _: httpx.Response(200, stream=stream))
     with patch("freefall.providers._http.client", lambda base_url: httpx.AsyncClient(transport=transport)):
