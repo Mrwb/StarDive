@@ -599,6 +599,7 @@ class Brain:
         # Frames kept during this turn, from the newest when it began, for the
         # repeat check; the last one looked at, and whether any were missed.
         self._turn_frames: list[Frame] = []
+        self._typed_on_timed_stream = False
         self._turn_anchor: Frame | None = None
         self._turn_gap = False
         self._turn_acted = 0  # index in _turn_frames of the first frame after the turn's first action
@@ -2573,6 +2574,10 @@ class Brain:
         if not kept:
             self._turn_gap = True
             return
+        # Reuse the snapshot already taken before input. A long turn can
+        # evict all timestamped frames before the acknowledgement arrives.
+        if self.cfg.verify_done and "type" in self._turn_verbs and not self._typed_on_timed_stream:
+            self._typed_on_timed_stream = any(self._has_capture_time(f) for f in reversed(kept))
         first = self._turn_anchor is None
         if first:
             new = kept[-1:]
@@ -3141,6 +3146,31 @@ class Brain:
             self._last_mutating_cmd = None
         return no_change
 
+    @staticmethod
+    def _has_capture_time(frame: Frame) -> bool:
+        stamp = frame.meta.get("captured")
+        return type(stamp) in (int, float) and -sys.float_info.max <= stamp <= sys.float_info.max
+
+    def _unseen_typing(self, cmd: Command | None, result: RunResult) -> bool:
+        """Use the existing settle budget. A tied clock cannot prove the text was visible.
+
+        Adapted from Freefall #3608, original post-input frame case by MJ94 (#2840, MIT).
+        """
+        if cmd is None or cmd.verb != "type" or not self.cfg.verify_done:
+            return False
+        posted, seq, acked = self._last_posted_client_t, self._seq_at_mutation, self._last_dispatch_t
+        if posted is None or seq is None or acked is None or self._stopping() or self._frames_held_now():
+            return False
+        newest = self.ring.newest()
+        if newest is not None and self._has_capture_time(newest):
+            if newest.seq > seq and shows_after(newest, acked, posted):
+                return False
+        elif not self._typed_on_timed_stream and not any(self._has_capture_time(f) for f in self._turn_frames):
+            return False  # Legacy client without a capture clock.
+        result.status = "unverified"
+        result.error = "No screen captured after the text input. Check the field before typing again."
+        return True
+
     async def screen_moved(self) -> bool | None:
         """After the last action line that ran: True when a changed frame
         shows it (or one was counted since), False when newer frames came and
@@ -3698,6 +3728,7 @@ class Brain:
             actions_before = self._actions_run
             task_done_before = self._task_done_count
             self._turn_frames, self._turn_anchor, self._turn_gap = [first] if first else [], None, False
+            self._typed_on_timed_stream = False
             self._turn_acted = 0
             self._turn_arrows = []
             changes0 = getattr(self.ring, "changes", None)
@@ -3855,12 +3886,14 @@ class Brain:
                 break
             if self._done_summary is not None:
                 summary = self._done_summary
-                acted = self._last_mutating_cmd is not None
+                mutation = self._last_mutating_cmd
                 # A held answer did not change the frame that step_done just verified.
                 if self._turn_mutated:
                     early_verified_p = None
-                unchanged = early_verified_p is None and (self.cfg.verify_done or acted) and await self._settle()
-                if await self._folder_result(result):
+                unchanged = (
+                    early_verified_p is None and (self.cfg.verify_done or mutation is not None) and await self._settle()
+                )
+                if await self._folder_result(result) or self._unseen_typing(mutation, result):
                     break
                 if unchanged:
                     # The done turn's own action changed nothing on screen
@@ -3929,8 +3962,9 @@ class Brain:
                 result.status, result.summary = "done", summary
                 break
             # Let the screen react before the next observation.
+            mutation = self._last_mutating_cmd
             await self._settle()
-            if await self._folder_result(result):
+            if await self._folder_result(result) or self._unseen_typing(mutation, result):
                 break
             if self._observing and self._turn_verbs == {"wait"} and not self._stopping():
                 # Recheck a delayed transition even when this turn had no
