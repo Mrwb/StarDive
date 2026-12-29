@@ -7,13 +7,18 @@ import Testing
 @testable import FreefallApp
 
 @MainActor
-private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-tests") -> (AppState, UserDefaults) {
+private func raixisTestState(
+    suite: String = "com.starixs.StarDive.raixis-app-tests",
+    edition: AppEdition = .official
+) -> (AppState, UserDefaults) {
     KeychainStore.service = suite
     AppState.keyPresence.clear()
     let store = UserDefaults(suiteName: suite)!
     store.removePersistentDomain(forName: suite)
-    store.set(RaixisAccount.providerName, forKey: "provider")
-    let state = AppState(store: store)
+    if edition == .official {
+        store.set(RaixisAccount.providerName, forKey: "provider")
+    }
+    let state = AppState(store: store, edition: edition)
     state.keyIsSaved = { _ in false }
     state.applyBrainSettings = {}
     return (state, store)
@@ -24,7 +29,9 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
     let (state, store) = raixisTestState(suite: "com.starixs.StarDive.raixis-signin")
     defer { store.removePersistentDomain(forName: "com.starixs.StarDive.raixis-signin") }
     var applied = 0
+    var activated = 0
     state.applyBrainSettings = { applied += 1 }
+    state.activateAfterRaixisSignIn = { activated += 1 }
     var capturedArgs: [String] = []
     var finish: ((Int32?, Data, Data, Bool) -> Void)?
     state.runRaixisCLI = { args, _, done in
@@ -36,6 +43,7 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
     state.signInRaixis()
     #expect(state.raixisStatus == .signingIn)
     #expect(capturedArgs == ["login", "--json"])
+    #expect(activated == 0)
 
     let payload = """
     {"ok": true, "authenticated": true, "email": "dev@example.com", "display_name": "Dev", "credits": 88, "credit_debt": 0, "recharge_url": "https://www.raixis.com/recharge?tab=credits&from=stardive"}
@@ -43,6 +51,7 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
     finish?(0, Data(payload.utf8), Data(), false)
 
     #expect(state.raixisStatus.isSignedIn)
+    #expect(activated == 1)
     #expect(state.provider == RaixisAccount.providerName)
     #expect(state.model == RaixisAccount.defaultModel)
     #expect(state.providerSpec == "raixis:doubao-seed-2-2-turbo")
@@ -62,6 +71,8 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
     let (state, store) = raixisTestState(suite: "com.starixs.StarDive.raixis-cancel")
     defer { store.removePersistentDomain(forName: "com.starixs.StarDive.raixis-cancel") }
     var cancelled = false
+    var activated = 0
+    state.activateAfterRaixisSignIn = { activated += 1 }
     var finish: ((Int32?, Data, Data, Bool) -> Void)?
     state.runRaixisCLI = { _, _, done in
         finish = done
@@ -77,6 +88,18 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
     // Late callback from cancelled subprocess must be ignored.
     finish?(3, Data(#"{"ok": false, "authenticated": false, "error": "canceled"}"#.utf8), Data(), false)
     #expect(state.raixisStatus == .signedOut)
+    #expect(activated == 0)
+
+    // Timeout and failure must not steal focus back to StarDive.
+    state.signInRaixis()
+    finish?(nil, Data(), Data(), true)
+    #expect(!state.raixisStatus.isSignedIn)
+    #expect(activated == 0)
+
+    state.signInRaixis()
+    finish?(3, Data(#"{"ok": false, "authenticated": false, "error": "denied"}"#.utf8), Data(), false)
+    #expect(!state.raixisStatus.isSignedIn)
+    #expect(activated == 0)
 
     // Calling cancelRaixisSignIn when idle must NOT invalidate an in-flight refresh.
     var refreshDone: ((Int32?, Data, Data, Bool) -> Void)?
@@ -151,6 +174,51 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
     state.refreshLowCreditBalance()
     #expect(!state.creditRefreshFailed)
     #expect(state.raixisStatus == .signedOut)
+}
+
+@MainActor
+@Test func openRaixisRechargeUsesHandoffURLDeduplicatesClicksAndFallsBackOnFailure() {
+    let suite = "com.starixs.StarDive.recharge-handoff"
+    let (state, store) = raixisTestState(suite: suite)
+    defer { store.removePersistentDomain(forName: suite) }
+
+    let fallback = URL(string: "https://www.raixis.com/recharge?tab=credits&from=stardive")!
+    var opened: [URL] = []
+    state.openExternalURL = {
+        opened.append($0)
+        return true
+    }
+
+    var calls = 0
+    var capturedArgs: [String] = []
+    var finish: ((Int32?, Data, Data, Bool) -> Void)?
+    state.runRaixisCLI = { args, _, done in
+        calls += 1
+        capturedArgs = args
+        finish = done
+        return {}
+    }
+
+    state.openRaixisRecharge(fallback: fallback)
+    // Second rapid click while in-flight must be ignored.
+    state.openRaixisRecharge(fallback: fallback)
+    #expect(calls == 1)
+    #expect(state.openingRaixisRecharge)
+    #expect(capturedArgs == ["recharge-url", "--json", "--fallback-url", fallback.absoluteString])
+
+    let handoff = "https://www.raixis.com/recharge?tab=credits&from=stardive#handoff=MacTicket_0123456789"
+    finish?(0, Data(#"{"ok":true,"url":"\#(handoff)"}"#.utf8), Data(), false)
+    #expect(!state.openingRaixisRecharge)
+    #expect(opened.map(\.absoluteString) == [handoff])
+
+    // Timeout falls back silently to the static recharge URL.
+    state.runRaixisCLI = { _, _, done in
+        done(nil, Data(), Data(), true)
+        return {}
+    }
+    state.openRaixisRecharge(fallback: fallback)
+    #expect(!state.openingRaixisRecharge)
+    #expect(opened.last == fallback)
 }
 
 @MainActor
@@ -400,26 +468,24 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
     #expect(!officialSettingsLabels.contains { $0.contains(tr("自有密钥 / 本地模型", "API key / Local model")) })
     #expect(!officialSettingsLabels.contains(tr("管理方舟密钥", "Manage Ark keys")))
 
-    // 2. A source build exposes the connection switcher without a marker.
+    // 2. A source build exposes BYOK / local providers directly without any Raixis sign-in entry.
     let ossStore = UserDefaults(suiteName: suite + ".oss")!
     ossStore.removePersistentDomain(forName: suite + ".oss")
     defer { ossStore.removePersistentDomain(forName: suite + ".oss") }
     ossStore.set("OpenRouter", forKey: "provider")
     ossStore.set("anthropic/claude-haiku-5.5", forKey: "model")
-    let state = AppState(store: ossStore)
+    let state = AppState(store: ossStore, edition: .openSource)
     state.keyIsSaved = { _ in false }
     state.raixisStatus = .signedOut
     state.agentAccounts = [.codex: .signedIn, .claude: .missing, .antigravity: .missing]
     #expect(state.provider == "OpenRouter")
 
     let openLabels = await spoken(.agent, state).map(\.label)
-    let customLabel = tr("接入方式，自有密钥或本地模型", "Connection: API key or local model")
-    let raixisLabel = tr("接入方式，锐识账号（可选）", "Connection: Raixis account (optional)")
-    #expect(openLabels.contains(customLabel))
-    #expect(openLabels.contains(raixisLabel))
-    #expect(openLabels.firstIndex(of: customLabel)! < openLabels.firstIndex(of: raixisLabel)!)
+    #expect(!openLabels.contains(tr("登录 / 注册锐识账号", "Sign in / Sign up with Raixis")))
+    #expect(!openLabels.contains(tr("接入方式，锐识账号（可选）", "Connection: Raixis account (optional)")))
+    #expect(!openLabels.contains(tr("接入方式，自有密钥或本地模型", "Connection: API key or local model")))
     #expect(openLabels.contains(tr("其他模型", "Configure manually")))
-    #expect(RaixisAccount.visibleProviders(edition: .openSource).last?.name == RaixisAccount.providerName)
+    #expect(!RaixisAccount.visibleProviders(edition: .openSource).contains { $0.name == RaixisAccount.providerName })
 }
 
 @MainActor
@@ -435,7 +501,7 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
     store.set(false, forKey: "doubaoLive")
     store.set("gemini-live:gemini-live-1", forKey: "liveProvider")
 
-    let state = AppState(store: store)
+    let state = AppState(store: store, edition: .official)
     state.keyIsSaved = { _ in false }
     #expect(!state.doubaoLive)
     #expect(state.usesRaixis)
@@ -446,7 +512,6 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
     #expect(!liveRecipients.contains("Google"))
 
     // Privacy captureNote and voice speech note must name Raixis, never Volcengine Ark or Doubao Seed.
-    state.captureMode = .screen
     let settings = SettingsView(state: state)
     #expect(settings.captureNote.contains(tr("星图锐识", "Raixis")))
     #expect(!settings.captureNote.contains("Volcengine Ark"))
@@ -565,20 +630,30 @@ private func raixisTestState(suite: String = "com.starixs.StarDive.raixis-app-te
 @MainActor
 @Test func raixisJevLoginPreservesRealtimeAndWithholdsVendorKey() {
     let suite = "com.starixs.StarDive.raixis-jev"
-    let (state, store) = raixisTestState(suite: suite)
+    let (state, store) = raixisTestState(suite: suite, edition: .openSource)
     defer { store.removePersistentDomain(forName: suite) }
     state.provider = Doubao.name
     state.model = Doubao.model
     state.doubaoLive = true
     state.seedRealtime = true
     state.keyIsSaved = { _ in true }
+    var cliCalls = 0
     state.runRaixisCLI = { args, _, done in
+        cliCalls += 1
         let json = args.first == "logout" ? #"{"ok":true,"logged_out":true}"#
             : #"{"ok":true,"authenticated":true,"jev_available":true}"#
         done(0, Data(json.utf8), Data(), false)
         return {}
     }
+    // Regular open-source builds have jevGatewayEnabled == false and never invoke Raixis sign-in.
+    #expect(!state.jevGatewayEnabled)
     state.signInRaixis(forJev: true)
+    #expect(cliCalls == 0 && !state.usesHostedJev)
+
+    // Explicit test-gateway builds still allow hosted JEV sign-in and withhold the local vendor key.
+    state.jevGatewayEnabled = true
+    state.signInRaixis(forJev: true)
+    #expect(cliCalls == 1)
     #expect(state.usesSeedRealtime && state.usesHostedJev)
     #expect(state.brainEnvironment["FREEFALL_JEV_GATEWAY"] == "raixis")
     #expect(!state.keyAccountsForBrain.contains(BrainLaunch.jevKey))
@@ -776,7 +851,7 @@ private func collectAccessibilityText(_ view: NSView) -> [String] {
     store.removePersistentDomain(forName: suite)
     store.set(RaixisAccount.providerName, forKey: "provider")
     let mem = MemoryStore(directory: scratch)
-    let state = AppState(store: store, memory: mem)
+    let state = AppState(store: store, memory: mem, edition: .official)
     state.keyIsSaved = { _ in false }
     state.applyBrainSettings = {}
     state.onboarded = true
@@ -1049,7 +1124,6 @@ private func collectAccessibilityText(_ view: NSView) -> [String] {
         realtimeAvailable: true,
         stardiveAvailable: false
     ))
-    state.privateApp = "Notes"
     state.mode = .background
     state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
 

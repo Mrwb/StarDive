@@ -22,8 +22,11 @@ def mac_host(monkeypatch):
 
 def test_early_inspect_rule_reaches_the_model():
     agent = QwenDirectLiveAgent(Client("success").session, adapter=_StubAdapter([]), db_path=":memory:")
-    rule = next(line for line in agent.context.system_prompt.splitlines() if "第 1 步或第 2 步" in line)
-    assert all(term in rule for term in ("巡航帧", "主动输出 inspect", "全屏高清", "inspect X Y", "局部高清"))
+    rule = next(line for line in agent.context.system_prompt.splitlines() if line.startswith("9. "))
+    assert "第 1 步或第 2 步" not in rule
+    assert all(
+        term in rule for term in ("巡航帧", "任意步骤", "主动输出 inspect", "全屏高清", "inspect X Y", "局部高清")
+    )
 
 
 def test_automatic_inspect_keeps_full_screen_and_only_explicit_focus_crops(monkeypatch):
@@ -44,7 +47,7 @@ def test_automatic_inspect_keeps_full_screen_and_only_explicit_focus_crops(monke
             assert full.tier == "inspect" and full.crop_box is None
             assert (full.width, full.height, full.tiles) == (1376, 896, 1204)
             assert zoom.tier == "inspect" and zoom.crop_box is not None
-            assert "局部高清放大视图" in adapter.texts[3]
+            assert "局部高清聚焦视图" in adapter.texts[3]
         finally:
             await agent.close()
 
@@ -70,7 +73,10 @@ def test_ack_permits_another_model_decision_without_claiming_verification(comman
             if outcome == "frozen":
                 assert all("dispatched_no_visual_change" in t for t in adapter.turn_texts[1:])
             if command.startswith("type"):
-                assert "未能核实文字" in client.answers[-1]
+                if outcome == "frozen":
+                    assert "未能核实文字" in client.answers[-1]
+                else:
+                    assert client.answers[-1] == "ok"
         finally:
             await agent.close()
 
@@ -405,7 +411,7 @@ def test_new_audio_request_supersedes_pending_confirmation_and_can_retry_previou
         try:
             _push_frame(s, 1, 640, 400, _jpeg(640, 400, (40, 20, 20)))
             await agent._run_utterance(None, "请帮我检查", text_input=True, skip_fast_lane=True)
-            assert ws.answers[-1]["options"] == ["允许本次", "取消"]
+            assert not ws.answers[-1].get("options")
             await agent._run_utterance(bytes(640))
             assert "confirm_allow" in adapter.seen_texts[2]
             assert [cmd["line"] for cmd in ws.commands] == ['open "FakeApp"', "click 320 200", 'open "FakeApp"']
@@ -441,7 +447,7 @@ def test_readonly_confirmation_and_held_frame_never_authorize_a_retry():
             )
             assert not ws.commands
             await agent._run_utterance(None, "发送", text_input=True)
-            assert len(ws.commands) == 1 and ws.answers[-1]["options"] == ["允许本次", "取消"]
+            assert len(ws.commands) == 1 and not ws.answers[-1].get("options")
             await agent._run_utterance(None, "允许本次", text_input=True)
             assert ws.commands[-1]["confirm_token"] == "once"
             assert agent.stats["last_error"] == "confirm_target_changed"
