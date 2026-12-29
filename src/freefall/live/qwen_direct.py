@@ -1911,11 +1911,14 @@ class QwenDirectLiveAgent:
                         self.s._pending_fastbrain_purge = True
                         from ..server.session import log as session_log
 
-                        session_log(f"memory.clear live fastbrain store failed: {type(exc).__name__}: {exc}")
+                        # The same disk failure may also make the diagnostic log unavailable.
+                        with suppress(OSError, ValueError):
+                            session_log(f"memory.clear live fastbrain store failed: {type(exc).__name__}")
                     if self.stats["write_failures"] == 1 and not self._closed and self.context.store.path != ":memory:":
                         from ..server.session import log as session_log
 
-                        session_log(f"fastbrain history store write failed: {type(exc).__name__}")
+                        with suppress(OSError, ValueError):
+                            session_log(f"fastbrain history store write failed: {type(exc).__name__}")
                 finally:
                     self._write_queue.task_done()
             while self.context._purge_on_exit_prefix is not None:

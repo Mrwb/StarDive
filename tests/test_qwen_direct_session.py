@@ -9,6 +9,7 @@ import sqlite3
 import struct
 from typing import AsyncIterator
 
+import pytest
 from PIL import Image
 
 from freefall.config import Config
@@ -437,6 +438,47 @@ def test_direct_note_does_not_promise_durable_save_while_sqlite_is_locked(tmp_pa
             blocker.close()
             await agent.close()
 
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("clear", [False, True])
+def test_history_drain_survives_unavailable_diagnostics(tmp_path, monkeypatch, clear):
+    logs = []
+
+    def unavailable_log(line):
+        logs.append(line)
+        raise OSError("log unavailable")
+
+    async def run():
+        holder = [None]
+        ws = _FakeWS(holder)
+        s = holder[0] = Session(Config(stt="none"), ws)
+        agent = QwenDirectLiveAgent(s, adapter=_StubAdapter([]), db_path=tmp_path / "notes.sqlite")
+        ctx = agent.context
+        attempts = []
+
+        def locked(*args, **kwargs):
+            attempts.append(s._pending_fastbrain_purge)
+            raise sqlite3.OperationalError("private error detail")
+
+        if clear:
+            monkeypatch.setattr(ctx.store, "purge_scope", locked)
+            ctx.revoke_all(writer_active=True, disable_disk=True)
+        else:
+            ctx._enqueue_write(None, locked)
+            ctx.queue_note("next")
+        agent._write_queue.put_nowait(None)
+        await agent._drain_writes()
+
+        assert attempts == ([False, True] if clear else [False])  # A failed clear retries on exit.
+        assert s._pending_fastbrain_purge is clear
+        assert agent.stats["write_failures"] == 1
+        assert agent.stats["async_writes_completed"] == (0 if clear else 1)
+        assert logs and all("OperationalError" in line and "private error detail" not in line for line in logs)
+        assert not ws.messages
+
+    monkeypatch.setattr("freefall.stardive.context.load_or_create_local_key", lambda: bytes(32))
+    monkeypatch.setattr("freefall.server.session.log", unavailable_log)
     asyncio.run(run())
 
 
