@@ -3072,6 +3072,8 @@ class QwenDirectLiveAgent:
         cleaned = (text or "").strip()
         if not cleaned or self._closed:
             return False
+        if self._opened:
+            await self._confirm_latched_windows_open()
         app_name = self.s.state.get("frontmost_app") if isinstance(self.s.state.get("frontmost_app"), str) else None
         intent, match_ms = match_fast_lane(
             cleaned,
@@ -5625,6 +5627,8 @@ class QwenDirectLiveAgent:
                             control = "cancelled"
                             return
                         else:
+                            if self._opened:
+                                await self._confirm_latched_windows_open()
                             was_audio_only_confirm = audio_only_confirm_step and pending_confirm_for_turn is not None
                             if index == 0 and pending_confirm_for_turn is not None:
                                 pending_confirm_for_turn = None
@@ -7060,9 +7064,9 @@ class QwenDirectLiveAgent:
             return True
         name, bundle = self._opened
         if self._opened_windows_wire is not None:
-            if getattr(self.s, "frames_held", None) is not None:
-                return False
             w = self._opened_windows_wire
+            if w.get("lost") or getattr(self.s, "frames_held", None) is not None:
+                return False
             wire_bundle = w.get("bundle")
             wire_app = w.get("app")
             cur_bundle_raw = self.s.state.get("frontmost_bundle")
@@ -7077,24 +7081,70 @@ class QwenDirectLiveAgent:
             cur_seq = int(getattr(self.s, "state_seq", 0) or 0)
             if cur_seq <= int(w.get("confirm_state_seq", 0)) and cur_t <= float(w.get("confirm_state_t", 0.0)):
                 return True
-            # First post-confirm client.state arrived: latch the reported target identity.
+            # First post-confirm client.state arrived: latch candidate and require ax.query confirmation.
             if cur_app:
                 if cur_app.casefold() != name.casefold():
                     return False
                 w["app"] = cur_app
                 if cur_bundle:
                     w["bundle"] = cur_bundle
+                w["needs_ax_verify"] = True
                 return True
             if not cur_bundle:
                 return False
             if bundle and cur_bundle.casefold() != bundle.casefold():
                 return False
             w["bundle"] = cur_bundle
+            w["needs_ax_verify"] = True
             return True
         if bundle:
             return self.s.state.get("frontmost_bundle") == bundle
         front = self.s.state.get("frontmost_app")
         return isinstance(front, str) and front.casefold() == name.casefold()
+
+    async def _confirm_latched_windows_open(self) -> None:
+        if not self._target_valid():
+            return
+        w = self._opened_windows_wire
+        if not isinstance(w, dict) or not w.get("needs_ax_verify"):
+            return
+        open_cmd_id = w.get("open_cmd_id")
+        if not (isinstance(open_cmd_id, str) and open_cmd_id and "ax.query" in getattr(self.s, "capabilities", ())):
+            w["needs_ax_verify"] = False
+            return
+        latched_bundle = w.get("bundle")
+        latched_app = w.get("app")
+        query_id = "ax_" + uuid.uuid4().hex
+        try:
+            reply = await self.s.request(query_id, "ax.query", 0.8, query_id=query_id, open_cmd_id=open_cmd_id)
+        except Exception:
+            w["lost"] = True
+            w["needs_ax_verify"] = False
+            return
+        if (reply or {}).get("open_state") == "foreground":
+            cur_bundle = self.s.state.get("frontmost_bundle")
+            cur_app = self.s.state.get("frontmost_app")
+            still_same = (
+                getattr(self.s, "frames_held", None) is None
+                and (
+                    not isinstance(latched_bundle, str)
+                    or not latched_bundle
+                    or (isinstance(cur_bundle, str) and cur_bundle.casefold() == latched_bundle.casefold())
+                )
+                and (
+                    not isinstance(latched_app, str)
+                    or not latched_app
+                    or (isinstance(cur_app, str) and cur_app.casefold() == latched_app.casefold())
+                )
+            )
+            if still_same:
+                w["needs_ax_verify"] = False
+            else:
+                w["lost"] = True
+                w["needs_ax_verify"] = False
+        else:
+            w["lost"] = True
+            w["needs_ax_verify"] = False
 
     async def _verify_windows_open(
         self,
@@ -7113,12 +7163,14 @@ class QwenDirectLiveAgent:
         ack_t = self.s.clock.now() if acknowledged_at is None else acknowledged_at
         budget = self.heartbeat_s if obs_budget_s is None else obs_budget_s
         confirmed_by_client = False
+        seq_before_fg = pre_state_seq
         if open_cmd_id and "ax.query" in getattr(self.s, "capabilities", ()):
             for attempt in range(2):
                 remaining = max(0.0, ack_t + budget - self.s.clock.now())
                 timeout = min(0.8, remaining)
                 if timeout <= 0:
                     return False, None, changed
+                seq_probe = int(getattr(self.s, "state_seq", 0) or 0)
                 query_id = "ax_" + uuid.uuid4().hex
                 try:
                     reply = await self.s.request(
@@ -7128,6 +7180,7 @@ class QwenDirectLiveAgent:
                     return False, None, changed
                 state = (reply or {}).get("open_state")
                 if state == "foreground":
+                    seq_before_fg = seq_probe
                     confirmed_by_client = True
                     break
                 if state in ("hidden", "minimized", "background", "unknown") and attempt == 0:
@@ -7157,6 +7210,15 @@ class QwenDirectLiveAgent:
             wire_app = wire_app_raw if isinstance(wire_app_raw, str) and wire_app_raw else None
             if wire_bundle is None and wire_app is None:
                 return False, None, changed
+            if (
+                confirmed_by_client
+                and pre_bundle is not None
+                and wire_bundle is not None
+                and wire_bundle.casefold() == pre_bundle.casefold()
+                and int(getattr(self.s, "state_seq", 0) or 0) <= seq_before_fg
+            ):
+                # In-flight pre-confirmation packet carrying pre_bundle landed before ax.query confirmed foreground.
+                wire_bundle = None
 
         if not confirmed_by_client:
             if not post_arrived:
@@ -7196,6 +7258,9 @@ class QwenDirectLiveAgent:
                 "confirm_state_t": confirm_state_t,
                 "confirm_state_seq": confirm_state_seq,
                 "pre_bundle": pre_bundle,
+                "open_cmd_id": open_cmd_id,
+                "needs_ax_verify": False,
+                "lost": False,
             },
             changed,
         )
@@ -7757,6 +7822,8 @@ class QwenDirectLiveAgent:
 
         if cmd.verb == "open" and not self._can_open():
             return "open_unavailable", "failed"
+        if self._opened:
+            await self._confirm_latched_windows_open()
         if cmd.verb != "open" and self._opened and not self._target_valid():
             return "target_not_frontmost", "observe"
 

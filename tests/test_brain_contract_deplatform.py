@@ -754,3 +754,203 @@ def test_seed_agent_windows_open_rejects_stale_pre_open_bundle_and_queries_ax(mo
             await s.close()
 
     asyncio.run(run())
+
+
+def test_windows_open_rejects_focus_stealing_latch_and_inflight_pre_bundle(monkeypatch):
+    """[P2-1] Scenario A: re-opening already-frontmost app must not blindly latch a focus-stealing popup;
+    Scenario B: an in-flight pre-foreground client.state carrying pre_bundle must not be latched early."""
+    import brain_host
+
+    brain_host.as_brain_host(monkeypatch, "windows")
+
+    async def run_scenario_a() -> None:
+        holder: list[Session] = []
+        current_open_state = "foreground"
+        sent_cmds: list[str] = []
+
+        class FakeWS:
+            request = None
+
+            async def send(self, raw: str) -> None:
+                msg = json.loads(raw)
+                s = holder[0]
+                if msg["type"] == "ax.query":
+                    await s.receive(
+                        json.dumps(
+                            {
+                                "type": "ax.result",
+                                "data": {"query_id": msg["data"]["query_id"], "open_state": current_open_state},
+                            }
+                        )
+                    )
+                    return
+                if msg["type"] == "computer.commands":
+                    (item,) = msg["data"]["cmds"]
+                    sent_cmds.append(item["line"])
+                    at = s.clock.now()
+                    observed = (
+                        {"via": "windows-app", "open": "app", "opened_app": parse_line(item["line"]).args["text"]}
+                        if item["line"].startswith("open ")
+                        else {"via": "hid-events"}
+                    )
+                    # notepad.exe was already frontmost: Rust sync_state() deduplicates (emits NO client.state).
+                    await s.receive(
+                        json.dumps(
+                            {
+                                "type": "computer.command.results",
+                                "data": {
+                                    "results": [{"cmd_id": item["cmd_id"], "ok": True, "at": at, "observed": observed}]
+                                },
+                            }
+                        )
+                    )
+                    seq = len(sent_cmds) + 1
+                    s.media(HEADER.pack(1, at + 0.05, seq) + _jpeg_bytes(color=(seq * 30, 80, 120)))
+                    await s.receive(
+                        json.dumps(
+                            {
+                                "type": "media.frame.meta",
+                                "data": {"seq": seq, "display": 1, "scale": 1.0, "captured": at + 0.04},
+                            }
+                        )
+                    )
+
+        s = Session(Config(stt="none", provider="fake", decider="local"), FakeWS())
+        holder.append(s)
+        s.local = False
+        s.platform = "windows"
+        s.owner = True
+        s.owner_proof = "a" * 64
+        s.mode = "drive"
+        s.modes = {"drive"}
+        s.capabilities.update({"live", "ax.query", "input.open_app", "input.local_confirm"})
+
+        class IdleAdapter:
+            async def close(self) -> None:
+                return None
+
+        agent = s.live = QwenDirectLiveAgent(s, RAIXIS_STARDIVE, adapter=IdleAdapter(), heartbeat_s=0.3)
+        try:
+            await s.receive(json.dumps({"type": "client.state", "data": {"frontmost_bundle": "notepad.exe"}}))
+            s.media(HEADER.pack(1, 0.1, 1) + _jpeg_bytes(color=(10, 20, 30)))
+            await s.receive(json.dumps({"type": "media.frame.meta", "data": {"seq": 1, "display": 1, "scale": 1.0}}))
+
+            rcpt1, status1 = await agent._dispatch_dsl(
+                parse_dsl_line("open Notepad"),
+                s.ring.newest(),
+                time.monotonic(),
+            )
+            assert (rcpt1, status1) == ("dispatched_check_new_frame", "observe")
+
+            # popup.exe steals focus right before Step 2; ax.query now reports Notepad is in "background"!
+            current_open_state = "background"
+            await s.receive(json.dumps({"type": "client.state", "data": {"frontmost_bundle": "popup.exe"}}))
+            rcpt2, status2 = await agent._dispatch_dsl(
+                parse_dsl_line('type "hello"'),
+                s.ring.newest(),
+                time.monotonic(),
+            )
+            assert (rcpt2, status2) == ("target_not_frontmost", "observe")
+            assert agent._target_valid() is False
+            assert sent_cmds == ['open "Notepad"']
+        finally:
+            await agent.close()
+            await s.close()
+
+    async def run_scenario_b() -> None:
+        holder: list[Session] = []
+        sent_cmds: list[str] = []
+
+        class FakeWS:
+            request = None
+
+            async def send(self, raw: str) -> None:
+                msg = json.loads(raw)
+                s = holder[0]
+                if msg["type"] == "ax.query":
+                    await s.receive(
+                        json.dumps(
+                            {
+                                "type": "ax.result",
+                                "data": {"query_id": msg["data"]["query_id"], "open_state": "foreground"},
+                            }
+                        )
+                    )
+                    return
+                if msg["type"] == "computer.commands":
+                    (item,) = msg["data"]["cmds"]
+                    sent_cmds.append(item["line"])
+                    at = s.clock.now()
+                    if item["line"].startswith("open "):
+                        # In-flight pre-foreground client.state still carrying pre_bundle ('explorer.exe')
+                        # lands during live_act BEFORE ax.query confirms foreground!
+                        await s.receive(
+                            json.dumps({"type": "client.state", "data": {"frontmost_bundle": "explorer.exe"}})
+                        )
+                        observed = {"via": "windows-app", "open": "app", "opened_app": "Notepad"}
+                    else:
+                        observed = {"via": "hid-events"}
+                    await s.receive(
+                        json.dumps(
+                            {
+                                "type": "computer.command.results",
+                                "data": {
+                                    "results": [{"cmd_id": item["cmd_id"], "ok": True, "at": at, "observed": observed}]
+                                },
+                            }
+                        )
+                    )
+                    seq = len(sent_cmds) + 1
+                    s.media(HEADER.pack(1, at + 0.05, seq) + _jpeg_bytes(color=(seq * 30, 80, 120)))
+                    await s.receive(
+                        json.dumps(
+                            {
+                                "type": "media.frame.meta",
+                                "data": {"seq": seq, "display": 1, "scale": 1.0, "captured": at + 0.04},
+                            }
+                        )
+                    )
+
+        s = Session(Config(stt="none", provider="fake", decider="local"), FakeWS())
+        holder.append(s)
+        s.local = False
+        s.platform = "windows"
+        s.owner = True
+        s.owner_proof = "a" * 64
+        s.mode = "drive"
+        s.modes = {"drive"}
+        s.capabilities.update({"live", "ax.query", "input.open_app", "input.local_confirm"})
+
+        class IdleAdapter:
+            async def close(self) -> None:
+                return None
+
+        agent = s.live = QwenDirectLiveAgent(s, RAIXIS_STARDIVE, adapter=IdleAdapter(), heartbeat_s=0.3)
+        try:
+            await s.receive(json.dumps({"type": "client.state", "data": {"frontmost_bundle": "explorer.exe"}}))
+            s.media(HEADER.pack(1, 0.1, 1) + _jpeg_bytes(color=(10, 20, 30)))
+            await s.receive(json.dumps({"type": "media.frame.meta", "data": {"seq": 1, "display": 1, "scale": 1.0}}))
+
+            rcpt1, status1 = await agent._dispatch_dsl(
+                parse_dsl_line("open Notepad"),
+                s.ring.newest(),
+                time.monotonic(),
+            )
+            assert (rcpt1, status1) == ("dispatched_check_new_frame", "observe")
+            assert agent._opened_windows_wire is not None and agent._opened_windows_wire["bundle"] is None
+
+            # Real post-open sync_state() arrives with notepad.exe -> verified via ax.query and dispatched!
+            await s.receive(json.dumps({"type": "client.state", "data": {"frontmost_bundle": "notepad.exe"}}))
+            rcpt2, status2 = await agent._dispatch_dsl(
+                parse_dsl_line("click 500 500"),
+                s.ring.newest(),
+                time.monotonic(),
+            )
+            assert status2 == "observe" and rcpt2 == "dispatched_check_new_frame"
+            assert sent_cmds == ['open "Notepad"', "click 320 200"]
+        finally:
+            await agent.close()
+            await s.close()
+
+    asyncio.run(run_scenario_a())
+    asyncio.run(run_scenario_b())
