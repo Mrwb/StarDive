@@ -186,16 +186,13 @@ def test_invalid_release_is_rejected_before_starting_the_bench(bench, monkeypatc
 
 
 @pytest.mark.parametrize("key", ["cmd+f", "ctrl+f"])
-def test_find_paints_a_new_field_without_renumbering_the_search_controls(bench, key):
+def test_find_paints_a_new_field(bench, key):
     fx = bench.BenchFixture()
-    before = fx.elements()
+    with bench.Image.open(bench.BytesIO(fx.render())) as before:
+        assert min(before.getpixel((720, 64))) < 248
     assert fx.apply("press " + key)
-    fields = fx.elements()
-    assert fields[:-1] == before
-    bar = fields[-1]
-    assert (bar["n"], bar["role"], bar["placeholder"]) == (4, "AXTextField", "Find")
-    with bench.Image.open(bench.BytesIO(fx.render())) as picture:
-        assert min(picture.getpixel((bar["x"] + bar["w"] // 2, bar["y"] + bar["h"] // 2))) > 248
+    with bench.Image.open(bench.BytesIO(fx.render())) as after:
+        assert min(after.getpixel((720, 64))) > 248
     assert not fx.apply("press " + key)
 
 
@@ -208,8 +205,8 @@ def test_find_requires_a_painted_frame_sent_before_completion(bench, monkeypatch
 
     sc = bench.SCENARIOS["find"]
     clock = SimpleNamespace(now=0.0)
-    ended, repaint, paint, ready, tables, delivered = (asyncio.Event() for _ in range(6))
-    pictures, counts = [], {}
+    ended, repaint, paint, ready, delivered = (asyncio.Event() for _ in range(5))
+    pictures, frame_ids = [], []
 
     async def sleep(delay):
         if delay in (1.0, 0.25):
@@ -217,8 +214,6 @@ def test_find_requires_a_painted_frame_sent_before_completion(bench, monkeypatch
                 await asyncio.Future()
             await repaint.wait()
             repaint.clear()
-        elif delay == 0.1:
-            await tables.wait()
         elif 0.14 < delay < 0.16:
             ready.set()
             await paint.wait()
@@ -230,8 +225,6 @@ def test_find_requires_a_painted_frame_sent_before_completion(bench, monkeypatch
             return self
 
         async def __aexit__(self, *exc):
-            tables.set()
-            await asyncio.sleep(0)
             await asyncio.sleep(0)
 
         async def send(self, raw):
@@ -250,9 +243,8 @@ def test_find_requires_a_painted_frame_sent_before_completion(bench, monkeypatch
                 e = json.loads(raw)
                 if e["type"] == "input.audio.end":
                     ended.set()
-                if e["type"] == "ax.elements":
-                    row = e["data"]
-                    counts[row["frame_seq"]] = len(row.get("elements", []))
+                if e["type"] == "media.frame.meta":
+                    frame_ids.append(e["data"]["seq"])
 
         async def __aiter__(self):
             yield json.dumps({"type": "session.created", "data": {}})
@@ -263,13 +255,11 @@ def test_find_requires_a_painted_frame_sent_before_completion(bench, monkeypatch
             clock.now += 0.05
             repaint.set()  # a heartbeat or banner before the app can repaint
             await delivered.wait()
-            await asyncio.sleep(0)  # the delayed accessibility read has started
             if finish != "before":
                 delivered.clear()
                 clock.now += 0.11
                 paint.set()
                 await delivered.wait()
-                tables.set()
                 await asyncio.sleep(0)
             yield json.dumps({"type": "task.updated", "data": {"title": sc.transcript, "state": "done"}})
 
@@ -288,8 +278,7 @@ def test_find_requires_a_painted_frame_sent_before_completion(bench, monkeypatch
     assert result["state"] == "done" and result["acted"] == ["press cmd+f"]
     assert result["ok"] is (finish == "after")
     assert pictures == ([False, False] if finish == "before" else [False, False, True])
-    if finish == "after":
-        assert counts == {1: 3, 2: 0, 3: 4}
+    assert frame_ids == list(range(1, len(pictures) + 1))
 
 
 def test_table_reports_p50_p95_and_success(bench):
@@ -386,7 +375,6 @@ def test_a_busy_screen_counts_frames_and_skips_uploads_the_table_answers(bench, 
     r = asyncio.run(bench.main_async(a))["answer"][0]
     assert r["ok"], r
     assert r["planner_frames"] >= 1 and r["model_frames"] == r["planner_frames"] + r["decider_frames"]
-    assert r["replans_skipped"] >= 1, r
     assert FakeProvider.stream is stream and FakeDecider.decide is decide
 
 

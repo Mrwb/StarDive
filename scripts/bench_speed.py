@@ -146,7 +146,7 @@ SCENARIOS = {
         Scenario(
             "search",
             "Type Jev into the search field, then press the Search button.",
-            'type #1 "Jev"\npress #2\n---\ndone "searched for Jev"\n',
+            'click 346 144\ntype "Jev"\nclick 734 144\n---\ndone "searched for Jev"\n',
             "search",
         ),
         Scenario(
@@ -241,7 +241,7 @@ class BenchFixture:
         def box(r):
             return dict(x=r[0], y=r[1], w=r[2] - r[0], h=r[3] - r[1])
 
-        elements = [
+        return [
             dict(
                 n=1,
                 role="AXTextField",
@@ -253,9 +253,6 @@ class BenchFixture:
             dict(n=2, role="AXButton", title="Search", id="search-button", **box(self.button)),
             dict(n=3, role="AXStaticText", value=self.result, id="result-label", **box((40, 220, 400, 236))),
         ]
-        if self.find_open:
-            elements.append(dict(n=4, role="AXTextField", placeholder="Find", id="find-field", **box(FIND_FIELD)))
-        return elements
 
     def search(self) -> None:
         self.result = f"Results for {self.query}" if self.query else "Type something first"
@@ -484,30 +481,18 @@ async def one_run(
                 json.dumps(dict(type=kind, id=uuid.uuid4().hex, session="", ts=time.monotonic() - t0, data=data))
             )
 
-        last_table: list = [None, None]
-
-        async def send_table(frame_seq, snapshot):
-            await asyncio.sleep(args.ax_ms / 1000)
-            els = fx.elements() if snapshot is None else snapshot
-            if els == last_table[1]:
-                await event("ax.elements", table=last_table[0], frame_seq=frame_seq, frame=[W, H], unchanged=True)
-                return
-            last_table[:] = [f"e{frame_seq}", els]
-            await event("ax.elements", table=last_table[0], frame_seq=frame_seq, frame=[W, H], elements=els)
-
         async def frame(changed):
             nonlocal seq
             seq += 1
             frame_seq = seq
-            # Pair Find's delayed AX reply with the pixels captured for this frame.
-            snapshot = fx.elements() if sc.expect == "find" else None
+            # Another repaint can start while this frame is being sent.
+            shows_find = fx.find_open
             await ws.send(HEADER.pack(1, time.monotonic() - t0, frame_seq) + fx.render())
-            if snapshot and not done.is_set() and any(el.get("id") == "find-field" for el in snapshot):
+            if shows_find and not done.is_set():
                 mark("find_painted")
             await event(
                 "media.frame.meta", seq=frame_seq, width=W, height=H, display=1, scale=2.0, changed_rect=changed
             )
-            spawn(send_table(frame_seq, snapshot))
 
         background: set[asyncio.Task] = set()
 
@@ -593,7 +578,6 @@ async def one_run(
             modes=["drive", "background"],
             mode="background",
             input_backend="sim",
-            target_app="FixtureSim",
         )
         await frame([0, 0, W, H])
         hb = asyncio.create_task(heartbeat())
