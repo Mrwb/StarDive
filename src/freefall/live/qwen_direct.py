@@ -3048,8 +3048,6 @@ class QwenDirectLiveAgent:
                             norm_key,
                             unconfirmed=f"{cmd.verb}->{step.error or 'effect_unknown'}",
                         )
-            if not busy_rejected and not self._closed and not self.s.stopping:
-                await self.s.label("Listening")
 
         if busy_rejected:
             return True
@@ -3079,7 +3077,9 @@ class QwenDirectLiveAgent:
             await self._ask_confirmation(summary, text_input=text_input)
         elif step.sent and not getattr(step, "not_executed", False) and not acknowledged:
             self.stats["last_error"] = step.error or "effect_unknown"
-            await self._emit_reply(_failure_reply_message(step.error or "effect_unknown"), text_input=text_input)
+            await self._emit_action_failure(
+                _failure_reply_message(step.error or "effect_unknown"), text_input=text_input
+            )
         elif not step.sent or getattr(step, "not_executed", False):
             # Denied by SafetyGate or explicitly zero-delivery vetoed by client FinalReviewGate:
             # never poison replay state and report the exact refusal cleanly.
@@ -3104,7 +3104,7 @@ class QwenDirectLiveAgent:
                 )
             else:
                 denied_msg = "操作未执行，请确认当前画面后再试。"
-            await self._emit_reply(denied_msg, text_input=text_input)
+            await self._emit_action_failure(denied_msg, text_input=text_input)
         else:
             self.stats["local_fast_lane_hits"] += 1
             self.stats["local_fast_lane_ms"].append(round(planned.match_ms, 3))
@@ -3124,6 +3124,10 @@ class QwenDirectLiveAgent:
                     int(c0.args.get("dy", 0)),
                 )
 
+        # The task-only client treats Working -> Listening as its terminal
+        # boundary. Deliver the outcome or question before handing it back.
+        if not self._closed and not self.s.stopping and not self._has_queued_task():
+            await self.s.label("Listening")
         self._trace(
             "local_fast_lane",
             intent_kind=intent.kind,
@@ -3326,6 +3330,14 @@ class QwenDirectLiveAgent:
             self._pending_ask_options = ["允许本次", "取消"]
             question += "\n可直接说「允许」或点击下方按钮确认。"
         await self._emit_reply(question, text_input=text_input, kind="question", options=self._pending_ask_options)
+
+    async def _emit_action_failure(self, message: str, *, text_input: bool) -> None:
+        if text_input and self is getattr(self.s, "_qwen_text_agent", None):
+            # The caller awaits one task result. A normal reply would count
+            # a failed action as a successful answer in the desktop journal.
+            await self.s.emit("error", code="task", message=message)
+        else:
+            await self._emit_reply(message, text_input=text_input)
 
     async def _emit_reply(
         self,
@@ -4474,7 +4486,7 @@ class QwenDirectLiveAgent:
                                 err=rcpt,
                                 dur_ms=round((time.monotonic() - step_t0_confirm) * 1000),
                             )
-                            await self._emit_reply(_failure_reply_message(rcpt), text_input=text_input)
+                            await self._emit_action_failure(_failure_reply_message(rcpt), text_input=text_input)
                             outcome = "failed"
                             early_confirm_done = True
                         else:
@@ -5821,7 +5833,7 @@ class QwenDirectLiveAgent:
                         elif control == "failed":
                             self._unconfirmed = f"{cmd.verb}->{rcpt}"
                             self.stats["last_error"] = rcpt
-                            await self._emit_reply(_failure_reply_message(rcpt), text_input=text_input)
+                            await self._emit_action_failure(_failure_reply_message(rcpt), text_input=text_input)
                             replied_this_step = True
 
                 try:

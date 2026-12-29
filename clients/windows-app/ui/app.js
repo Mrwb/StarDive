@@ -3245,7 +3245,7 @@ function island(){
       const answer=await request("task",taskReq);
       if(gen!==generation)return true;
       if(clearInput)input.value="";
-      if(!answer?.needs_input&&p.provider==="raixis")view?.completed();
+      if(answer?.completed===true&&!answer.needs_input&&p.provider==="raixis")view?.completed();
       const hasOptions=answer?.needs_input&&Array.isArray(answer?.options)&&answer.options.length>0;
       const shown=hasOptions&&showChoices(answer.options);
       say(shown?"请选择 · "+answer.text:answer.needs_input?"需要补充":"回复",answer.text,"answer_visible");

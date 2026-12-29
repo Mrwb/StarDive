@@ -102,7 +102,23 @@ def test_takeover_frame_wait_timeout_stops_just_one_turn(monkeypatch, platform, 
             assert not client.commands and not s.acting and not s.pending
             assert s.fresh_after is not None and s.status == "Listening"
             assert agent.stats["last_error"] == "no_frame"
-            assert "新画面" in (client.answers[-1] if source == "speech" else client.data("say")[-1]["text"])
+            if source == "mic_off":
+                # A task-only Windows host returns when it sees Working -> Listening.
+                # The error must reach the caller before it can finish that request.
+                events = [
+                    (msg["type"], msg["data"].get("label", msg["data"].get("code")))
+                    for msg in client.events
+                    if msg["type"] in ("computer.label.updated", "error")
+                ]
+                assert events[-3:] == [
+                    ("computer.label.updated", "Working"),
+                    ("error", "task"),
+                    ("computer.label.updated", "Listening"),
+                ]
+                assert "新画面" in client.data("error")[-1]["message"]
+                assert not client.data("say")
+            else:
+                assert "新画面" in (client.answers[-1] if source == "speech" else client.data("say")[-1]["text"])
             assert len(adapter.turn_texts) == int(source == "model")
             client.frame(2)
             if source == "mic_off":

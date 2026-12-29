@@ -1736,6 +1736,12 @@ fn ensure_connected_session<'a>(
     Ok((session, scope))
 }
 
+// A Listening label can also follow a question or an unverified dispatch.
+// Only a completed task can be saved as a successful interaction.
+fn task_completed(state: Option<&str>, needs_input: bool) -> bool {
+    state == Some("done") && !needs_input
+}
+
 #[allow(clippy::too_many_arguments)]
 fn execute_task(
     run: &Arc<Run>,
@@ -2133,8 +2139,9 @@ fn execute_task(
 
     outcome?;
 
-    // Record completed user task into local DPAPI memory so Settings UI stays in sync.
-    if let Ok(paths) = BrainRuntimePaths::discover_desktop()
+    let completed = task_completed(task_state.as_deref(), needs_input);
+    if completed
+        && let Ok(paths) = BrainRuntimePaths::discover_desktop()
         && matches!(service.provider.as_str(), "raixis" | "ark")
     {
         match record_memory(&paths.service_home, &service.provider, &text) {
@@ -2157,6 +2164,7 @@ fn execute_task(
             answers.join("\n")
         },
         "needs_input": needs_input,
+        "completed": completed,
     });
     if !question_options.is_empty() {
         out["options"] = json!(question_options);
@@ -4492,6 +4500,14 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
         assert_eq!(ui_surface_targets("render", "pinned", "island_card"), &["pinned"]);
         assert_eq!(ui_surface_targets("render", "ephemeral", "corner_pill"), &["pinned"]);
         assert_eq!(ui_surface_targets("render", "ephemeral", "island_card"), &["island"]);
+    }
+
+    #[test]
+    fn only_confirmed_completion_counts_for_memory_and_starters() {
+        assert!(task_completed(Some("done"), false));
+        assert!(!task_completed(Some("done"), true));
+        assert!(!task_completed(Some("stopped"), false));
+        assert!(!task_completed(None, false));
     }
 
     #[test]
