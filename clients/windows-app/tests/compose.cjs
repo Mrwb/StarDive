@@ -3,7 +3,7 @@ const {readFileSync}=require("node:fs");
 const vm=require("node:vm");
 const assert=require("node:assert/strict");
 const src=readFileSync(require.resolve("../ui/app.js"),"utf8");
-function island(prefs,reply,official=true,media={}){
+function island(prefs,reply,official=true,media={},cards=null){
   const events={}, ids={}, tasks=[], focusCalls=[], panels=[];
   const getElementById=id=>id==="settings"?null:(ids[id]??={
     value:"",firstElementChild:{},lastElementChild:{},focus(){},closest(){return {dataset:{}};},
@@ -15,6 +15,8 @@ function island(prefs,reply,official=true,media={}){
       if(name==="journal_ui")return Promise.resolve(true);
       if(name==="island_focus"){focusCalls.push(payload.focusable);return Promise.resolve();}
       if(name==="panel"){panels.push(payload.action);return Promise.resolve();}
+      if(name==="answer_available"&&cards)return true;
+      if(name==="answer_publish"&&cards){cards.push(payload.card);return Promise.resolve();}
       if(name==="request"){
         tasks.push(payload.req);
         return reply ? reply() : new Promise(()=>{});
@@ -300,6 +302,25 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.equal(oss.tasks[1].text,"单次快捷键指令");
   }
   console.log("PASS local voice-toggle stays single-shot, including legacy local-live");
+  // A quoted app name is not an account failure. OSS has no Raixis account controls.
+  for(const [official,text,kind] of [
+    [false,"“open Design Index” did not run: no app or folder by that name","retry"],
+    [true,"“打开未登录应用” did not run: no app or folder by that name","retry"],
+    [true,"Could not open Design Index","retry"],
+    [false,"服务未登录，请重新登录。","retry"],
+    [true,"锐识登录已过期，请重新登录。","raixis_signin"],
+    [true,"Sign in to Raixis. See Settings.","raixis_signin"]
+  ]){
+    const cards=[];
+    const {ids,tasks}=island({...p,provider:official?"raixis":"ollama"},()=>Promise.reject(text),official,{},cards);
+    ids.keyboard.onclick();
+    ids.prompt.value="open Design Index";
+    ids.prompt.onkeydown(enter);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(tasks.length,1);
+    assert.equal(cards.at(-1)?.text,text);
+    assert.equal(cards.at(-1)?.problemKind,kind,text);
+  }
   // P2-1: Task-only stop ({stopped: true}) must retain the user's typed draft in #prompt.
   {
     const {ids,tasks}=island({...p,scope:"screen",label:"显示器 1"},()=>Promise.resolve({stopped:true}));

@@ -3103,7 +3103,9 @@ function island(){
   }
   function classifyProblem(text){
     const s=String(text||"");
-    if(/未登录|登录已过期|重新登录|登录锐识|验证锐识登录|Sign in/i.test(s))return "raixis_signin";
+    // Instant failures quote the user's command before the actual reason.
+    const reason=s.replace(/^“.*” did not run: /,"");
+    if(official&&/未登录|登录已过期|重新登录|登录锐识|验证锐识登录|\bSign in\b/i.test(reason))return "raixis_signin";
     if(/共享范围|共享屏幕|选择屏幕|选择显示器/i.test(s))return "needs_target";
     if(/连接|断开|网络|超时|重连|不可达|服务中断/i.test(s))return "reconnect";
     if(lastFailedTask)return "retry";
