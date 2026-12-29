@@ -902,50 +902,6 @@ def verified(probe, provider="raixis", *, spec=None, base_url=None):
     )
 
 
-REASONS = {
-    "escape": "已连续按两次 Esc 停止。",
-    "monitor": "键鼠安全监控不可用，已停止控制。",
-    "pipe": "控制通道已断开，已停止控制。",
-    "timeout": "任务超时，操作结果待核对。",
-    "denied": "未授权本次共享，未发送画面。",
-    "declined": "本次操作选择了否，已停止。",
-    "approval_timeout": "操作确认已超时，该步未执行。请先核对当前结果。",
-    "approval_error": "无法读取确认结果，该步未执行。",
-    "approval_stale": "确认后无法核实原目标，已停止，不会自动重试。请核对已执行的步骤。",
-    "capture": "无法继续捕获所选范围，请检查窗口、显示器和权限。",
-    "target": "目标应用已变化，请重新选择。",
-    "connection": "本机执行连接中断，操作结果待核对。",
-    "task_stopped": "规划器停止了任务，操作结果待核对。",
-    "unverified": "未能从新画面确认结果，请先核对，避免重复执行。",
-    "stuck": "画面没有预期变化，已停止重试。",
-    "max_turns": "已达到操作步数上限，请核对结果。",
-    "refused": "操作被拒绝，未确认最终效果。",
-}
-
-
-def terminal(output, code):
-    # Only the native client's machine channel is read. Never parse say/log/stderr.
-    lines = output.splitlines()
-    states = [s[12:] for s in lines if s.startswith("SD terminal ")]
-    if "SD stop monitor" in lines:
-        return "monitor"
-    if "SD stop pipe" in lines:
-        return "pipe"
-    if not states and code:
-        return next(
-            (s[9:] for s in lines if s in ("SD error capture", "SD error monitor", "SD error target")), "connection"
-        )
-    if len(states) != 1:
-        return "connection"
-    state = states[0]
-    if state != "done":
-        return state if state in REASONS else "connection"
-    if code or lines.count("SD verified") != 1:
-        return "connection"
-    results = [s for s in lines if s in ("SD accepted", "SD refused")]
-    return "refused" if results and results[-1] == "SD refused" else "done"
-
-
 def run(req, extra=b""):
     op = req["op"]
     if op == "recharge":
