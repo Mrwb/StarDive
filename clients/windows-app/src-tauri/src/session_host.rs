@@ -34,6 +34,7 @@ use freefall_client_core::disclosure;
 use freefall_client_core::final_gate::RunInterrupt;
 use freefall_client_core::pacing::{Decision as PaceDecision, FramePacer, LOCAL_SAMPLE_INTERVAL};
 use freefall_client_core::privacy::CaptureScope;
+use freefall_client_core::protocol::TaskStopTarget;
 use freefall_client_core::protocol::brain::Speaker;
 use freefall_client_core::protocol::{BrainEvent, Mode, SessionCreated};
 use freefall_client_core::safety::PointerTolerance;
@@ -721,6 +722,7 @@ enum HostCmd {
         by_idle_silence: bool,
     },
     StopTask,
+    TypedStop(String),
     LiveText {
         stream_id: String,
         text: String,
@@ -944,6 +946,7 @@ fn process_pre_reconnect_cmd(
             }
             Ok(())
         }
+        HostCmd::TypedStop(_) => Ok(()),
         HostCmd::StopTask => {
             deferred_cmds.retain(|queued| !matches!(queued, HostCmd::LiveText { .. }));
             on_stop_task();
@@ -1087,6 +1090,136 @@ struct PersistentSession {
     provider_spec: String,
     scope_description: String,
     created: SessionCreated,
+}
+
+// Typed stop is scoped to an authenticated local Background turn. In Drive,
+// physical typing belongs to the existing takeover monitor.
+fn accepts_typed_stop(session: &PersistentSession) -> bool {
+    session.key.mode == Mode::Background
+        && session.client.cfg.advertise_typed_stop
+        && session.client.cfg.owner_token.as_deref().is_some_and(|s| !s.is_empty())
+        && session.created.owner_proof.as_deref().is_some_and(|s| !s.is_empty())
+        && !session.client.stopped()
+        && session
+            .key
+            .ws_url
+            .strip_prefix("ws://")
+            .and_then(|url| url.strip_suffix("/v1/session"))
+            .and_then(|addr| addr.parse::<std::net::SocketAddr>().ok())
+            .is_some_and(|addr| addr.ip().is_loopback())
+}
+
+// The command box receives only a local, single-use ticket. The brain's
+// reference never leaves the native transport or enters the UI journal.
+#[derive(Default)]
+struct StopTicket {
+    task_id: Option<u64>,
+    working: bool,
+    target: Option<TaskStopTarget>,
+    value: Option<String>,
+}
+
+impl StopTicket {
+    fn retire(&mut self) {
+        self.target = None;
+        self.value = None;
+    }
+
+    fn task(&mut self, id: Option<u64>) {
+        if self.task_id != id || id.is_none() {
+            self.retire();
+            self.working = false;
+        }
+        self.task_id = id;
+    }
+
+    fn label(&mut self, label: &str) {
+        match label {
+            "Working" => self.working = true,
+            "Paused" | "Listening" | "Waiting for you" => {
+                self.task(None);
+            }
+            _ => {}
+        }
+    }
+
+    fn offer(&mut self, target: &TaskStopTarget) {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        if self.task_id != target.task_id || (target.task_id.is_none() && !self.working) {
+            return;
+        }
+        if self.target.as_ref() != Some(target) {
+            self.target = Some(target.clone());
+            self.value = Some(NEXT.fetch_add(1, Ordering::Relaxed).to_string());
+        }
+    }
+
+    fn take(&mut self, ticket: &str) -> Option<TaskStopTarget> {
+        if self.value.as_deref() != Some(ticket) {
+            return None;
+        }
+        self.value = None;
+        // Keep the identity until the next activation, so a repeated target
+        // for the same round cannot arm another keyboard submission.
+        self.target.clone()
+    }
+
+    fn pending(&self) -> bool {
+        self.target.is_some() && self.value.is_none()
+    }
+}
+
+struct TypedStop<'a> {
+    app: &'a AppHandle,
+    journal: &'a str,
+    ticket: StopTicket,
+    displayed: Option<String>,
+}
+
+impl<'a> TypedStop<'a> {
+    fn new(app: &'a AppHandle, req: &'a Value) -> Self {
+        Self {
+            app,
+            journal: req["journalId"].as_str().unwrap_or(""),
+            ticket: StopTicket::default(),
+            displayed: None,
+        }
+    }
+
+    fn sync(&mut self) {
+        if !self.journal.is_empty() && self.displayed != self.ticket.value {
+            self.displayed.clone_from(&self.ticket.value);
+            let _ = self.app.emit_to(
+                "island",
+                "typed-stop-target",
+                json!({"journalId": self.journal, "ticket": self.displayed}),
+            );
+        }
+    }
+
+    fn reset(&mut self) {
+        self.ticket = StopTicket::default();
+        self.sync();
+    }
+
+    fn request(&mut self, ticket: &str, session: &mut PersistentSession) {
+        if accepts_typed_stop(session)
+            && let Some(target) = self.ticket.take(ticket)
+        {
+            self.sync();
+            // Only an authoritative task update or label can end this turn.
+            // A late or rejected request must not trigger a generic interrupt.
+            if session.client.request_typed_stop(target).is_err() {
+                self.ticket.retire();
+            }
+        }
+    }
+}
+
+impl Drop for TypedStop<'_> {
+    fn drop(&mut self) {
+        self.reset();
+    }
 }
 
 pub(crate) fn compute_live_idle(saw_state: bool, task_active: bool, busy_label: bool, has_confirm: bool) -> bool {
@@ -1348,6 +1481,10 @@ impl SessionHost {
         } else {
             self.stop_active()
         }
+    }
+
+    pub fn typed_stop(&self, ticket: String) -> Result<(), String> {
+        self.send_cmd(HostCmd::TypedStop(ticket))
     }
 
     /// Mute or unmute the live microphone over the persistent WS control lane.
@@ -2155,6 +2292,7 @@ fn run_session_worker(
             Ok(HostCmd::LiveAudio { .. })
             | Ok(HostCmd::LiveText { .. })
             | Ok(HostCmd::StopTask)
+            | Ok(HostCmd::TypedStop(_))
             | Ok(HostCmd::ConfirmDecision { .. }) => {
                 // Late control messages arriving after a run already exited are safely ignored.
             }
@@ -2983,6 +3121,7 @@ fn ensure_connected_session<'a>(
         confirmation::configure(&mut cfg, confirm_risky);
         cfg.advertise_live = true;
         cfg.advertise_seed_direct = seed_direct;
+        cfg.advertise_typed_stop = mode == Mode::Background;
         cfg.advertise_ui_surface = true;
         cfg.advertise_ui_pinned = true;
         cfg.pointer_visual = pointer_visual;
@@ -3232,6 +3371,8 @@ fn execute_task(
     let mut drop_session = false;
     let mut pending_confirm: Option<Card> = None;
 
+    let mut typed = TypedStop::new(app, req);
+    let mut typed_stopped = false;
     let mut escaped_stop = false;
     let outcome: Result<(), String> = loop {
         run.check()?;
@@ -3248,6 +3389,11 @@ fn execute_task(
         loop {
             run.check()?;
             match rx.try_recv() {
+                Ok(HostCmd::TypedStop(ticket)) => {
+                    if pending_confirm.is_none() && last_error.is_none() {
+                        typed.request(&ticket, session);
+                    }
+                }
                 Ok(HostCmd::DismissInk { latest }) => {
                     let _ = if latest {
                         session.client.dismiss_latest()
@@ -3375,7 +3521,20 @@ fn execute_task(
             if confirmation::invalidates_card(event) {
                 fail_closed_confirm(app, &mut session.client, &mut pending_confirm, Some(trace));
             }
+            if matches!(event, BrainEvent::ConfirmRequest(_) | BrainEvent::Error(_)) {
+                typed.reset();
+            }
             match event {
+                BrainEvent::TaskStopTarget(target) => {
+                    if pending_confirm.is_none()
+                        && last_error.is_none()
+                        && accepts_typed_stop(session)
+                        && (target.task_id.is_some() || (live_text && task_state.is_none()))
+                    {
+                        typed.ticket.offer(target);
+                        typed.sync();
+                    }
+                }
                 BrainEvent::UiSurface(surface) => {
                     emit_ui_surface(app, surface);
                 }
@@ -3486,6 +3645,21 @@ fn execute_task(
                     }
                 }
                 BrainEvent::Label(l) => {
+                    let terminal = matches!(l.label.as_str(), "Paused" | "Listening");
+                    if terminal
+                        && typed.ticket.pending()
+                        && live_text
+                        && task_state.is_none()
+                        && last_error.is_none()
+                        && answers.is_empty()
+                    {
+                        typed_stopped = true;
+                    }
+                    typed.ticket.label(&l.label);
+                    typed.sync();
+                    if terminal && typed_stopped {
+                        break Ok(());
+                    }
                     let _ = app.emit(
                         "progress",
                         json!({"journalId": req["journalId"], "event": "status", "text": label_cn(&l.label)}),
@@ -3522,6 +3696,9 @@ fn execute_task(
                     }
                 }
                 BrainEvent::TaskUpdated(t) => {
+                    if t.state == "active" && our_task_id.as_ref().is_some_and(|id| id != &t.task_id) {
+                        typed.reset();
+                    }
                     if our_task_id.is_none() && t.origin.as_deref() == Some("model") {
                         // Ignore unrelated model tasks.
                     } else {
@@ -3534,12 +3711,29 @@ fn execute_task(
                         };
                         if mine && (our_task_id.is_some() || matches!(t.state.as_str(), "done" | "stopped")) {
                             needs_input |= t.needs_input == Some(true);
+                            if t.state == "stopped"
+                                && typed.ticket.pending()
+                                && typed.ticket.task_id.is_some()
+                                && typed.ticket.task_id == t.task_id.as_u64()
+                                && last_error.is_none()
+                            {
+                                typed_stopped = true;
+                            }
+                            typed.ticket.task(
+                                t.task_id
+                                    .as_u64()
+                                    .filter(|_| t.state == "active" && t.origin.as_deref() == Some("user")),
+                            );
+                            typed.sync();
                             task_state = Some(t.state.clone());
                             if t.needs_input == Some(true) {
                                 needs_input = true;
                             }
                         }
                         if mine && !busy_seen {
+                            if typed_stopped {
+                                break Ok(());
+                            }
                             match task_state.as_deref() {
                                 Some("done") => break Ok(()),
                                 Some("stopped") => {
@@ -3587,6 +3781,9 @@ fn execute_task(
     );
 
     outcome?;
+    if typed_stopped {
+        return Ok(json!({"stopped":true,"reason":"task","text":"","needs_input":false}));
+    }
     if escaped_stop {
         return Ok(json!({
             "stopped": true,
@@ -3795,6 +3992,7 @@ fn execute_live(
     }
     let mut last_sample = started;
     let mut action_armed_at: Option<Instant> = None;
+    let mut typed = TypedStop::new(app, req);
     let mut task_active = false;
     let mut busy_label = false;
     let mut turn_starting_until: Option<Instant> = None;
@@ -3882,6 +4080,11 @@ fn execute_live(
                     None => rx.try_recv(),
                 };
                 match next_cmd {
+                    Ok(HostCmd::TypedStop(ticket)) => {
+                        if pending_confirm.is_none() && (task_active || busy_label) && turn_error.is_none() {
+                            typed.request(&ticket, session);
+                        }
+                    }
                     Ok(HostCmd::LiveAudio {
                         stream_id: sid,
                         active,
@@ -3910,6 +4113,7 @@ fn execute_live(
                         }
                     }
                     Ok(HostCmd::StopTask) => {
+                        typed.reset();
                         let handoff = live_turn_handoff_active(turn_starting_until, Instant::now());
                         turn_starting_until = None;
                         turn_started_at = None;
@@ -3933,6 +4137,8 @@ fn execute_live(
                         }
                     }
                     Ok(HostCmd::LiveText { stream_id: sid, text }) if sid == stream_id => {
+                        typed.ticket.retire();
+                        typed.sync();
                         bridge.clear_decision_audio();
                         spoken_answer = None;
                         decision = None;
@@ -4132,6 +4338,35 @@ fn execute_live(
 
                 let mut broke_live = false;
                 if let Some(ref event) = ev {
+                    let typed_end = typed.ticket.pending()
+                        && typed.ticket.task_id.is_none()
+                        && matches!(event, BrainEvent::Label(l) if matches!(l.label.as_str(), "Paused" | "Listening"));
+                    match event {
+                        BrainEvent::LiveActivity(a)
+                            if a.interrupted == Some(true)
+                                || (a.who.as_deref() == Some("user") && a.active == Some(true)) =>
+                        {
+                            typed.ticket.retire()
+                        }
+                        BrainEvent::LiveState(s) if !s.on || s.task_active == Some(false) => typed.reset(),
+                        BrainEvent::ConfirmRequest(_) | BrainEvent::Error(_) => typed.reset(),
+                        BrainEvent::TaskUpdated(t) => typed.ticket.task(
+                            t.task_id
+                                .as_u64()
+                                .filter(|_| t.state == "active" && t.origin.as_deref() == Some("user")),
+                        ),
+                        BrainEvent::Label(l) => typed.ticket.label(&l.label),
+                        BrainEvent::TaskStopTarget(target)
+                            if pending_confirm.is_none()
+                                && turn_error.is_none()
+                                && (task_active || busy_label)
+                                && accepts_typed_stop(session) =>
+                        {
+                            typed.ticket.offer(target)
+                        }
+                        _ => {}
+                    }
+                    typed.sync();
                     if event_clears_live_turn_handoff(event) {
                         turn_starting_until = None;
                     }
@@ -4405,6 +4640,9 @@ fn execute_live(
                             );
                         }
                         BrainEvent::Label(l) => {
+                            if typed_end {
+                                task_active = false;
+                            }
                             let next_busy = matches!(l.label.as_str(), "Thinking" | "Working" | "Waiting for you");
                             if matches!(l.label.as_str(), "Thinking" | "Working")
                                 && !busy_label
@@ -4412,17 +4650,19 @@ fn execute_live(
                                 && turn_started_at.is_none()
                             {
                                 turn_started_at = Some((SystemTime::now(), Instant::now()));
-                            } else if l.label == "Listening" && !task_active {
+                            } else if (l.label == "Listening" || typed_end) && !task_active {
                                 turn_started_at = None;
                                 turn_trace = TaskTrace::default();
                                 turn_answers.clear();
                                 turn_error = None;
                             }
                             busy_label = next_busy;
-                            if matches!(
-                                l.label.as_str(),
-                                "Listening" | "Thinking" | "Working" | "Waiting for you"
-                            ) {
+                            if typed_end
+                                || matches!(
+                                    l.label.as_str(),
+                                    "Listening" | "Thinking" | "Working" | "Waiting for you"
+                                )
+                            {
                                 let _ = app.emit_to(
                                     "island",
                                     "live",
@@ -4597,6 +4837,7 @@ fn execute_live(
                 return Err(format!("{err_prefix}：{raw_err}"));
             }
 
+            typed.reset();
             if task_active || busy_label {
                 let _ = app.emit_to(
                     "island",
@@ -7214,6 +7455,53 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
         let scrubbed_long = friendly_problem(&long_secret, "openai");
         assert!(!scrubbed_long.contains(&synth_sk));
         assert!(!scrubbed_long.contains("sk-live"));
+    }
+
+    #[test]
+    fn typed_stop_needs_the_current_server_target_and_never_arms_a_repeat() {
+        let make = |c: char, task_id| TaskStopTarget {
+            stop_ref: c.to_string().repeat(32).try_into().unwrap(),
+            task_id,
+        };
+        let mut s = StopTicket::default();
+        let a = make('a', Some(1));
+        let b = make('b', Some(2));
+        s.offer(&a);
+        assert!(s.value.is_none());
+        s.task(Some(1));
+        assert!(s.value.is_none());
+        s.offer(&b);
+        assert!(s.value.is_none());
+        s.offer(&a);
+        let first = s.value.clone().unwrap();
+        s.task(Some(1));
+        s.offer(&a);
+        assert_eq!(s.value.as_deref(), Some(first.as_str()));
+        s.task(Some(2));
+        s.offer(&b);
+        assert!(s.take(&first).is_none());
+        let second = s.value.clone().unwrap();
+        assert_eq!(s.take(&second), Some(b.clone()));
+        s.offer(&b);
+        assert!(s.take(&second).is_none());
+        assert!(s.pending());
+        s.offer(&make('c', Some(2)));
+        assert!(!s.pending());
+        assert_ne!(s.value.as_deref(), Some(second.as_str()));
+        s.task(None);
+        let fast = make('d', None);
+        s.offer(&fast);
+        assert!(s.value.is_none());
+        s.label("Working");
+        assert!(s.value.is_none());
+        s.offer(&fast);
+        let third = s.value.clone().unwrap();
+        s.offer(&make('e', None));
+        assert!(s.take(&third).is_none());
+        assert!(s.value.is_some());
+        s.label("Listening");
+        s.offer(&fast);
+        assert!(s.value.is_none());
     }
 
     #[test]

@@ -95,6 +95,7 @@ struct AgentIsland: View {
         }
         .onExitCommand {
             if case .approval(let c) = session.content { state.decline(c) }
+            else if let editor = session.stopEditor { session.cancelStop(editor) }
             else if inPlaceTyping { session.toggleEditing() }
             else { session.send(state.canStop ? .stop : .dismiss) }
         }
@@ -226,7 +227,16 @@ struct AgentIsland: View {
             if !inPlaceTyping { markSlot }
             switch phase {
             case .typing:
-                if inPlaceTyping {
+                if let editor = session.stopEditor {
+                    Text(tr("输入 stop ↵", "Type stop ↵")).font(T.callout).fixedSize()
+                    StopTaskField(
+                        submit: { session.submitStop($0, in: editor) },
+                        cancel: { session.cancelStop(editor) }
+                    )
+                    .id(editor.id)
+                    .frame(maxWidth: .infinity, maxHeight: 22)
+                    icon("xmark", tr("返回任务", "Back to task")) { session.cancelStop(editor) }
+                } else if inPlaceTyping {
                     let empty = state.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     HStack(spacing: 6) {
                         TextField(placeholder, text: $state.draft)
@@ -336,6 +346,11 @@ struct AgentIsland: View {
             let showResume = !state.live && state.usesUnifiedIsland && !state.listening && !state.awaitingLiveStart
                 && !state.needsRaixisSignIn && (phase == .listening || inPlaceTyping || phase == .ready)
             if taskStop {
+                if (phase == .working || phase == .processing), let task = session.typedStopTask {
+                    icon("keyboard", tr("键入 stop 停止当前任务", "Type stop to stop this task")) {
+                        session.openStopEditor(for: task)
+                    }
+                }
                 if state.live {
                     pauseListeningButton
                 } else if state.usesUnifiedIsland && !state.listening && !state.awaitingLiveStart && !state.needsRaixisSignIn {
@@ -485,6 +500,7 @@ struct AgentIsland: View {
                 .fixedSize()
             ForEach(AppState.starterTasks) { item in
                 Button {
+                    guard session.stopEditor == nil else { return }
                     session.runStarter(item.prompt)
                 } label: {
                     Text(item.title)
@@ -680,6 +696,60 @@ struct AgentIsland: View {
             .buttonStyle(SeedIconButton(size: 28)).accessibilityLabel(name).help(name)
     }
 
+}
+
+/// A local one-line command, never bound to the user's draft. Keep the
+/// complete backing string so pasted line breaks cannot turn into "stop".
+private struct StopTaskField: NSViewRepresentable {
+    let submit: (String) -> Void
+    let cancel: () -> Void
+
+    final class Field: NSTextView {
+        var submit: ((String) -> Void)?
+        var cancel: (() -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard let window else { return }
+            DispatchQueue.main.async { [weak self, weak window] in
+                guard let self, let window, self.window === window, window.canBecomeKey else { return }
+                window.makeFirstResponder(self)
+            }
+        }
+
+        override func keyDown(with event: NSEvent) {
+            // The input method gets its own Return and Escape first.
+            guard !hasMarkedText() else { super.keyDown(with: event); return }
+            switch event.keyCode {
+            case 36, 76:  // Return / keypad Enter
+                guard !event.isARepeat, event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty
+                else { return }
+                submit?(string)
+            case 53: cancel?()
+            default: super.keyDown(with: event)
+            }
+        }
+    }
+
+    func makeNSView(context: Context) -> Field {
+        let field = Field()
+        field.isRichText = false
+        field.isAutomaticTextReplacementEnabled = false
+        field.isAutomaticSpellingCorrectionEnabled = false
+        field.drawsBackground = false
+        field.textColor = .white
+        field.insertionPointColor = .white
+        field.font = .systemFont(ofSize: 14)
+        field.textContainer?.maximumNumberOfLines = 1
+        field.textContainer?.lineBreakMode = .byTruncatingTail
+        field.setAccessibilityLabel(tr("键入 stop 并按回车", "Type stop and press Return"))
+        return field
+    }
+
+    func updateNSView(_ field: Field, context: Context) {
+        field.submit = submit
+        field.cancel = cancel
+    }
 }
 
 private final class VoiceprintLiveState {

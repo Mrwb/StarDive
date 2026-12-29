@@ -117,7 +117,7 @@ final class IslandSession: ObservableObject {
     /// Show Day-1 clickable starter tasks beneath the idle/typing pill until
     /// the user has completed 3 tasks or dismissed the row.
     var showsStarterRow: Bool {
-        state.showsStarterCards
+        stopEditor == nil && state.showsStarterCards
             && !state.needsRaixisSignIn
             && !state.live
             && !state.listeningPaused
@@ -258,6 +258,56 @@ final class IslandSession: ObservableObject {
     private var refreshQueued = false
     private var hovering = false
     private var editing = false
+
+    /// Separate from the normal draft. Neither closing nor submitting a
+    /// stale editor can turn its text into a request for the next task.
+    struct StopEditor: Equatable {
+        let task: UUID
+        let id = UUID()
+
+        static func matches(_ raw: String) -> Bool {
+            raw.utf8.allSatisfy { $0 < 128 }
+                && raw.trimmingCharacters(in: CharacterSet(charactersIn: " \t")).lowercased() == "stop"
+        }
+    }
+
+    @Published private(set) var stopEditor: StopEditor?
+
+    // Rendering the island must not rediscover recipients or read configuration.
+    // Check the full disclosure on opening and again on Return.
+    var typedStopTask: UUID? {
+        guard state.status == .connected, state.mode == .background, state.onboarded, !state.firstLook,
+              !state.needsRaixisSignIn, !state.raixisSigningOut, !state.needsDisclosure, state.consent.accepted != nil,
+              state.pendingText.isEmpty, !state.waitingForDecision, !state.listening, !state.awaitingLiveStart,
+              state.questionOptions.isEmpty, state.turnProgress != .question, !state.reviewingReplay,
+              !state.recordingOrSaving, !state.usesRaixis || state.raixisStatus.isSignedIn,
+              let client = state.session, let session = state.brainSession, !session.isEmpty, client.sessionID == session,
+              let target = client.typedStopTarget,
+              state.current?.run == TaskBook.run(session: session, task: target.id) else { return nil }
+        return target.activation
+    }
+
+    func openStopEditor(for task: UUID) {
+        guard stopEditor == nil, typedStopTask == task, state.disclosureAccepted else { return }
+        editing = false
+        stopEditor = StopEditor(task: task)
+        refresh()
+    }
+
+    func submitStop(_ raw: String, in editor: StopEditor) {
+        guard phase == .typing, stopEditor == editor, StopEditor.matches(raw) else { return }
+        guard typedStopTask == editor.task, state.disclosureAccepted else { cancelStop(editor); return }
+        state.requestTypedStop(editor.task)
+        cancelStop(editor)
+    }
+
+    func cancelStop(_ editor: StopEditor) {
+        guard stopEditor == editor else { return }
+        stopEditor = nil
+        finishEditing()
+        refresh()
+    }
+
     private var presented = false
     private var invitation = false
     private var awaitingSpeech = false
@@ -364,6 +414,10 @@ final class IslandSession: ObservableObject {
                 }
             }
         case .edit:
+            if let task = typedStopTask {
+                openStopEditor(for: task)
+                return
+            }
             state.cancelLiveStart()
             presented = true
             invitation = false
@@ -389,6 +443,7 @@ final class IslandSession: ObservableObject {
             state.stopListening()
             if !state.answerIsProblem { waitForSpeech() }
         case .stop:
+            stopEditor = nil
             state.stop()
             cancelWait()
             editing = false
@@ -417,7 +472,9 @@ final class IslandSession: ObservableObject {
     }
 
     func toggleEditing() {
-        if editing {
+        if let stopEditor {
+            cancelStop(stopEditor)
+        } else if editing {
             editing = false
             finishEditing()
             refresh()
@@ -452,6 +509,7 @@ final class IslandSession: ObservableObject {
     }
 
     func submit() {
+        guard stopEditor == nil else { return }
         let request = state.draft
         guard !request.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               state.pendingDecision == nil else { return }
@@ -589,6 +647,11 @@ final class IslandSession: ObservableObject {
     /// Resolve the real session after a batch of Published changes. No elapsed
     /// timer, transcript, prior task or view model can manufacture a success.
     func refresh() {
+        if let editor = stopEditor {
+            if typedStopTask == editor.task { set(.typing); return }
+            stopEditor = nil
+            finishEditing()
+        }
         guard state.onboarded, !state.firstLook else { set(.hidden); return }
         if let decision = state.pendingDecision {
             if lastDecision != decision.start { finishEditing(); lastDecision = decision.start }
