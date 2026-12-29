@@ -8,6 +8,7 @@ import pytest
 from freefall.providers import _http
 from freefall.providers.anthropic import AnthropicProvider
 from freefall.providers.base import Message, ProviderError
+from freefall.providers.deepseek import DeepSeekProvider
 from freefall.providers.gemini import GeminiProvider
 from freefall.providers.gemini_computer_use import GeminiComputerUseProvider
 from freefall.providers.openai_compatible import OpenAICompatibleProvider
@@ -64,6 +65,36 @@ def test_adapter_releases_response_before_returning(monkeypatch, adapter, delta,
                 with pytest.raises(ProviderError):
                     await anext(stream)
             # Closing at asyncio.run shutdown is too late for another request.
+            assert closed == [True]
+
+    asyncio.run(asyncio.wait_for(run(), 2))
+
+
+@pytest.mark.parametrize("status,expected", [(200, "DeepSeek stream failed"), (403, "HTTP 403 from fixture.invalid")])
+def test_deepseek_errors_stay_private_and_close_without_desktop_mode(monkeypatch, status, expected):
+    monkeypatch.delenv("STARDIVE_DESKTOP_UI", raising=False)
+    error = b'{"error":{"message":"private diagnostic"}}'
+    closed = []
+
+    class Reply(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            if status == 200:
+                yield b"data: " + error + b"\r"
+                pytest.fail("read beyond the in-band error")
+            yield error
+
+        async def aclose(self):
+            closed.append(True)
+
+    async def run():
+        transport = httpx.MockTransport(lambda _: httpx.Response(status, stream=Reply()))
+        async with httpx.AsyncClient(transport=transport) as client:
+            monkeypatch.setattr(_http, "client", lambda _: client)
+            provider = DeepSeekProvider("test", "fixture", "https://fixture.invalid")
+            with pytest.raises(ProviderError) as failure:
+                await anext(provider.stream([Message("user", "hello")]))
+            assert str(failure.value) == expected
+            assert failure.value.status == (403 if status == 403 else None)
             assert closed == [True]
 
     asyncio.run(asyncio.wait_for(run(), 2))
