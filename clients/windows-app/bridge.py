@@ -472,13 +472,6 @@ def live_route(speech, profile):
     return "Raixis-Live"
 
 
-def text_live_provider(provider, mode, profile):
-    """Route typed commands through hosted Qwen Live when the verified account supports it."""
-    if provider == "raixis" and mode in ("drive", "background") and profile and profile.get("qwenRealtime") is True:
-        return RAIXIS_QWEN_LIVE
-    return None
-
-
 def key_path(provider):
     if provider not in DIRECT and provider != "seed":
         raise Failure("未知密钥类型。")
@@ -704,12 +697,6 @@ def key_settings(req):
         raise Failure("无法更新本机加密密钥，请检查 Windows 用户权限。") from None
 
 
-def task_base_url(provider, req):
-    if provider == "raixis" or is_official_build():
-        return None
-    return check_custom_base_url(provider, req.get("baseUrl"))
-
-
 def task_service(provider, req):
     """Select the disclosed task destination. No key comes from the task request."""
     if provider == "raixis":
@@ -803,40 +790,6 @@ def problem(message, provider="raixis"):
     if "402" in message or "积分" in message:
         return "请检查锐识积分余额。"
     return "模型请求未完成，请检查网络和服务状态。"
-
-
-def first_key_refused(phases):
-    # Only a rejected *first* key batch is safe to re-plan. Never replay an
-    # accepted action, a click, an uncertain submission or a stopped session.
-    inputs = [
-        p
-        for p in phases
-        if p in ("press", "click", "type", "scroll", "move", "drag", "step") or p.startswith(("refused_", "ack_"))
-    ]
-    return (
-        inputs == ["press", "refused_off_target_window"]
-        and phases.count("refused") == 1
-        and phases[-1:] == ["task_stopped"]
-        and not set(phases).intersection({"accepted", "manual", "pipe", "escape", "monitor", "approved", "denied"})
-    )
-
-
-def task_args(mode, app, text, *, island=False):
-    if mode not in MODES or not text.strip() or len(text) > 2000 or "\0" in text:
-        raise Failure("请检查操作模式和指令。")
-    if app:
-        raise Failure("仅支持共享一个屏幕，请重新选择共享范围。")
-    if island and any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in text):
-        raise Failure("请使用单行指令。")
-    if not island and mode == "drive":
-        raise Failure("请从小岛提交前台指令。")
-    args = []
-    if island:
-        args.append("--island-task")
-    elif mode == "background":
-        args.append("--desktop-background")
-    cli_mode = "drive" if (island or mode == "background") else mode
-    return args + ["--mode", cli_mode, "--seconds", "150", "--yes"] + ([] if island else ["--text", text])
 
 
 def scope(req):
@@ -969,19 +922,6 @@ REASONS = {
     "refused": "操作被拒绝，未确认最终效果。",
 }
 
-MAX_TURNS_RE = re.compile(r"\bStopped after (\d+) turns?\b(?:\s*\(extended (\d+)\))?", re.I)
-
-
-def max_turns_notice(message):
-    match = MAX_TURNS_RE.search(message or "")
-    if not match:
-        return REASONS["max_turns"]
-    turns = int(match.group(1))
-    extended = int(match.group(2)) if match.group(2) else 0
-    if extended > 0:
-        return f"已执行 {turns} 步（已自动延长 {extended} 步），仍未完成，请核对当前画面。"
-    return f"已执行 {turns} 步，达到当前步数上限，请核对当前画面。"
-
 
 def terminal(output, code):
     # Only the native client's machine channel is read. Never parse say/log/stderr.
@@ -1004,39 +944,6 @@ def terminal(output, code):
         return "connection"
     results = [s for s in lines if s in ("SD accepted", "SD refused")]
     return "refused" if results and results[-1] == "SD refused" else "done"
-
-
-def _clean_options(raw):
-    if not isinstance(raw, list):
-        return []
-    out = []
-    seen = set()
-    for item in raw:
-        if not isinstance(item, str):
-            continue
-        cleaned = " ".join(item.split()).strip()
-        if not cleaned or len(cleaned) > 64:
-            continue
-        key = cleaned.casefold()
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(cleaned)
-        if len(out) >= 4:
-            break
-    return out
-
-
-def local_model(req):
-    from freefall.audio import windows_asr as asr
-
-    spec = req.get("asrModel", asr.DEFAULT)
-    if spec != asr.DEFAULT:
-        if spec not in (asr.SMALL, asr.LARGE):
-            raise Failure("请选择支持的本机语音模型。")
-        if not asr.installed(spec):
-            raise Failure("请先在「模型与语音 → 语音」下载所选千问模型。")
-    return spec
 
 
 def run(req, extra=b""):
@@ -1390,37 +1297,6 @@ def _history_transaction(action, new=None):
             if storage.read_existing(file) == raw:
                 file.unlink()
         return items
-
-
-def record_history_entry(req, *, status, result, started):
-    import uuid
-
-    from freefall.redact import redact
-
-    title = redact(str(req.get("text") or "").strip())[:200]
-    if not title:
-        return
-    entry = dict(
-        id=uuid.uuid4().hex,
-        title=title,
-        status=status,
-        mode=str(req.get("mode") or "drive"),
-        provider=str(req.get("provider") or "raixis"),
-        scope=str(req.get("label") or req.get("scope") or ""),
-        result=redact(str(result or "").strip())[:600],
-        startedAt=int(started * 1000),
-        durationMs=max(0, int((time.time() - started) * 1000)),
-    )
-    try:
-        _history_transaction("append", entry)
-    except (OSError, ValueError, RecursionError):
-        # This bridge exits after each task. Preserve only the delta for retry.
-        try:
-            _stage_history(entry)
-        except (OSError, ValueError):
-            emit("status", text="任务记录未保存，请检查存储权限。")
-        else:
-            emit("status", text="任务记录已暂存，恢复访问后请刷新任务记录。")
 
 
 def handle_history(req):
@@ -2113,28 +1989,6 @@ def _delete_voice_profile(*, mic_uid=None):
     _voice_profile_store(mic_uid=mic_uid).delete()
     cleanup_legacy_windows_profiles()
     return _voice_profile_status(mic_uid=mic_uid)
-
-
-def filter_voice_pcm(pcm: bytes, *, mic_uid=None) -> bytes:
-    """Filter single-shot 24 kHz PCM16 audio with strict FireRedVAD + optional ERes2NetV2 owner check."""
-    from freefall.audio import speaker_embedding as speaker
-    from freefall.audio.speaker_profile import SpeakerProfileError, WindowsVoiceFilter
-
-    store = _voice_profile_store(mic_uid=mic_uid)
-    try:
-        profile = store.load(expected_model_sha256=speaker.MODEL_SHA256)
-    except SpeakerProfileError:
-        raise Failure("本机声纹无法读取，请前往「设置 → 语音」删除并重新录制。") from None
-    encoder = None
-    if profile is not None and profile.enabled:
-        root = speaker.default_speaker_models_root()
-        if not speaker.models_ready(root):
-            raise Failure("本机个人声纹模型未就绪，请前往「设置 → 语音」修复或关闭个人声纹。")
-        encoder = speaker.SpeakerEncoder(root)
-    try:
-        return WindowsVoiceFilter(profile=profile, encoder=encoder).process(pcm)
-    except SpeakerProfileError as exc:
-        raise Failure(str(exc)) from None
 
 
 def speech_language(req):
