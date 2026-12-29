@@ -82,6 +82,23 @@ struct IslandDragRepositionTests {
         #expect(placement.frame(size: size, visible: visible, displayKey: "main") == defaultFrame)
     }
 
+    @Test func oddWidthDisplayPreservesTheReleasedOriginAndSnapsAtEightPoints() {
+        let suite = "IslandDragRepositionTests.\(UUID().uuidString)"
+        let store = UserDefaults(suiteName: suite)!
+        defer { store.removePersistentDomain(forName: suite) }
+        let visible = NSRect(x: 0, y: 0, width: 1441, height: 900)
+        let size = CGSize(width: 412, height: 58)
+        let placement = IslandPlacement(store: store)
+        let anchor = placement.frame(size: size, visible: visible, displayKey: "main")
+        let moved = anchor.offsetBy(dx: 90, dy: -50)
+        placement.save(frame: moved, visible: visible, displayKey: "main")
+        let reloaded = IslandPlacement(store: store)
+        #expect(reloaded.frame(size: size, visible: visible, displayKey: "main") == moved)
+
+        reloaded.save(frame: anchor.offsetBy(dx: 8, dy: 0), visible: visible, displayKey: "main")
+        #expect(!reloaded.hasCustomOffset(for: "main"))
+    }
+
     @Test func cornerAnswerDodgesCustomDraggedTopRightIslandAndMenuShowsReset() {
         let suite = "IslandDragRepositionTests.\(UUID().uuidString)"
         let store = UserDefaults(suiteName: suite)!
@@ -104,6 +121,26 @@ struct IslandDragRepositionTests {
         #expect(!AgentIsland(session: island).moreMenuSections.flatMap(\.items).contains { $0.id == "reset-position" })
         island.updateCustomPosition(true)
         #expect(AgentIsland(session: island).moreMenuSections.flatMap(\.items).contains { $0.id == "reset-position" })
+    }
+
+    @Test func draggedIslandLeavesApprovalControlsVisibleWhenTheCardCannotFitBelow() {
+        let visible = NSRect(x: -1280, y: 20, width: 1280, height: 560)
+        let pill = NSRect(x: -428, y: 255, width: 412, height: 58)
+        let size = IslandPhase.approval.size
+        let card = CornerAnswerPanel.position(size: size, visible: visible, pill: pill)
+        #expect(visible.contains(card))
+        #expect(card.size == size)
+        #expect(card.maxX <= pill.minX - 12)
+    }
+
+    @Test func narrowDisplayCanPlaceTheAnswerAboveTheDraggedIsland() {
+        let visible = NSRect(x: 32, y: -560, width: 720, height: 560)
+        let pill = NSRect(x: 324, y: -345, width: 412, height: 58)
+        let size = IslandPhase.reply.size
+        let card = CornerAnswerPanel.position(size: size, visible: visible, pill: pill)
+        #expect(visible.contains(card))
+        #expect(card.size == size)
+        #expect(card.minY >= pill.maxY + 12)
     }
 
     @Test func draggingPanelSuppressesPausedAutoDismissTimer() {

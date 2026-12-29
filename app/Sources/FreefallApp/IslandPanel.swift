@@ -50,11 +50,21 @@ final class CornerAnswerPanel: PinnedSurfacePanel {
     }
 
     static func position(size: CGSize, visible: NSRect, pill: NSRect) -> NSRect {
-        var rect = PinnedSurfaceController.topRightFrame(size: size, visible: visible)
-        if rect.intersects(pill.insetBy(dx: -12, dy: -12)) {
-            rect.origin.y = pill.minY - 12 - rect.height
+        let card = PinnedSurfaceController.topRightFrame(size: size, visible: visible)
+        guard card.intersects(pill.insetBy(dx: -12, dy: -12)) else { return card }
+        // A dragged island may sit too low for the card to fit below it.
+        // Try another side before clamping the card back over the controls.
+        for gap: CGFloat in [12, 0] {
+            let below = card.offsetBy(dx: 0, dy: pill.minY - gap - card.maxY)
+            if visible.contains(below) { return below }
+            let above = card.offsetBy(dx: 0, dy: pill.maxY + gap - card.minY)
+            if visible.contains(above) { return above }
+            let left = card.offsetBy(dx: pill.minX - gap - card.maxX, dy: 0)
+            if visible.contains(left) { return left }
+            let right = card.offsetBy(dx: pill.maxX + gap - card.minX, dy: 0)
+            if visible.contains(right) { return right }
         }
-        return CommandBox.clamped(rect, to: visible)
+        return CommandBox.clamped(card.offsetBy(dx: 0, dy: pill.minY - 12 - card.maxY), to: visible)
     }
 
     func sync(visible: NSRect, pill: NSRect) {
@@ -125,7 +135,11 @@ final class IslandPlacement {
     }
 
     func frame(size: CGSize, visible: NSRect, displayKey: String) -> NSRect {
-        let offset = offsets[displayKey] ?? Offset(centerX: 0, topInset: Self.defaultTopInset)
+        Self.frame(size: size, visible: visible, offset: offsets[displayKey])
+    }
+
+    private static func frame(size: CGSize, visible: NSRect, offset: Offset?) -> NSRect {
+        let offset = offset ?? Offset(centerX: 0, topInset: Self.defaultTopInset)
         let raw = NSRect(
             x: (visible.midX + offset.centerX - size.width / 2).rounded(),
             y: (visible.maxY - offset.topInset - size.height).rounded(),
@@ -137,12 +151,12 @@ final class IslandPlacement {
 
     func save(frame: NSRect, visible: NSRect, displayKey: String) {
         let clamped = CommandBox.clamped(frame, to: visible)
-        let centerX = (clamped.midX - visible.midX).rounded()
-        let topInset = (visible.maxY - clamped.maxY).rounded()
-        if abs(centerX) <= Self.snapThreshold && abs(topInset - Self.defaultTopInset) <= Self.snapThreshold {
+        let anchor = Self.frame(size: frame.size, visible: visible, offset: nil)
+        if abs(clamped.midX - anchor.midX) <= Self.snapThreshold && abs(clamped.maxY - anchor.maxY) <= Self.snapThreshold {
             offsets.removeValue(forKey: displayKey)
         } else {
-            offsets[displayKey] = Offset(centerX: centerX, topInset: topInset)
+            // The display and pill centers can differ by half a point. Round only the rendered origin.
+            offsets[displayKey] = Offset(centerX: clamped.midX - visible.midX, topInset: visible.maxY - clamped.maxY)
         }
         persist()
     }
