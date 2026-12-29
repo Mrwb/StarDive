@@ -5,13 +5,13 @@ import Foundation
 /// Feedback belongs to the current turn. An open microphone is independent
 /// of execution and stays visible while the command or approval owns the mark.
 enum TurnProgress: Equatable {
-    case idle, thinking, working, waiting, question, failedStep, done
+    case idle, thinking, working, waiting, question, done
 }
 
 extension AppState {
     var automaticIslandVoice: Bool {
         guard !voiceKeptLocal, !voiceStaysLocal, provider != "Demo" else { return false }
-        if usesSkydive { return hostedSkydive || realtimeOnWake == LiveProviders.qwenDirect }
+        if usesStarDive { return hostedStarDive || realtimeOnWake == LiveProviders.qwenDirect }
         return usesSeedModel ? usesDoubaoLive : realtimeOnWake == selectedLiveProvider
     }
 
@@ -19,21 +19,21 @@ extension AppState {
     /// continuous voice). Legacy `.ready` / `.invitation` / standalone typing
     /// windows are retired in this mode.
     var usesUnifiedIsland: Bool {
-        edition == .official || automaticIslandVoice || (usesSkydive && !voiceKeptLocal && !voiceStaysLocal)
+        edition == .official || automaticIslandVoice || (usesStarDive && !voiceKeptLocal && !voiceStaysLocal)
     }
 
     func progress(_ next: TurnProgress) {
-        guard next != turnProgress || next == .failedStep else { return }
+        guard next != turnProgress else { return }
         progressTimer?.cancel()
         progressTimer = nil
         turnProgress = next
-        guard next == .failedStep || next == .done else { return }
+        guard next == .done else { return }
         let timer = DispatchWorkItem { [weak self] in
             guard let self, turnProgress == next else { return }
-            progress(next == .failedStep && current != nil ? .thinking : .idle)
+            progress(.idle)
         }
         progressTimer = timer
-        DispatchQueue.main.asyncAfter(deadline: .now() + (next == .done ? 0.96 : 1.15), execute: timer)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.96, execute: timer)
     }
 }
 
@@ -50,7 +50,6 @@ extension IslandSession {
         if state.listening { return microphoneSignal }
         switch state.turnProgress {
         case .question, .waiting: return .waiting
-        case .failedStep: return .error
         case .done: return .done
         case .working: return .working
         case .thinking: return .thinking

@@ -1,28 +1,27 @@
-"""Local speech scheduling. No microphone, model weights, gateway or desktop."""
+"""Removed legacy STARDIVE_WINDOWS_ASR env branch no longer blocks live_start."""
 
-import threading
-from types import SimpleNamespace as NS
-from unittest.mock import AsyncMock, Mock
+import asyncio
+from unittest.mock import AsyncMock
 
-from freefall.audio import windows_asr
-from freefall.server import windows_ui
+from freefall.config import Config
+from freefall.server.session import Session
 
 
-def test_prepare_local_only_once_and_match_language(monkeypatch):
-    ready = threading.Event()
-    model = NS(warm=AsyncMock(side_effect=ready.set))
-    factory = Mock(side_effect=[model, object(), object()])
-    monkeypatch.setattr(windows_asr, "recognizer", factory)
-    monkeypatch.setattr(windows_ui, "_prepared_asr", None)
+def test_legacy_windows_asr_env_does_not_block_live_start(monkeypatch):
     monkeypatch.setenv("STARDIVE_LIVE", "1")
-    monkeypatch.delenv("STARDIVE_WINDOWS_ASR", raising=False)
-    windows_ui.prepare_asr()
-    factory.assert_not_called()
-    monkeypatch.setenv("STARDIVE_WINDOWS_ASR", windows_asr.SMALL)
-    monkeypatch.setenv("STARDIVE_SPEECH_LANGUAGE", "zh")
-    windows_ui.prepare_asr()
-    assert ready.wait(3)
-    assert windows_ui.take_asr(windows_asr.SMALL, "zh") is model
-    assert windows_ui.take_asr(windows_asr.SMALL, "zh") is not model
-    monkeypatch.setattr(windows_ui, "_prepared_asr", (windows_asr.SMALL, "zh", model))
-    assert windows_ui.take_asr(windows_asr.SMALL, "en") is not model
+    monkeypatch.setenv("STARDIVE_WINDOWS_ASR", "sensevoice:small")
+
+    async def run():
+        s = Session(Config(provider="fake", decider="fake"))
+        try:
+            s.emit = AsyncMock()
+            s.live = object()
+            await s.live_start()
+            s.emit.assert_awaited_once()
+            assert s.emit.await_args.args == ("live.state",)
+            assert s.emit.await_args.kwargs["on"] is True
+        finally:
+            s.live = None
+            await s.close()
+
+    asyncio.run(run())

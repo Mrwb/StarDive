@@ -154,19 +154,6 @@ def _desktop_profile(cfg: Config, overrides: dict, app_spec: str | None) -> None
     app = os.environ.get("FREEFALL_EXIT_WITH_APP") == "1"
     spec = app_spec if app and app_spec else cfg.provider
     vendor = split_spec(spec)[0]
-    if vendor == "deepseek" and app and os.environ.get("STARDIVE_DESKTOP_UI") == "1":
-        # The Windows task dialog authorizes only this visual planner.
-        cfg.provider = spec
-        cfg.provider_note = ""
-        cfg.confirmations = True
-        cfg.pointer = cfg.live_provider = ""
-        cfg.grounder = spec
-        cfg.decider = "local"
-        cfg.stt = "off"
-        cfg.allowed_providers = []
-        cfg.allowed_deciders = []
-        cfg.key_envs["deepseek"] = ["DEEPSEEK_API_KEY"]
-        return
     if vendor not in ("ark", "raixis", "bailian"):
         if raixis_auth.is_official_build():
             return
@@ -812,7 +799,7 @@ def pointer_check(cfg: Config, probe=None) -> tuple[str, str | None]:
     line = f"{url} ok, {status}"
     if cleartext_remote(url):
         line += " (WARNING: ws:// to another host sends app frames unencrypted; use wss:// or an SSH tunnel)"
-    return line + ". Frames flow only from a client with a target app.", None
+    return line + ". Pointer lane is inactive in single-screen sessions.", None
 
 
 LOCAL_STT_START = (
@@ -1816,6 +1803,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="use a hosted safety checker or speech-to-text only when you named it (config file, "
         "FREEFALL_DECIDER / FREEFALL_STT or --decider / --stt), never just because its key is set",
     )
+    serve.add_argument(
+        "--external-control",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="enable or disable the local MCP control channel (default: off for app-owned brains)",
+    )
+    serve.add_argument(
+        "--secrets-stdin",
+        action="store_true",
+        help="read a single-line JSON secret payload from stdin before serving",
+    )
     serve.add_argument("--self-test", action="store_true", help=argparse.SUPPRESS)
     serve.set_defaults(func=cmd_serve)
     mic = sub.add_parser("mic-calibrate", help="Manage per-microphone acoustic calibration")
@@ -1839,9 +1837,14 @@ def build_parser() -> argparse.ArgumentParser:
     speaker.set_defaults(func=cmd_speaker_profile)
     actions = speaker.add_subparsers(dest="action", required=True)
     for action in ("status", "prepare", "delete"):
-        actions.add_parser(action)
-    actions.add_parser("toggle").add_argument("value", choices=("on", "off"))
-    actions.add_parser("enroll").add_argument("--rate", type=int, choices=(24000, 16000), default=24000)
+        sub_cmd = actions.add_parser(action)
+        sub_cmd.add_argument("--mic-uid", default=None)
+    toggle_cmd = actions.add_parser("toggle")
+    toggle_cmd.add_argument("value", choices=("on", "off"))
+    toggle_cmd.add_argument("--mic-uid", default=None)
+    enroll_cmd = actions.add_parser("enroll")
+    enroll_cmd.add_argument("--rate", type=int, choices=(24000, 16000), default=24000)
+    enroll_cmd.add_argument("--mic-uid", default=None)
 
     speech = sub.add_parser("speech-model", help="on-device speech-to-text: download, check or remove the model")
     speech.add_argument("action", choices=["install", "status", "remove"])
@@ -1891,6 +1894,14 @@ def build_parser() -> argparse.ArgumentParser:
     whoami = sub.add_parser("whoami", help="show the signed-in Raixis account and credit balance")
     whoami.add_argument("--json", action="store_true", help="machine-readable JSON output")
     whoami.set_defaults(func=cmd_whoami)
+
+    recharge_url_p = sub.add_parser(
+        "recharge-url",
+        help="request a short-lived one-time web handoff URL for StarDive credits recharge",
+    )
+    recharge_url_p.add_argument("--fallback-url", default=None, help="optional validated fallback recharge URL")
+    recharge_url_p.add_argument("--json", action="store_true", help="machine-readable JSON output")
+    recharge_url_p.set_defaults(func=cmd_recharge_url)
 
     feedback = sub.add_parser("feedback", help="submit feedback to Raixis (reads JSON payload from stdin with --stdin)")
     feedback.add_argument("--stdin", action="store_true", help="read a JSON payload object from stdin")
@@ -2286,10 +2297,15 @@ async def until_terminated(coro):
 
 
 def cmd_serve(args):
+    from freefall import secrets_store
     from freefall.config import _is_loopback
     from freefall.server import OWNER_TOKEN_ENV, serve
 
+    if getattr(args, "secrets_stdin", False) or os.environ.get(secrets_store.SECRETS_STDIN_ENV) == "1":
+        secrets_store.load_from_stdin()
     cfg = _command_config(args)
+    if getattr(args, "external_control", None) is not None:
+        cfg.external_control = bool(args.external_control)
     # A port outside 0-65535 reaches bind() as an OverflowError traceback, and
     # a host that cannot be resolved reaches it as socket.gaierror: both are
     # values the user typed, so validate them before login/startup.
@@ -2312,7 +2328,7 @@ def cmd_serve(args):
                 file=sys.stderr,
             )
             return 2
-        owner_token = os.environ.get(OWNER_TOKEN_ENV, "").strip()
+        owner_token = (secrets_store.peek_owner_token() or os.environ.get(OWNER_TOKEN_ENV, "")).strip()
         if not owner_token or len(owner_token) < 32:
             print(
                 f"error: --allow-remote requires {OWNER_TOKEN_ENV} (at least 32 characters)",
@@ -2333,12 +2349,7 @@ def cmd_serve(args):
     for note in serve_notes(cfg):
         print(f"note: {note}", flush=True)
     if os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
-        if sys.platform == "win32" and os.environ.get("STARDIVE_DESKTOP_UI") == "1":
-            from .server import windows_ui
-
-            windows_ui.start()
-        else:
-            exit_with_app()
+        exit_with_app()
     from .audio import local_speech
 
     if local_speech.is_local(cfg.stt):
@@ -2350,8 +2361,7 @@ def cmd_serve(args):
 
         try:
             print(
-                f"pointer lane: {cfg.pointer} at {pointer_url(cfg.pointer, cfg)} "
-                "(used only by clients with a target app)",
+                f"pointer lane: {cfg.pointer} at {pointer_url(cfg.pointer, cfg)} (inactive in single-screen mode)",
                 flush=True,
             )
         except PointerError as exc:
@@ -2395,18 +2405,19 @@ def cmd_serve(args):
         return 0
 
 
-def _mic_enroll(pcm):
+def _mic_enroll(pcm, *, mic_uid: str | None = None):
     from importlib.util import find_spec
 
     from .audio import speaker_embedding as speaker
-    from .audio.speaker_profile import MacSpeakerProfileStore
+    from .audio.speaker_profile import MacSpeakerProfileStore, normalize_speaker_mic_uid
 
     try:
         root = speaker.default_speaker_models_root()
         if not find_spec("sherpa_onnx") or not speaker.models_ready(root):
             return False, "请先准备本机声纹组件和模型。"
         vector = speaker.SpeakerEncoder(root).enroll_16k(pcm)
-        store = MacSpeakerProfileStore()
+        uid = normalize_speaker_mic_uid(mic_uid)
+        store = MacSpeakerProfileStore(mic_uid=uid) if uid else MacSpeakerProfileStore()
         enabled = store.status(expected_model_sha256=speaker.MODEL_SHA256) == "enabled"
         store.save_enrollment(vector, model_sha256=speaker.MODEL_SHA256, enabled=enabled)
         return True, "个人声纹已更新，开关保持原状。"
@@ -2454,7 +2465,7 @@ def cmd_mic_calibrate(args):
                 analysis = analyze_calibration(ambient, speech)
             store.save_calibration(uid, name, analysis)
             if args.also_enroll_speaker:
-                updated, note = _mic_enroll(speech)
+                updated, note = _mic_enroll(speech, mic_uid=uid)
         payload = store.status_payload(uid, name)
         payload.update(speaker_updated=updated, speaker_note=note)
         print(json.dumps(payload, ensure_ascii=False), flush=True)
@@ -2472,7 +2483,7 @@ def cmd_speaker_profile(args):
 
     from .audio import speaker_embedding as speaker
     from .audio.sources import resample
-    from .audio.speaker_profile import MacSpeakerProfileStore, SpeakerProfileError
+    from .audio.speaker_profile import MacSpeakerProfileStore, SpeakerProfileError, normalize_speaker_mic_uid
 
     root = speaker.default_speaker_models_root()
     runtime = find_spec("sherpa_onnx") is not None
@@ -2486,6 +2497,10 @@ def cmd_speaker_profile(args):
         raise SystemExit(1)
 
     try:
+        raw_uid = getattr(args, "mic_uid", None)
+        if raw_uid is not None and not raw_uid.strip():
+            raise ValueError
+        uid = normalize_speaker_mic_uid(raw_uid)
         if args.action == "prepare":
             previous = signal.signal(signal.SIGTERM, cancel)
             try:
@@ -2497,7 +2512,7 @@ def cmd_speaker_profile(args):
             print("error 请先准备声纹模型。", flush=True)
             return 1
 
-        store = MacSpeakerProfileStore()
+        store = MacSpeakerProfileStore(mic_uid=uid) if uid else MacSpeakerProfileStore()
         if args.action == "enroll":
             limit = args.rate * 2 * 16
             pcm = sys.stdin.buffer.read(limit + 1)
@@ -2525,6 +2540,7 @@ def cmd_speaker_profile(args):
                     "enabled": state == "enabled",
                     "broken": state == "broken",
                     "error": error,
+                    "mic_uid": uid or "default",
                 },
                 ensure_ascii=False,
             ),
@@ -2665,7 +2681,10 @@ def _print_raixis_account(account: dict[str, Any], *, heading: str | None = None
 
 
 def cmd_login(args) -> int:
-    from . import raixis_auth
+    from freefall import raixis_auth, secrets_store
+
+    if os.environ.get(secrets_store.SECRETS_STDIN_ENV) == "1":
+        secrets_store.load_from_stdin()
 
     def show_url(url: str) -> None:
         if args.json:
@@ -2702,14 +2721,22 @@ def cmd_login(args) -> int:
             print(f"error: {exc}", file=sys.stderr)
         return 3
     if args.json:
-        print(json.dumps({**account, "ok": True, "authenticated": True}, ensure_ascii=True))
+        payload = {**account, "ok": True, "authenticated": True}
+        if secrets_store.is_app_keychain_owned():
+            encoded = secrets_store.get_raixis_session()
+            if encoded:
+                payload["_raixis_session"] = encoded
+        print(json.dumps(payload, ensure_ascii=True))
         return 0
     _print_raixis_account(account, heading="Signed in to Raixis")
     return 0
 
 
 def cmd_whoami(args) -> int:
-    from . import raixis_auth
+    from freefall import raixis_auth, secrets_store
+
+    if os.environ.get(secrets_store.SECRETS_STDIN_ENV) == "1":
+        secrets_store.load_from_stdin()
 
     try:
         account = raixis_auth.fetch_account()
@@ -2720,14 +2747,41 @@ def cmd_whoami(args) -> int:
             emit(f"error: {exc}", file=sys.stderr)
         return 3
     if args.json:
-        print(json.dumps({**account, "ok": True, "authenticated": True}, ensure_ascii=True))
+        payload = {**account, "ok": True, "authenticated": True}
+        if secrets_store.is_app_keychain_owned() and secrets_store.raixis_session_dirty():
+            encoded = secrets_store.get_raixis_session()
+            if encoded:
+                payload["_raixis_session"] = encoded
+        print(json.dumps(payload, ensure_ascii=True))
         return 0
     _print_raixis_account(account)
     return 0
 
 
+def cmd_recharge_url(args) -> int:
+    from freefall import raixis_auth, secrets_store
+
+    if os.environ.get(secrets_store.SECRETS_STDIN_ENV) == "1":
+        secrets_store.load_from_stdin()
+
+    url = raixis_auth.request_recharge_url(fallback_url=getattr(args, "fallback_url", None))
+    if args.json:
+        payload = {"ok": True, "url": url}
+        if secrets_store.is_app_keychain_owned() and secrets_store.raixis_session_dirty():
+            encoded = secrets_store.get_raixis_session()
+            if encoded:
+                payload["_raixis_session"] = encoded
+        print(json.dumps(payload, ensure_ascii=True))
+        return 0
+    print(url)
+    return 0
+
+
 def cmd_logout(args) -> int:
-    from . import raixis_auth
+    from freefall import raixis_auth, secrets_store
+
+    if os.environ.get(secrets_store.SECRETS_STDIN_ENV) == "1":
+        secrets_store.load_from_stdin()
 
     try:
         result = raixis_auth.logout()

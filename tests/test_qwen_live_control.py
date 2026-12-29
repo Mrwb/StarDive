@@ -14,7 +14,7 @@ from test_qwen_direct_session import _StubAdapter, _jpeg
 
 def speech_gate():
     from freefall.audio.silero import SileroDetector
-    from freefall.skydive.audio_gate import AudioGate
+    from freefall.stardive.audio_gate import AudioGate
 
     # Synthetic sine waves exercise the real packet/onset gate with deterministic VAD.
     return AudioGate(SileroDetector(probability=lambda samples: 1))
@@ -100,7 +100,7 @@ def test_live_input_requires_ack_and_replans_on_latest_screen(outcome, tmp_path)
             assert not s.pending and not s.acting
             if outcome == "success":
                 assert client.commands == ["click 320 200", 'type "correct"']
-                assert client.answers == ["未能核实文字是否写入目标输入框。\n模型回复「verified」"]
+                assert client.answers == ["verified"]
             elif outcome == "frozen":
                 assert client.commands == ["click 320 200"] * 2
                 assert client.answers == ["ok"]
@@ -111,7 +111,7 @@ def test_live_input_requires_ack_and_replans_on_latest_screen(outcome, tmp_path)
             await agent.close()
         rows = [json.loads(line) for line in agent.flywheel.trajectory_path.read_text().splitlines()]
         if outcome == "success":
-            assert [r["payload"]["status"] for r in rows if r["kind"] == "turn_end"] == ["unknown"]
+            assert [r["payload"]["status"] for r in rows if r["kind"] == "turn_end"] == ["done"]
         if outcome == "takeover":
             assert agent.stats["takeovers"] == 1
             assert [r["payload"]["scope"] for r in rows if r["kind"] == "takeover"] == ["input"]
@@ -151,7 +151,7 @@ def test_stop_acknowledges_before_locked_history_and_disconnect_drains(tmp_path,
     import sqlite3
     from contextlib import closing
 
-    monkeypatch.setattr("freefall.skydive.context.load_or_create_local_key", lambda: bytes(32))
+    monkeypatch.setattr("freefall.stardive.context.load_or_create_local_key", lambda: bytes(32))
     path = tmp_path / "history.db"
 
     class Adapter(_StubAdapter):
@@ -221,13 +221,13 @@ def test_stop_acknowledges_before_locked_history_and_disconnect_drains(tmp_path,
 def test_interrupted_stop_still_finishes_the_writer_and_audio(tmp_path, monkeypatch):
     import sqlite3
 
-    from freefall.skydive.adapters.qwen_realtime import QwenRealtimeAdapter
+    from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter
 
     async def run():
         closing = asyncio.Event()
 
         from unittest.mock import AsyncMock
-        from test_skydive_ws_window import _Peer, _Turn
+        from test_stardive_ws_window import _Peer, _Turn
 
         class Socket(_Peer):
             async def close(self):
@@ -237,7 +237,7 @@ def test_interrupted_stop_still_finishes_the_writer_and_audio(tmp_path, monkeypa
         socket = Socket([_Turn("click 500 500", "点击")])
         socket.transport = None
         dial = AsyncMock(return_value=socket)
-        monkeypatch.setattr("freefall.skydive.adapters.qwen_realtime.ws_connect", dial)
+        monkeypatch.setattr("freefall.stardive.adapters.qwen_realtime.ws_connect", dial)
         client = Client("takeover")
         s = client.session
         agent = s.live = QwenDirectLiveAgent(
@@ -270,7 +270,7 @@ def test_interrupted_stop_still_finishes_the_writer_and_audio(tmp_path, monkeypa
 def test_direct_handshake_failure_closes_socket_and_store(monkeypatch, stage):
     import sqlite3
 
-    from freefall.skydive.adapters import qwen_realtime
+    from freefall.stardive.adapters import qwen_realtime
 
     class Socket:
         def __init__(self):
@@ -740,7 +740,7 @@ def test_voice_correction_prepares_only_the_connection(without_local_asr, monkey
     import base64
 
     from freefall.live.base import resample_pcm16
-    from freefall.skydive.adapters import qwen_realtime
+    from freefall.stardive.adapters import qwen_realtime
     from test_qwen_direct_session import _pcm24k_tone
 
     async def run():
@@ -868,7 +868,7 @@ def test_voice_correction_prepares_only_the_connection(without_local_asr, monkey
 
 
 def test_voice_barge_in_stops_pending_client_input_before_model_socket_close(without_local_asr):
-    from freefall.skydive.adapters.qwen_realtime import QwenRealtimeAdapter
+    from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter
     from test_qwen_direct_session import _pcm24k_tone
 
     async def run():
@@ -918,7 +918,7 @@ def test_voice_barge_in_stops_pending_client_input_before_model_socket_close(wit
 
 
 def test_second_takeover_during_close_cannot_reuse_the_previous_socket():
-    from freefall.skydive.adapters.qwen_realtime import QwenRealtimeAdapter
+    from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter
 
     async def run():
         closing = asyncio.Event()
@@ -951,7 +951,7 @@ def test_second_takeover_during_close_cannot_reuse_the_previous_socket():
 
 
 def test_nack_discards_unread_model_response_and_queued_voice():
-    from freefall.skydive.adapters.qwen_realtime import QwenRealtimeAdapter
+    from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter
 
     class Socket:
         def __init__(self):
@@ -1005,7 +1005,7 @@ def test_nack_discards_unread_model_response_and_queued_voice():
     ],
 )
 def test_live_response_status_controls_final_output(status, delta):
-    from freefall.skydive.adapters.qwen_realtime import QwenRealtimeAdapter
+    from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter
 
     class Socket:
         def __init__(self):
@@ -1076,7 +1076,7 @@ def test_direct_sends_detected_speech_early_only_in_the_native_session(monkeypat
 
         peer = Peer()
         dial = AsyncMock(return_value=peer)
-        monkeypatch.setattr("freefall.skydive.adapters.qwen_realtime.ws_connect", dial)
+        monkeypatch.setattr("freefall.stardive.adapters.qwen_realtime.ws_connect", dial)
         monkeypatch.setattr(Config, "api_key", lambda self, vendor: "offline")
         await s.live_start()
         try:
@@ -1086,26 +1086,30 @@ def test_direct_sends_detected_speech_early_only_in_the_native_session(monkeypat
             if case == "held":
                 s.frames_held = ("secure", s.clock.now())
             agent = s.live
-            agent.duplex.gate = speech_gate()
+            ctrl = agent.native_vad or agent.duplex
+            ctrl.gate = speech_gate()
             agent.feed_audio(bytes(960 * 10) + _pcm24k_tone(40))
-            await agent.duplex.events.join()
+            await ctrl.events.join()
             dial.assert_not_called()
             agent.feed_audio(_pcm24k_tone(300))
-            await agent.duplex.events.join()
-            assert agent.duplex.gate.state == "open"
+            await ctrl.events.join()
             if case == "held":
                 dial.assert_not_called()
                 assert not peer.sent and not peer.audio
                 assert agent.turn is None
                 agent.feed_audio(bytes(960 * 35))
-                await agent.duplex.events.join()
-                assert agent.duplex.gate.state == "closed"
+                await ctrl.events.join()
+                assert ctrl.gate.state == "closed"
                 assert not peer.audio
+            else:
+                assert ctrl.gate.state == "open"
             assert agent.turn is None
             if case == "direct":
                 await asyncio.wait_for(peer.appended.wait(), 2)
                 dial.assert_awaited_once()
-                assert peer.audio and {m["type"] for m in peer.sent} == {"session.update", "input_audio_buffer.append"}
+                sent_types = {m["type"] for m in peer.sent}
+                assert peer.audio and {"session.update", "input_audio_buffer.append"} <= sent_types
+                assert sent_types <= {"session.update", "input_audio_buffer.append", "input_image_buffer.append"}
             else:
                 dial.assert_not_called()
                 assert not peer.sent
@@ -1117,7 +1121,7 @@ def test_direct_sends_detected_speech_early_only_in_the_native_session(monkeypat
 
 @pytest.mark.parametrize("stop", ["takeover", "close"])
 def test_pending_live_audio_is_discarded_on_interrupt(stop):
-    from freefall.skydive.adapters.qwen_realtime import QwenRealtimeAdapter
+    from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter
 
     class Socket:
         def __init__(self):
@@ -1313,7 +1317,7 @@ def test_direct_click_keeps_model_frame_and_shot_pixels_through_a_refresh(origin
     import time
 
     from brain_host import as_brain_host
-    from freefall.skydive.dsl import ActionCommand
+    from freefall.stardive.dsl import ActionCommand
 
     as_brain_host(monkeypatch, "macos")
 
@@ -1352,7 +1356,7 @@ def test_direct_click_keeps_model_frame_and_shot_pixels_through_a_refresh(origin
 def test_direct_wait_wakes_on_a_settled_new_view_without_auto_wake(early_frame):
     import time
 
-    from freefall.skydive.dsl import ActionCommand
+    from freefall.stardive.dsl import ActionCommand
 
     async def run():
         client = Client("normal")
@@ -1495,7 +1499,7 @@ def test_live_final_review_belongs_to_the_authenticated_native_client(owner, dir
 
 @pytest.mark.parametrize("outcome", ["success", "frozen", "missing", "refused", "takeover"])
 def test_replay_correlates_voice_with_actual_result(tmp_path, outcome, capsys):
-    from freefall.skydive import __main__ as cli
+    from freefall.stardive import __main__ as cli
     from test_qwen_direct_session import _pcm24k_tone
 
     async def run():
@@ -1561,8 +1565,8 @@ def test_replay_correlates_voice_with_actual_result(tmp_path, outcome, capsys):
 
 
 def test_replay_distinguishes_history_step_from_original_frame(tmp_path, capsys):
-    from freefall.skydive.adapters.qwen_realtime import QwenRealtimeAdapter
-    from freefall.skydive.replay import replay
+    from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter
+    from freefall.stardive.replay import replay
 
     async def run():
         client = Client("success")
@@ -1630,7 +1634,7 @@ def test_replay_pins_actual_model_view_and_evidence_when_diff_skips_both(tmp_pat
     assert (episode / "frames/evidence_000001.jpg").read_bytes() == evidence
 
 
-@pytest.mark.parametrize("case", ["whole", "cropped", "app", "unknown", "invalid", "outside"])
+@pytest.mark.parametrize("case", ["whole", "cropped", "unknown", "invalid", "outside"])
 def test_model_grid_uses_current_shared_bounds_without_exposing_desktop_geometry(case):
     views = []
 
@@ -1649,11 +1653,8 @@ def test_model_grid_uses_current_shared_bounds_without_exposing_desktop_geometry
         client.frame(1)
         frame = s.ring.newest()
         frame.meta["display"] = 8 if case == "unknown" else 7
-        if case in ("cropped", "app", "invalid"):
+        if case in ("cropped", "invalid"):
             frame.meta["region"] = [-1500, 50, 960 if case != "invalid" else 0, 600]
-        if case == "app":
-            s.capture_mode = "app"
-            s.target_app = "FixtureApp"
         agent.update_pointer(500 if case == "outside" else -1440, 200, vx=9, vy=-4, display_size=(800, 600))
         try:
             await agent._run_utterance(None)
@@ -1675,9 +1676,9 @@ def test_model_grid_uses_current_shared_bounds_without_exposing_desktop_geometry
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("case", ["moved", "outside", "no_frame", "missing", "stale", "app", "switched"])
+@pytest.mark.parametrize("case", ["moved", "outside", "no_frame", "missing", "stale", "switched"])
 def test_audio_samples_shared_cursor_at_speech_end(case):
-    from freefall.skydive.audio import VADUtterance
+    from freefall.stardive.audio import VADUtterance
 
     class Model(_StubAdapter):
         async def stream_turn(self, **kwargs):
@@ -1698,9 +1699,6 @@ def test_audio_samples_shared_cursor_at_speech_end(case):
         client = Client("success")
         s = client.session
         s.displays = {7: dict(origin=[-1600, 0], width_pt=1600, height_pt=800)}
-        if case == "app":
-            s.capture_mode = "app"
-            s.target_app = "FixtureApp"
         agent = s.live = QwenDirectLiveAgent(s, adapter=Model(["click 500 500\n", "done ok\n"]))
 
         async def report(x):
@@ -1736,7 +1734,8 @@ def test_audio_samples_shared_cursor_at_speech_end(case):
                 assert not marked[1]
                 assert "cursor=(250,500)" in sent[0]
                 assert all("display_origin" not in text and "pt_per_px" not in text for text in sent)
-                assert "指代" in sent[0] and "click" in sent[0]
+                # Cursor deixis explanation lives once in static system prompt rather than repeating 90 chars per turn.
+                assert "表示语音结束时用户的鼠标位置" not in sent[0]
                 assert "cursor=" not in sent[1]
             else:
                 assert "cursor=" not in sent[0]
@@ -1748,7 +1747,7 @@ def test_audio_samples_shared_cursor_at_speech_end(case):
 
 @pytest.mark.parametrize("pending", [False, True])
 def test_barge_in_streams_directly_without_waiting_for_upstream_asr(without_local_asr, pending):
-    from freefall.skydive.adapters.qwen_realtime import QwenRealtimeAdapter
+    from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter
     from test_qwen_direct_session import _pcm24k_tone
 
     async def run():
@@ -2041,7 +2040,7 @@ def test_filler_keeps_the_pending_click_and_resumes_only_the_next_step(monkeypat
                 release.set()
                 await old
                 assert client.commands == ["click 320 200", 'type "next"']
-                assert client.answers == ["未能核实文字是否写入目标输入框。\n模型回复「ok」"]
+                assert client.answers == ["ok"]
                 assert agent.stats["turns"] == 1
         finally:
             release.set()
