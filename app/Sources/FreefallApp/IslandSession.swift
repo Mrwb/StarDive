@@ -115,7 +115,10 @@ final class IslandSession: ObservableObject {
         let content: IslandContent?
         let revision: UInt64
     }
-    @Published private(set) var corner: Corner?
+    @Published private(set) var corner: Corner? {
+        didSet { replySize = nil }
+    }
+    private var replySize: (size: CGSize, hasOptions: Bool)?
     private var dismissedCorner: Corner?
     private var lastCornerSize: CGSize = .zero
 
@@ -197,6 +200,14 @@ final class IslandSession: ObservableObject {
         if phase == .reply && state.surfaceStore.ephemeralSurface == nil {
             result.width = 380
         }
+        // Level changes refresh the same card. A surface may reuse its text at a different width.
+        let hasOptions = !state.questionOptions.isEmpty
+        if phase == .reply, let replySize, replySize.size.width == result.width, replySize.hasOptions == hasOptions {
+            return replySize.size
+        }
+        defer {
+            if phase == .reply { replySize = (result, hasOptions) }
+        }
         let text: String
         switch corner.content {
         case .approval(let decision): text = decision.question
@@ -212,7 +223,7 @@ final class IslandSession: ObservableObject {
             with: NSSize(width: result.width - 46, height: result.height),
             options: [.usesLineFragmentOrigin, .usesFontLeading],
             attributes: [.font: font, .paragraphStyle: style])
-        let optionRow: CGFloat = phase == .reply && !state.questionOptions.isEmpty ? 40 : 0
+        let optionRow: CGFloat = phase == .reply && hasOptions ? 40 : 0
         if phase == .reply && state.surfaceStore.ephemeralSurface != nil {
             result.height = min(340, max(172, ceil(measured.height) + 124))
             return result
