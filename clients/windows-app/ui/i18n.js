@@ -40,6 +40,7 @@
     "稳妥": "Careful",
     "快速": "Fast",
     "单次任务上限": "Task Token Limit",
+    "跟随本机配置": "Use local configuration",
     "无限制（默认）": "Unlimited (default)",
     "100 万 Token": "1M tokens",
     "200 万 Token": "2M tokens",

@@ -31,6 +31,13 @@ function island(prefs,reply,official=true,media={}){
 }
 const p={drive:true,mode:"drive",scope:"screen",label:"显示器 1",target:"screen-1",provider:"raixis"};
 const enter={key:"Enter",isTrusted:true};
+for(const [choice,expected] of [[undefined,undefined],[null,undefined],[false,undefined],["0",undefined],[250000,undefined],[0,0],[2000000,2000000]]){
+  const {ids,tasks}=island({...p,taskTokenLimit:choice});
+  ids.keyboard.onclick();
+  ids.prompt.value="本机测试";
+  ids.prompt.onkeydown(enter);
+  assert.equal(tasks[0].taskTokenLimit,expected,"only an explicit menu choice overrides desktop.toml");
+}
 // Legacy single-app preferences auto-migrate to single-screen pointer scope.
 {
   const {ids,tasks}=island({mode:"drive",scope:"app",label:"Sample",target:"123,456",provider:"raixis"});
@@ -575,6 +582,7 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
       return el;
     };
     const events={}, ids={}, tasks=[], nativeCalls=[], liveAudio=[], timers=new Map();
+    let limitBusy;
     const pill=makeEl();
     const getElementById=id=>id==="settings"?null:(ids[id]??=(()=>{const e=makeEl();e.closest=()=>pill;return e;})());
     vm.runInNewContext(src,{
@@ -595,7 +603,10 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
       }},
       document:{getElementById,createElement:()=>makeEl()},
       addEventListener(name,fn){events[name]=fn;},
-      localStorage:{getItem:key=>key==="prefs"?JSON.stringify({...p,speech:"raixis-live"}):null,setItem(){}},
+      localStorage:{
+        getItem:key=>key==="prefs"?JSON.stringify({...p,speech:"raixis-live"}):null,
+        setItem(key,value){if(key==="task-token-limit-busy")limitBusy=value;}
+      },
       AudioContext:class{
         constructor(){this.state="running";this.destination={};}
         async resume(){}
@@ -609,6 +620,7 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     const stream=tasks.at(-1).stream;
     events.live({payload:{stream,kind:"state",on:true}});
     assert.ok(ids.mic.classList.contains("listening"));
+    assert.equal(limitBusy,"1","an open microphone is busy even before speech starts");
     events["native-mic"]({payload:{stream,kind:"level",rms:0.03}});
     assert.equal(ids.voiceSignal.dataset.phase,"listening","speech must keep the microphone visible");
     await ids.mic.onclick({isTrusted:true});
@@ -634,6 +646,8 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.equal(liveAudio.at(-1).idle,true,"idle timeout must discard unfinished speech");
     assert.equal(nativeCalls.filter(([k])=>k==="stop").length,2);
     assert.equal(tasks.length,1,"idle pause must preserve the live session");
+    events.live({payload:{stream,kind:"audio_paused",paused:true,taskActive:false}});
+    assert.equal(limitBusy,"0","a muted idle session keeps the existing idle policy");
   }
   console.log("PASS disambiguation options & live audio mute/unmute decoupling");
 

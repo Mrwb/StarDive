@@ -6,6 +6,7 @@ const request = (op, options = {}) => invoke("request", {req: sessionOptions(opt
 const continuous=p=>p.speech==="raixis-live";
 // Only the playback switch crosses into the native live player. Voice names and rates stay local.
 function sessionOptions({voiceLocal,voiceName,voiceRate,read,micDevice,uiLanguage,dailyUpdates,confirmReviewed,reviewPending,confirmTimeout,overlayVisible,voiceShortcut,taskShortcut,idlePauseMinutes,...options},op) {
+  if(!official||options.provider!=="raixis"||(op&&op!=="task"&&op!=="live"))delete options.taskTokenLimit;
   if(op==="task")options.confirmTimeout=confirmTimeout;
   if(op==="live")options.read=!official&&read===true;
   return {...options,op};
@@ -22,8 +23,7 @@ const DEFAULT_TASK_TOKEN_LIMIT=0;
 const TASK_TOKEN_LIMIT_OPTIONS=[0,1000000,2000000,5000000];
 const TASK_TOKEN_LIMIT_BUSY_KEY="task-token-limit-busy";
 function normalizeTaskTokenLimit(value){
-  const n=Number(value);
-  return Number.isInteger(n)&&TASK_TOKEN_LIMIT_OPTIONS.includes(n)?n:DEFAULT_TASK_TOKEN_LIMIT;
+  return TASK_TOKEN_LIMIT_OPTIONS.includes(value)?value:undefined;
 }
 function showsTaskTokenLimitSetting(p){
   return official||p?.provider==="raixis";
@@ -196,7 +196,8 @@ function prefs(raw) {
     p.taskShortcut=p.voiceShortcut===DEFAULT_TASK_SHORTCUT?"":DEFAULT_TASK_SHORTCUT;
   }
   p.idlePauseMinutes=normalizeIdlePauseMinutes(p.idlePauseMinutes);
-  p.taskTokenLimit=normalizeTaskTokenLimit(p.taskTokenLimit);
+  // An absent or malformed preference must not override a finite desktop.toml with zero.
+  p.taskTokenLimit=normalizeTaskTokenLimit(saved.taskTokenLimit);
   p.confirmTimeout=Number.isInteger(p.confirmTimeout)?Math.max(1,Math.min(10,p.confirmTimeout)):defaults.confirmTimeout;
   if(!["system","zh-Hans","en"].includes(p.uiLanguage))p.uiLanguage="system";
   p.voiceName=typeof p.voiceName==="string"?p.voiceName:"";
@@ -1337,7 +1338,7 @@ function settings(){
       const showLimit=showsTaskTokenLimitSetting(p);
       $("taskTokenLimitSection").hidden=!showLimit;
       if($("taskTokenLimit")){
-        $("taskTokenLimit").value=String(p.taskTokenLimit);
+        $("taskTokenLimit").value=String(p.taskTokenLimit??"");
         $("taskTokenLimit").disabled=!showLimit||localStorage.getItem(TASK_TOKEN_LIMIT_BUSY_KEY)==="1";
       }
     }
@@ -1399,12 +1400,13 @@ function settings(){
   if($("taskTokenLimit")){
     $("taskTokenLimit").onchange=()=>{
       if(!showsTaskTokenLimitSetting(p)||localStorage.getItem(TASK_TOKEN_LIMIT_BUSY_KEY)==="1"){
-        $("taskTokenLimit").value=String(p.taskTokenLimit);
+        $("taskTokenLimit").value=String(p.taskTokenLimit??"");
         return;
       }
-      const next=normalizeTaskTokenLimit(Number($("taskTokenLimit").value));
+      const raw=$("taskTokenLimit").value;
+      const next=raw===""?undefined:normalizeTaskTokenLimit(Number(raw));
       if(next===p.taskTokenLimit){
-        $("taskTokenLimit").value=String(p.taskTokenLimit);
+        $("taskTokenLimit").value=String(p.taskTokenLimit??"");
         return;
       }
       p.taskTokenLimit=next;
@@ -4109,6 +4111,7 @@ function island(){
       || live?.working
       || live?.planning
       || live?.hearing
+      || (live?.connected&&!live.muted)
       || (live&&!live.connected&&!live.closing)
       || (busy&&!live&&!cancellingTask)
     );

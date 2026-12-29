@@ -326,8 +326,8 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   assert.equal(await page.locator('#modes button.active').getAttribute("data-mode"),"drive");
   assert.equal(await page.inputValue("#pace"),"1");
   assert.equal(await page.isVisible("#taskTokenLimitSection"),true);
-  assert.equal(await page.inputValue("#taskTokenLimit"),"0");
-  assert.deepEqual(await page.locator("#taskTokenLimit option").allTextContents(),["无限制（默认）","100 万 Token","200 万 Token","500 万 Token"]);
+  assert.equal(await page.inputValue("#taskTokenLimit"),"");
+  assert.deepEqual(await page.locator("#taskTokenLimit option").allTextContents(),["跟随本机配置","无限制（默认）","100 万 Token","200 万 Token","500 万 Token"]);
   await page.selectOption("#taskTokenLimit","2000000");
   assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).taskTokenLimit),2000000);
   await page.evaluate(()=>{
@@ -342,6 +342,8 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   assert.equal(await page.isDisabled("#taskTokenLimit"),false);
   await page.selectOption("#taskTokenLimit","0");
   assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).taskTokenLimit),0);
+  await page.selectOption("#taskTokenLimit","");
+  assert.equal(await page.evaluate(()=>Object.hasOwn(JSON.parse(localStorage.prefs),"taskTokenLimit")),false);
   assert.deepEqual(await page.locator("#modes button").evaluateAll(nodes=>nodes.map(b=>b.dataset.mode)),["drive","background"]);
   assert.equal(await page.isChecked("#drawingOn"),true);
   assert.equal(await page.isChecked("#confirmRisky"),true);
