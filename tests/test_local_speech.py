@@ -222,6 +222,103 @@ def test_repair_replaces_a_same_size_corrupt_file(files):
     assert [url.rsplit("/", 1)[-1] for url in seen] == ["a.onnx"]
 
 
+@pytest.fixture
+def cached_voice(files, monkeypatch):
+    """The synthetic recognizer reads its vocabulary exactly once, like a warm native model."""
+    import sys
+    from unittest.mock import MagicMock
+
+    monkeypatch.setattr(local_speech, "python_supported", lambda: True)
+    monkeypatch.setattr(local_speech, "runtime_available", lambda spec=None: True)
+    monkeypatch.setattr(local_speech, "_model", None)
+    numpy = MagicMock()
+    numpy.frombuffer.return_value.astype.return_value.__truediv__.return_value.__len__.return_value = 1600
+    monkeypatch.setitem(sys.modules, "numpy", numpy)
+    voice = SimpleNamespace(loads=[], closes=[], heard=[], phase=None)
+
+    class Engine:
+        def __init__(self, folder, languages):
+            self.word = (folder / "vocab.txt").read_text()
+            voice.loads.append(self.word)
+            if voice.phase == "load":
+                voice.swap()
+
+        def recognize(self, wave, language_hint):
+            voice.heard.append(self.word)
+            if voice.phase == "decode":
+                voice.swap()
+            return self.word
+
+        def close(self):
+            voice.closes.append(self.word)
+
+    monkeypatch.setattr(local_speech, "_SherpaSenseVoice", Engine)
+    with web(files) as http:
+        voice.folder = local_speech.install(SPEC, http=http)
+    return voice
+
+
+def test_warm_recognizer_follows_repair_and_removal(cached_voice, files):
+    voice = cached_voice
+    (voice.folder / "vocab.txt").write_bytes(b"old phrase")
+    speech = make_stt(SPEC, Config())
+
+    async def run():
+        await speech.warm()
+        assert await speech.transcribe(bytes(3200), 16000) == "old phrase"
+        assert voice.loads == ["old phrase"]
+        with web(files) as http:
+            local_speech.install(SPEC, http=http)
+        assert await speech.transcribe(bytes(3200), 16000) == "b" * 10
+        local_speech.remove(SPEC)
+        with pytest.raises(local_speech.LocalSpeechError, match="not downloaded"):
+            await speech.transcribe(bytes(3200), 16000)
+        assert voice.closes == ["old phrase", "b" * 10]
+
+    asyncio.run(run())
+
+
+def test_warm_recognizer_tracks_the_preferred_complete_folder(cached_voice, files, tmp_path, monkeypatch):
+    voice = cached_voice
+    bundled = tmp_path / "app" / "tiny"
+    bundled.parent.mkdir()
+    voice.folder.replace(bundled)
+    monkeypatch.setenv("FREEFALL_BUNDLED_MODELS_DIR", str(bundled.parent))
+    local_speech._run(SPEC, None)
+    voice.folder.mkdir()
+    (voice.folder / "vocab.txt").write_bytes(b"user words")
+    assert local_speech._run(SPEC, bytes(3200)) == "b" * 10  # partial user copy
+    (voice.folder / "a.onnx").write_bytes(files["a.onnx"])
+    assert local_speech._run(SPEC, bytes(3200)) == "user words"
+    local_speech.remove(SPEC)
+    assert local_speech._run(SPEC, bytes(3200)) == "b" * 10
+    assert voice.loads == ["b" * 10, "user words", "b" * 10]
+    assert voice.closes == ["b" * 10, "user words"]
+
+
+@pytest.mark.parametrize("phase", ["load", "decode"])
+def test_warm_recognizer_rejects_changes_during_a_request(cached_voice, phase):
+    voice = cached_voice
+
+    def swap():
+        voice.phase = None
+        old = voice.folder / "vocab.txt"
+        stamp = old.stat().st_mtime_ns
+        new = voice.folder / "new"
+        new.write_bytes(b"new phrase")
+        os.utime(new, ns=(stamp, stamp))
+        new.replace(old)
+
+    voice.swap = swap
+    voice.phase = phase
+    with pytest.raises(local_speech.LocalSpeechError):
+        local_speech._run(SPEC, bytes(3200))
+    assert len(voice.heard) == int(phase == "decode")
+    assert voice.closes == ["b" * 10]
+    assert local_speech._run(SPEC, bytes(3200)) == "new phrase"
+    assert voice.loads == ["b" * 10, "new phrase"]
+
+
 def test_speech_model_command(files, monkeypatch, capsys):
     monkeypatch.setattr(local_speech, "python_supported", lambda: True)
     monkeypatch.setattr(local_speech, "runtime_available", lambda spec=None: True)
@@ -465,7 +562,9 @@ def test_cancelled_local_transcription_waiting_for_the_model_does_no_work(monkey
 
         monkeypatch.setattr(local_speech, "problem", unexpected_check)
         monkeypatch.setattr(local_speech, "_lock", BusyModelLock())
-        monkeypatch.setattr(local_speech, "_model", SimpleNamespace(spec=SPEC, transcribe=recognize))
+        monkeypatch.setattr(
+            local_speech, "_model", SimpleNamespace(spec=SPEC, transcribe=recognize, current=lambda: True)
+        )
         stt = local_speech.LocalTranscription(SPEC, "en")
         audio = bytes(3200)
         pending = stt if queued_spec == SPEC else local_speech.LocalTranscription(queued_spec)
@@ -501,7 +600,7 @@ def test_cancel_during_model_switch_skips_the_rest_and_allows_the_next_request(m
 
     def load(spec):
         step("load")
-        return SimpleNamespace(spec=spec, transcribe=decode)
+        return SimpleNamespace(spec=spec, transcribe=decode, current=lambda: True)
 
     previous = SimpleNamespace(spec="qwen3-asr:1.7b", close=lambda: step("close"))
     monkeypatch.setattr(local_speech, "_model", previous)
