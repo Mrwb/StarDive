@@ -7050,7 +7050,7 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
     #[test]
     fn global_dpapi_memory_shares_across_providers_and_migrates_legacy_files() {
         let home = std::env::temp_dir().join(format!("gmem-{:?}", windows::core::GUID::new().unwrap()));
-        fs::create_dir_all(home.join(".stardive")).unwrap();
+        fs::create_dir(&home).unwrap();
 
         assert_eq!(memory_path(&home), home.join(".stardive").join("memory.bin"));
         assert!(record_memory(&home, "invalid-provider", "task").is_err());
@@ -7066,7 +7066,8 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
         // Legacy one-way migration: requested provider first, case-insensitive dedup,
         // enabled from requested provider, and unknown top-level fields from first found file.
         let mig = std::env::temp_dir().join(format!("lmig-{:?}", windows::core::GUID::new().unwrap()));
-        fs::create_dir_all(mig.join(".stardive")).unwrap();
+        fs::create_dir(&mig).unwrap();
+        drop(storage::lock(&legacy_memory_path(&mig, "ark")).unwrap());
         let ark_snap = json!({
             "enabled": true,
             "tasks": ["ark-1", "Shared Task"],
@@ -7118,7 +7119,8 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
         // When requested provider has no legacy file, any disabled legacy file disables global memory,
         // and merged entries cap at MEMORY_ENTRY_LIMIT (12).
         let mig2 = std::env::temp_dir().join(format!("lmig2-{:?}", windows::core::GUID::new().unwrap()));
-        fs::create_dir_all(mig2.join(".stardive")).unwrap();
+        fs::create_dir(&mig2).unwrap();
+        drop(storage::lock(&legacy_memory_path(&mig2, "ark")).unwrap());
         let tasks_a: Vec<String> = (1..=8).map(|i| format!("a-{i}")).collect();
         let tasks_b: Vec<String> = (1..=8).map(|i| format!("b-{i}")).collect();
         storage::replace(
