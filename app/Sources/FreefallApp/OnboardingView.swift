@@ -12,8 +12,6 @@ struct OnboardingView: View {
     @ViewState var keyCheck: KeyCheckPhase = .idle
     @ViewState var manualOpen: Bool?
     @ViewState var showAccounts = false
-    @ViewState var lastOpenSourceProvider: String?
-    @ViewState var apps: [String] = []
     @ViewState var openedPanes: Set<String> = []
     @Environment(\.accessibilityReduceMotion) var reduceMotion
     @Environment(\.onboardingStatic) var isStatic
@@ -53,7 +51,6 @@ struct OnboardingView: View {
             guard !isStatic else { return }
             perms.poll(state)
             mic.refresh()
-            apps = SettingsView.appChoices(state.privateApp)
             if state.edition.supportsChatGPTPlan && flow.step != .agent && state.useChatGPTPlan { state.checkChatGPTPlan() }
             if grantedCount == 3 { state.reportActivationFunnel("permissions_granted") }
             remember(flow.step)
@@ -82,7 +79,6 @@ struct OnboardingView: View {
             guard !isStatic else { return }
             mic.refresh()
             perms.refresh()
-            apps = SettingsView.appChoices(state.privateApp)
         }
     }
 
@@ -134,11 +130,25 @@ struct OnboardingView: View {
 
     private var isOfficial: Bool { RaixisAccount.isRaixisOnly(edition: state.edition) }
 
+    var missingDesktopPermissions: [String] {
+        guard flow.step == .practice, state.provider != "Demo" else { return [] }
+        var missing: [String] = []
+        if !axGranted { missing.append(ControlPermission.displayName()) }
+        if !screenGranted { missing.append(tr("屏幕录制", "Screen Recording")) }
+        return missing
+    }
+
+    var backTitle: String {
+        flow.step == .practice && grantedCount < 3 && state.provider != "Demo"
+            ? tr("返回检查权限", "Back to permissions") : tr("返回", "Back")
+    }
+
     var primaryTitle: String {
         switch flow.step {
         case .agent:
             return tr("继续", "Continue")
         case .practice:
+            if !missingDesktopPermissions.isEmpty { return tr("稍后授权", "Set up later") }
             return tr("开始使用", "Start using StarDive")
         default:
             return isOfficial ? tr("继续", "Continue") : tr("同意并继续", "Agree and continue")
@@ -157,7 +167,6 @@ struct OnboardingView: View {
 
     var primaryEnabled: Bool {
         modelReady
-            && (flow.step == .agent || state.captureMode != .app || state.sharedApp != nil)
             && (flow.step != .practice || flow.canFinish(facts))
     }
 
@@ -166,6 +175,9 @@ struct OnboardingView: View {
         case .agent:
             return tr("选择共享范围和系统权限。", "Choose permissions and sharing.")
         case .practice:
+            if !missingDesktopPermissions.isEmpty {
+                return tr("关闭引导。使用前请到隐私设置补齐权限。", "Close setup. Grant the missing permissions in Privacy before use.")
+            }
             return tr("完成设置并开始使用 StarDive。", "Finish setup and start using StarDive.")
         default:
             return tr("确认共享内容和接收方，进入使用指南。", "Accept the sharing scope and recipients to view the quick guide.")
@@ -236,22 +248,23 @@ struct OnboardingView: View {
         HStack(spacing: 12) {
             if flow.canGoBack {
                 Button { move { $0.back() } } label: {
-                    Label(tr("返回", "Back"), systemImage: "chevron.left").labelStyle(.titleAndIcon)
+                    Label(backTitle, systemImage: "chevron.left").labelStyle(.titleAndIcon)
                 }
                 .buttonStyle(SetupTextButton())
                 .keyboardShortcut(.cancelAction)
-                .obControl(tr("返回", "Back"), hint: tr("回到上一步，也可按 Esc。", "Goes to the previous step. Esc also goes back."))
+                .obControl(backTitle, hint: tr("回到上一步，也可按 Esc。", "Goes to the previous step. Esc also goes back."))
             }
             Spacer()
             if let note = footerNote {
-                Text(note).font(T.callout).foregroundStyle(P.ink2)
+                Text(note).font(T.callout).foregroundStyle(missingDesktopPermissions.isEmpty ? P.ink2 : P.hold)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             let promotePrimary = flow.step == .agent || flow.step == .practice || grantedCount == 3
             if promotePrimary {
                 Button { primary() } label: {
                     HStack(spacing: 8) {
                         Text(primaryTitle)
-                        Image(systemName: flow.step == .practice ? "checkmark" : "arrow.right")
+                        Image(systemName: flow.step == .practice && missingDesktopPermissions.isEmpty ? "checkmark" : "arrow.right")
                             .font(.system(size: 12, weight: .semibold))
                     }
                 }
@@ -295,12 +308,17 @@ struct OnboardingView: View {
                 ? tr("请返回登录锐识账号", "Go back to sign in with Raixis")
                 : tr("请返回检查模型和密钥", "Go back to check your model and key")
         }
-        if state.captureMode == .app && state.sharedApp == nil {
-            return tr("请先选择共享应用", "Choose an app to share")
-        }
         if flow.step == .practice {
             if !flow.canFinish(facts) {
                 return tr("共享范围或模型已变化，请返回上一步重新确认", "Sharing scope or model changed—go back to review and confirm")
+            }
+            let missing = missingDesktopPermissions
+            if !missing.isEmpty {
+                let names = missing.joined(separator: SeedLanguage.chinese ? "、" : " and ")
+                return tr("使用前还需开启\(names)", "Before you start, allow \(names).")
+            }
+            if !micGranted && state.provider != "Demo" {
+                return tr("麦克风未开启，可先打字使用。", "Microphone off. You can type requests.")
             }
             return tr("随时可从菜单栏或小岛菜单重新查看", "Reopen anytime from the menu bar or island menu")
         }
@@ -319,24 +337,7 @@ struct OnboardingView: View {
     @ViewBuilder var shareStep: some View {
         SeedCard(padding: 16) {
             VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 12) {
-                    Text(tr("共享范围", "Sharing scope"))
-                        .font(T.headline)
-                        .foregroundStyle(P.ink)
-                    Spacer(minLength: 12)
-                    SetupSegments(
-                        label: tr("共享", "Share"),
-                        options: [
-                            (CaptureMode.screen, tr("整个屏幕", "Whole screen")),
-                            (CaptureMode.app, tr("仅一个应用", "Private mode: one app")),
-                        ],
-                        selection: $state.captureMode
-                    )
-                    .frame(width: SeedLanguage.chinese ? 248 : 320)
-                }
-                if state.captureMode == .app {
-                    privateAppRow
-                }
+                SharingControls(state: state)
                 SeedInsetDivider()
                 // The disclosure itself, word for word (Disclosure.firstRun).
                 Text(state.disclosureText)
@@ -352,40 +353,6 @@ struct OnboardingView: View {
                         .font(T.callout.weight(.semibold))
                         .foregroundStyle(P.hold)
                 }
-            }
-        }
-    }
-
-    var privateAppRow: some View {
-        HStack(spacing: 8) {
-            Text(tr("共享应用", "App to share"))
-                .font(T.callout.weight(.medium))
-                .foregroundStyle(P.ink2)
-            if state.sharedApp == nil {
-                StatusTag(text: tr("必选", "Required"), color: P.hold, pillFill: P.warning)
-            }
-            Spacer(minLength: 8)
-            let prompt = tr("选择应用", "Pick an app")
-            SeedSelect(
-                tr("共享应用", "Shared app"),
-                selection: $state.privateApp,
-                options: SettingsView.appSelectOptions(apps: apps, emptyTitle: prompt, selection: state.privateApp),
-                placeholder: prompt,
-                fallbackTitle: state.privateApp.isEmpty ? nil : state.privateApp,
-                emptyText: tr("未检测到正在运行的应用", "No running apps found"),
-                onOpen: { if !isStatic { apps = SettingsView.appChoices(state.privateApp) } }
-            )
-            .frame(width: 212)
-            .obControl(tr("选择仅共享的应用", "App to share in Private mode"), hint: tr("仅发送这个应用的窗口，其他内容遮黑。", "Only this app's windows are sent. The rest is blacked out."))
-            if !isStatic {
-                Button {
-                    apps = SettingsView.appChoices(state.privateApp)
-                } label: {
-                    Image(systemName: "arrow.clockwise").font(.system(size: 12, weight: .medium))
-                }
-                .buttonStyle(SeedIconButton(size: 32))
-                .accessibilityLabel(tr("刷新应用列表", "Refresh running apps"))
-                .help(tr("刷新正在运行的应用列表", "Refresh running apps"))
             }
         }
     }
