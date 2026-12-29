@@ -631,6 +631,7 @@ def test_frame_focus_requires_a_region_and_two_normalized_coordinates():
     assert "frame.inspect.region.focus" in SPEC["x-capabilities"]
     data = {"max_edge": 2048, "region": [0, 0, 500, 500], "focus": [20, 30]}
     assert not errors(envelope("frame.request", data))
+    assert not errors(envelope("frame.request", dict(data, inspect_id=21)))
     assert not errors(envelope("frame.request", dict(data, region=[950, 0, 100, 100], focus=[1000, 0])))
     assert errors(envelope("frame.request", {"max_edge": 2048, "focus": [20, 30]}))
     for point in ([], [0], [4, 5, 6], [-1, 1], [1001, 1], [1, 2.5], [True, 0], [1, "2"], None):
@@ -669,3 +670,17 @@ def test_frame_inspect_region_request_and_crop_region_meta_validate():
         [0, 0, 100, 100, 1],
     ):
         assert errors(envelope("media.frame.meta", {"seq": 19, "crop_region": bad_crop})), bad_crop
+
+
+def test_inspect_id_is_a_positive_uint32_for_region_frames_only():
+    assert "frame.inspect.id" in SPEC["x-capabilities"]
+    for kind, required, region in (
+        ("frame.request", {"max_edge": 1280}, "region"),
+        ("media.frame.meta", {"seq": 7}, "crop_region"),
+    ):
+        assert errors(envelope(kind, {**required, "inspect_id": 42}))
+        fields = {**required, region: [100, 200, 300, 400]}
+        for valid in (1, 2**32 - 1):
+            assert not errors(envelope(kind, {**fields, "inspect_id": valid}))
+        for invalid in (0, -1, 2**32, True, "1", None, 1.5):
+            assert errors(envelope(kind, {**fields, "inspect_id": invalid}))

@@ -691,11 +691,13 @@ fn inspect_focus_follows_its_region_across_queue_replacement_and_stop() {
         let event = BrainEvent::parse(&json!({"type":"frame.request","data":data}).to_string()).unwrap();
         c.handle(&event).unwrap();
     };
-    let first = json!({"max_edge":2048,"region":[0,0,500,500],"focus":[20,30]});
-    let second = json!({"max_edge":1280,"region":[950,950,100,100],"focus":[1000,1000]});
+    let first = json!({"max_edge":2048,"region":[0,0,500,500],"focus":[20,30],"inspect_id":17});
+    let second = json!({"max_edge":1280,"region":[950,950,100,100],"focus":[1000,1000],"inspect_id":18});
     request(&mut c, first.clone());
     let edge = c.take_pending_inspect().unwrap();
     request(&mut c, second.clone());
+    assert_eq!(c.active_inspect.and_then(|r| r.inspect_id).unwrap().get(), 17);
+    assert_eq!(c.pending_inspect.and_then(|r| r.inspect_id).unwrap().get(), 18);
     assert!(c.capture_inspect(edge).unwrap());
     let edge = c.take_pending_inspect().unwrap();
     assert!(c.capture_inspect(edge).unwrap());
@@ -735,7 +737,10 @@ fn inspect_focus_follows_its_region_across_queue_replacement_and_stop() {
         request(&mut c, second.clone());
         c.stop_live(true).unwrap();
         assert_eq!(
-            (c.active_inspect_focus, c.pending_inspect_focus),
+            (
+                c.active_inspect.and_then(|r| r.focus),
+                c.pending_inspect.and_then(|r| r.focus)
+            ),
             (Some([20, 30]), Some([1000, 1000]))
         );
         if seed {
@@ -743,8 +748,8 @@ fn inspect_focus_follows_its_region_across_queue_replacement_and_stop() {
         } else {
             c.stop_live(false).unwrap();
         }
-        assert_eq!((c.pending_inspect_region, c.pending_inspect_focus), (None, None));
-        assert_eq!((c.active_inspect_region, c.active_inspect_focus), (None, None));
+        assert!(c.pending_inspect.is_none());
+        assert!(c.active_inspect.is_none());
     }
     assert!(handles.posted.borrow().is_empty());
 }
@@ -782,6 +787,7 @@ fn frame_inspect_region_advertises_capability_emits_crop_region_and_preserves_fu
     let caps = created["data"]["capabilities"].as_array().unwrap();
     assert!(caps.iter().any(|v| v == "frame.inspect"));
     assert!(caps.iter().any(|v| v == "frame.inspect.region"));
+    assert!(caps.iter().any(|v| v == "frame.inspect.id"));
     assert!(caps.iter().any(|v| v == "frame.inspect.region.focus"));
 
     // Baseline full-surface frame (seq 1).
@@ -797,6 +803,7 @@ fn frame_inspect_region_advertises_capability_emits_crop_region_and_preserves_fu
     }
     assert_eq!(metas.len(), 1);
     assert!(metas[0].get("crop_region").is_none());
+    assert!(metas[0].get("inspect_id").is_none());
 
     // Invalid region is ignored cleanly.
     peer.send_text(
@@ -813,6 +820,14 @@ fn frame_inspect_region_advertises_capability_emits_crop_region_and_preserves_fu
     let _ = c.pump(Duration::ZERO).unwrap();
     assert!(!c.has_pending_inspect());
 
+    // Superseding a queued crop must replace its ID too, even for the same region.
+    c.handle(&BrainEvent::FrameRequest(FrameRequest {
+        max_edge: 1280,
+        region: Some([120, 380, 330, 326]),
+        inspect_id: std::num::NonZeroU32::new(20),
+        focus: Some([200, 400]),
+    }))
+    .unwrap();
     // Valid region request flows through take_pending_inspect -> capture_inspect and emits crop_region.
     peer.send_text(
         json!({
@@ -820,7 +835,7 @@ fn frame_inspect_region_advertises_capability_emits_crop_region_and_preserves_fu
             "id": "r_roi",
             "session": "s1",
             "ts": 0.3,
-            "data": {"max_edge": 1280, "region": [120, 380, 330, 326]}
+            "data": {"max_edge": 1280, "region": [120, 380, 330, 326], "inspect_id": 21, "focus": [130, 390]}
         })
         .to_string(),
     )
@@ -840,6 +855,7 @@ fn frame_inspect_region_advertises_capability_emits_crop_region_and_preserves_fu
         }
     }
     assert_eq!(metas.len(), 2);
+    assert_eq!(metas[1]["inspect_id"], 21);
     assert_eq!(metas[1]["width"], 992);
     assert_eq!(metas[1]["height"], 640);
     assert_eq!(metas[1]["crop_region"], json!([120.0, 380.0, 330.0, 326.0]));
@@ -847,7 +863,7 @@ fn frame_inspect_region_advertises_capability_emits_crop_region_and_preserves_fu
     assert!(metas[1].get("diff_tiles").is_none());
     assert_eq!(
         *regions.borrow(),
-        vec![(None, None), (Some([120, 380, 330, 326]), None)]
+        vec![(None, None), (Some([120, 380, 330, 326]), Some([130, 390]))]
     );
 
     // A newer full-surface frame.request (region: None) supersedes a queued ROI request instead of
@@ -858,7 +874,7 @@ fn frame_inspect_region_advertises_capability_emits_crop_region_and_preserves_fu
             "id": "r_roi2",
             "session": "s1",
             "ts": 0.4,
-            "data": {"max_edge": 1280, "region": [200, 200, 400, 400]}
+            "data": {"max_edge": 1280, "region": [200, 200, 400, 400], "inspect_id": 22}
         })
         .to_string(),
     )
@@ -882,8 +898,22 @@ fn frame_inspect_region_advertises_capability_emits_crop_region_and_preserves_fu
     assert!(!c.last_inspect_was_roi());
     assert_eq!(
         *regions.borrow(),
-        vec![(None, None), (Some([120, 380, 330, 326]), None), (None, None)]
+        vec![
+            (None, None),
+            (Some([120, 380, 330, 326]), Some([130, 390])),
+            (None, None)
+        ]
     );
+    while let Some(inc) = peer.recv(Duration::ZERO).unwrap() {
+        if let Incoming::Text(t) = inc {
+            let v: Value = serde_json::from_str(&t).unwrap();
+            if v["type"] == ev::FRAME_META {
+                metas.push(v["data"].clone());
+            }
+        }
+    }
+    assert_eq!(metas.len(), 3);
+    assert!(metas[2].get("inspect_id").is_none());
 }
 
 #[test]

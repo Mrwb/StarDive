@@ -1983,9 +1983,9 @@ import Testing
         c.queue.sync {}
         #expect(callbacks.isEmpty)
         c.requestInspectSnapshot(maxEdge: 1280)
-        c.requestInspectSnapshot(maxEdge: 1280, region: region, focus: [250, 250])
-        c.requestInspectSnapshot(maxEdge: 1280, region: region, focus: [20, 30])
-        c.requestInspectSnapshot(maxEdge: 1280, region: region, focus: [501, 30])
+        c.requestInspectSnapshot(maxEdge: 1280, region: region, inspectID: 21, focus: [250, 250])
+        c.requestInspectSnapshot(maxEdge: 1280, region: region, inspectID: 22, focus: [20, 30])
+        c.requestInspectSnapshot(maxEdge: 1280, region: region, inspectID: 23, focus: [501, 30])
         c.queue.sync {}
         try #require(callbacks.count == 1)
         callbacks[0](nil)
@@ -1995,6 +1995,7 @@ import Testing
         c.queue.sync {}
         #expect(sent.count == 1)
         #expect(sent.first?.cropRegion == [0, 0, 500, 500])
+        #expect(sent.first?.inspectID == 22)
     }
 
     @Test func resolveROIPixelBoundsFunnelL2SubRegionNeverReExpandsToFullWindow() throws {
@@ -2207,6 +2208,7 @@ import Testing
         defer { session.close() }
         #expect(session.capabilities.contains("frame.inspect"))
         #expect(session.capabilities.contains("frame.inspect.region"))
+        #expect(session.capabilities.contains("frame.inspect.id"))
         #expect(session.capabilities.contains("frame.inspect.region.focus"))
 
         let display = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: 1512, heightPt: 982, scale: 2)
@@ -2253,6 +2255,7 @@ import Testing
         let linkedSession = ClientSession(config: linkedConfig)
         defer { linkedSession.close() }
         #expect(!linkedSession.capabilities.contains("frame.inspect.region"))
+        #expect(!linkedSession.capabilities.contains("frame.inspect.id"))
         #expect(!linkedSession.capabilities.contains("frame.inspect.region.focus"))
     }
 
@@ -2295,11 +2298,11 @@ import Testing
         #expect(c.queue.sync { c.hasPending })
 
         // Start ROI #1, then while it is in flight, queue ROI #2 and trigger trailing flush.
-        c.requestInspectSnapshot(maxEdge: 1280, region: [100, 100, 300, 300])
+        c.requestInspectSnapshot(maxEdge: 1280, region: [100, 100, 300, 300], inspectID: 10)
         c.queue.sync {}
         #expect(snapshotCallbacks.count == 1)
 
-        c.requestInspectSnapshot(maxEdge: 1280, region: [200, 200, 300, 300])
+        c.requestInspectSnapshot(maxEdge: 1280, region: [200, 200, 300, 300], inspectID: 11)
         c.queue.sync { c.flushPending(bypassPace: true) }
         c.queue.sync {}
 
@@ -2318,6 +2321,8 @@ import Testing
         c.queue.sync {}
         #expect(c.queue.sync { !c.hasPending })
         #expect(sent.filter { $0.cropRegion != nil }.count == 2)
+        #expect(sent.compactMap { $0.meta.inspect_id } == [10, 11])
+        #expect(sent.filter { $0.cropRegion == nil }.allSatisfy { $0.meta.inspect_id == nil })
 
         // P2 #4: setStarDiveSampling(false) preserves a queued full-screen inspect snapshot.
         c.requestInspectSnapshot(maxEdge: 1280)

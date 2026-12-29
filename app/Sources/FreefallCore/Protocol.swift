@@ -355,10 +355,12 @@ public struct FrameRequest: Codable, Equatable, Sendable {
     /// Optional `[x, y, w, h]` sub-region on the `0..1000` normalized grid of the
     /// shared display or target app for native physical-pixel ROI capture.
     public var region: [Int]?
+    public var inspect_id: UInt32?
     /// Original point in shared-surface coordinates, before the region was clamped.
     public var focus: [Int]?
 
-    public init(max_edge: Int, region: [Int]? = nil, focus: [Int]? = nil) {
+    public init(max_edge: Int, region: [Int]? = nil, inspectID: UInt32? = nil, focus: [Int]? = nil) {
+        self.inspect_id = inspectID
         self.max_edge = max_edge
         self.region = region
         self.focus = focus
@@ -368,6 +370,14 @@ public struct FrameRequest: Codable, Equatable, Sendable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         max_edge = try c.decode(Int.self, forKey: .max_edge)
         region = try c.decodeIfPresent([Int].self, forKey: .region)
+        if c.contains(.inspect_id) {
+            let id = try c.decode(UInt32.self, forKey: .inspect_id)
+            guard id > 0, region != nil else {
+                throw DecodingError.dataCorruptedError(forKey: .inspect_id, in: c,
+                                                      debugDescription: "Expected a positive ID for a region request")
+            }
+            inspect_id = id
+        }
         focus = c.contains(.focus) ? try c.decode([Int].self, forKey: .focus) : nil
         if let focus {
             guard (1280...4096).contains(max_edge), let region, Self.validRegion(region, focus: focus) else {
@@ -637,11 +647,12 @@ public struct FrameMeta: Codable, Equatable, Sendable {
     /// Exact `[x, y, w, h]` normalized `0..1000` sub-region actually captured for an
     /// on-demand native ROI frame; omitted on full-surface frames.
     public var crop_region: [Double]? = nil
+    public var inspect_id: UInt32?
     public init(seq: UInt32, width: Int, height: Int, display: UInt32, scale: Double, changedRect: [Int]?, region: [Double]? = nil,
                 windows: Int? = nil, captured: Double? = nil, tileGrid: String? = nil,
                 tileDiffRatio: Double? = nil, tileRGBDiffRatio: Double? = nil,
                 diffTiles: [[Int]]? = nil, diffTileOverflow: Bool? = nil,
-                cropRegion: [Double]? = nil) {
+                cropRegion: [Double]? = nil, inspectID: UInt32? = nil) {
         self.seq = seq
         self.width = width
         self.height = height
@@ -657,6 +668,7 @@ public struct FrameMeta: Codable, Equatable, Sendable {
         self.diff_tiles = diffTiles
         self.diff_tile_overflow = diffTileOverflow
         self.crop_region = cropRegion
+        self.inspect_id = inspectID
     }
 }
 
@@ -1038,7 +1050,7 @@ public struct UISurfaceClose: Codable, Equatable, Sendable {
 }
 
 public enum StarDive {
-    public static let version = "0.0.29"
+    public static let version = "0.0.30"
     public static let clientName = "StarDive.app/0.0"
     /// Value put in kCGEventSourceUserData on every event StarDive posts, so the
     /// listen-only tap can tell agent input from user input. Same as the Python core.

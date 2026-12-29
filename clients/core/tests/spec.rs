@@ -128,6 +128,7 @@ fn client_payloads_fit_the_spec() {
             diff_tiles: Some(vec![[34, 142, 210, 14, 36]]),
             diff_tile_overflow: Some(false),
             crop_region: Some([121.0, 383.5, 589.5, 325.9]),
+            inspect_id: std::num::NonZeroU32::new(21),
         },
     );
     keys_fit(&s, "CommandResults", &CommandResults { results: vec![] });
@@ -252,6 +253,7 @@ fn every_brain_example_parses() {
         BrainEvent::FrameRequest(FrameRequest {
             max_edge: 2048,
             region: None,
+            inspect_id: None,
             focus: None,
         })
     );
@@ -261,6 +263,7 @@ fn every_brain_example_parses() {
         BrainEvent::FrameRequest(FrameRequest {
             max_edge: 1280,
             region: Some([120, 380, 560, 340]),
+            inspect_id: None,
             focus: None,
         })
     );
@@ -270,15 +273,30 @@ fn every_brain_example_parses() {
         BrainEvent::FrameRequest(FrameRequest {
             max_edge: 2048,
             region: Some([0, 0, 500, 500]),
+            inspect_id: None,
             focus: Some([20, 30]),
         })
     );
+    let mut tagged = roi_env.clone();
+    tagged["data"]["inspect_id"] = json!(21);
+    let BrainEvent::FrameRequest(request) = BrainEvent::parse(&tagged.to_string()).unwrap() else {
+        panic!()
+    };
+    assert_eq!(request.inspect_id.unwrap().get(), 21);
+    for bad in [json!(0), json!(-1), json!(true), json!(null), json!(4294967296u64)] {
+        tagged["data"]["inspect_id"] = bad;
+        assert!(BrainEvent::parse(&tagged.to_string()).is_err());
+    }
+    let mut full = req_env.clone();
+    full["data"]["inspect_id"] = json!(21);
+    assert!(BrainEvent::parse(&full.to_string()).is_err());
     let fwd_env = json!({"type": "frame.request", "id": "e", "session": "s", "ts": 1.0, "data": {"max_edge": 2048, "reason": "small_text"}});
     assert_eq!(
         BrainEvent::parse(&fwd_env.to_string()).unwrap(),
         BrainEvent::FrameRequest(FrameRequest {
             max_edge: 2048,
             region: None,
+            inspect_id: None,
             focus: None,
         })
     );
