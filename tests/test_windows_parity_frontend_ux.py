@@ -147,7 +147,7 @@ const en = ctx.StarDiveGuide.build({{
 }});
 console.log(JSON.stringify({{ zh, en }}));
 """
-    proc = subprocess.run([node_bin, "-e", script], capture_output=True, text=True, check=True)
+    proc = subprocess.run([node_bin, "-e", script], capture_output=True, text=True, encoding="utf-8", check=True)
     data = json.loads(proc.stdout)
 
     zh = data["zh"]
@@ -348,7 +348,7 @@ def test_windows_task_token_limit_and_retired_step_failure_ui_parity():
     assert "这一步没成功" not in island_js
     assert "That step didn't work" not in island_js
     assert 'stage==="failed_step"?"error"' not in island_js
-    assert 'm.ok===false||/^失败\\s*·|^Failed\\s*·/i.test' in app_js
+    assert "m.ok===false||/^失败\\s*·|^Failed\\s*·/i.test" in app_js
 
     # 3) Execute real Node.js behavioral assertions against i18n.js, app.js helpers, and island.js.
     node = shutil.which("node")
@@ -489,5 +489,5 @@ const problemView = islandCtx.createIslandView({{
 problemView.render();
 assert.equal(lastSignal, "error");
 """
-    res = subprocess.run([node, "-e", script], capture_output=True, text=True, check=False)
+    res = subprocess.run([node, "-e", script], capture_output=True, text=True, encoding="utf-8", check=False)
     assert res.returncode == 0, f"Node parity assertions failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}"
