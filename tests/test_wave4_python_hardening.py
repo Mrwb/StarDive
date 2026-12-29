@@ -21,19 +21,19 @@ from PIL import Image
 from freefall.audio import speaker_embedding as emb
 from freefall.audio import speaker_profile as sp
 from freefall.audio.silero import SileroDetector
-from freefall.config import Config, RAIXIS_SEED, RAIXIS_SKYDIVE
+from freefall.config import Config, RAIXIS_SEED, RAIXIS_STARDIVE
 from freefall.live import qwen_direct, qwen_duplex
 from freefall.live.speaker_lock import SpeakerExecutionLock
 from freefall.server import session as session_mod
 from freefall.server.session import LiveStartError, Session
-from freefall.skydive import audio_gate, eou, memory_policy
-from freefall.skydive.adapters import qwen_realtime
-from freefall.skydive.context import ColdMemoryStore, ContextManager
-from freefall.skydive.lazy_transport import LazyTransport
-from freefall.skydive.vision import PixelDiffTracker
+from freefall.stardive import audio_gate, eou, memory_policy
+from freefall.stardive.adapters import qwen_realtime
+from freefall.stardive.context import ColdMemoryStore, ContextManager
+from freefall.stardive.lazy_transport import LazyTransport
+from freefall.stardive.vision import PixelDiffTracker
 from freefall.types import Frame
 from test_lazy_transport import Peer, run_virtual
-from test_skydive_ws_window import _Peer, _Turn, _frame
+from test_stardive_ws_window import _Peer, _Turn, _frame
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -81,12 +81,10 @@ def test_p0_1_macos_windows_audio_gates_and_duplex_feed_enforce_600s_cap(monkeyp
     monkeypatch.setattr(silero_mod, "SileroDetector", _FakeFireRedDetector)
 
     s = _make_local_session(tmp_path)
-    mac_gate = Session._real_make_macos_audio_gate(s, None)
-    win_gate = Session._real_make_windows_audio_gate(s, None)
+    live_gate = Session._real_make_live_audio_gate(s, None)
     expected_samples = 16 * audio_gate.DEFAULT_PRODUCTION_MAX_UTTERANCE_MS
     assert audio_gate.DEFAULT_PRODUCTION_MAX_UTTERANCE_MS == 600_000
-    assert mac_gate.max_samples == expected_samples
-    assert win_gate.max_samples == expected_samples
+    assert live_gate.max_samples == expected_samples
 
     async def run():
         from test_qwen_direct_session import _StubAdapter
@@ -642,7 +640,7 @@ def test_p2_duplex_supersede_cancels_verification_consumes_discarded_exc_and_no_
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("live_spec, expected_path", [(RAIXIS_SKYDIVE, "skydive"), (RAIXIS_SEED, "ark")])
+@pytest.mark.parametrize("live_spec, expected_path", [(RAIXIS_STARDIVE, "stardive"), (RAIXIS_SEED, "ark")])
 def test_p2_windows_speaker_init_failure_logs_redacted_warning(monkeypatch, tmp_path, caplog, live_spec, expected_path):
     from brain_host import as_brain_host
     from freefall import raixis_auth
@@ -659,7 +657,7 @@ def test_p2_windows_speaker_init_failure_logs_redacted_warning(monkeypatch, tmp_
         s.capabilities.update({"ax.query", "live", "voice.out"})
         monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: True)
 
-        def fail_speaker(_store, *, data_dir=None):
+        def fail_speaker(_store, *, data_dir=None, mic_uid=None):
             raise sp.SpeakerProfileError("SENSITIVE_SECRET_TOKEN_SHOULD_NOT_APPEAR")
 
         monkeypatch.setattr(session_mod, "_windows_speaker_encoder", fail_speaker)

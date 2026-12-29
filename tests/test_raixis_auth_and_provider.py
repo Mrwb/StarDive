@@ -1373,9 +1373,96 @@ def test_loopback_idle_hanging_client_does_not_block_callback_or_teardown(monkey
     assert resp_headers == {
         "status": "200",
         "referrer_policy": "no-referrer",
-        "csp": "default-src 'none'",
+        "csp": raixis_auth.CALLBACK_CSP,
         "cache_control": "no-store",
     }
+    assert resp_headers["csp"].startswith("default-src 'none'; style-src 'sha256-")
+    assert "'unsafe-inline'" not in resp_headers["csp"]
+    assert "script-src" not in resp_headers["csp"]
+
+
+def test_callback_pages_security_csp_i18n_and_brand_assets(monkeypatch, tmp_path):
+    from freefall.raixis_callback_page import (
+        CALLBACK_CSP,
+        CALLBACK_STYLE_SHA256,
+        choose_callback_lang,
+        render_callback_page,
+    )
+
+    # Language selection follows RFC 9110 q-values and defaults cleanly to English.
+    assert choose_callback_lang(None) == "en"
+    assert choose_callback_lang("") == "en"
+    assert choose_callback_lang("zh-CN,zh;q=0.9,en;q=0.8") == "zh"
+    assert choose_callback_lang("en-US,en;q=0.9,zh-CN;q=0.8") == "en"
+    assert choose_callback_lang("zh-Hant-TW") == "zh"
+    assert choose_callback_lang("ja-JP,zh-CN;q=0.7") == "zh"
+    assert choose_callback_lang("zh;q=0, en;q=0.5") == "en"
+    assert choose_callback_lang("zh-CN;q=0.8, en-US;q=0.8") == "zh"
+    assert choose_callback_lang("en-US;q=0.8, zh-CN;q=0.8") == "en"
+    assert choose_callback_lang("fr-FR,de;q=0.9") == "en"
+    assert choose_callback_lang("zh;q=NaN, en;q=0.5") == "en"
+    assert choose_callback_lang("zh;q=2.0, en;q=0.5") == "en"
+
+    # Strict CSP: zero JS, zero unsafe-inline, zero remote resources, SHA-256 style hash.
+    assert "default-src 'none'" in CALLBACK_CSP
+    assert f"style-src 'sha256-{CALLBACK_STYLE_SHA256}'" in CALLBACK_CSP
+    assert "img-src data:" in CALLBACK_CSP
+    assert "base-uri 'none'" in CALLBACK_CSP
+    assert "form-action 'none'" in CALLBACK_CSP
+    assert "frame-ancestors 'none'" in CALLBACK_CSP
+    assert "'unsafe-inline'" not in CALLBACK_CSP
+    assert "script-src" not in CALLBACK_CSP
+
+    for kind in ("ok", "already", "denied", "bad_state", "missing_code", "not_found"):
+        for header, expected_lang in (("zh-CN,zh;q=0.9,en;q=0.8", "zh-CN"), ("en-US,en;q=0.9", "en")):
+            html = render_callback_page(kind, accept_language=header)
+            assert f'<html lang="{expected_lang}">' in html
+            assert '<link rel="icon" type="image/svg+xml" href="data:image/svg+xml;base64,' in html
+            assert '<svg class="brand-mark"' in html
+            assert "<script" not in html.lower()
+            assert "style=" not in html.lower()
+            assert "http://" not in html.replace("http://www.w3.org/2000/svg", "")
+            assert "https://" not in html
+            # Extracted <style> body hash must match the CSP header byte-for-byte.
+            style_start = html.index("<style>") + len("<style>")
+            style_end = html.index("</style>", style_start)
+            style_body = html[style_start:style_end]
+            actual_hash = base64.b64encode(hashlib.sha256(style_body.encode("utf-8")).digest()).decode("ascii")
+            assert actual_hash == CALLBACK_STYLE_SHA256
+
+    # End-to-end loopback response reflects Accept-Language without ever echoing untrusted header text.
+    store = FileCredentialStore(tmp_path / "raixis_zh.json")
+    seen: dict[str, object] = {}
+
+    def zh_opener(url: str) -> bool:
+        qs = parse_qs(urlsplit(url).query)
+        port = int(qs["port"][0])
+        state = qs["state"][0]
+
+        def drive() -> None:
+            opener_http = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/callback?code=zh-secret-code&state={state}",
+                headers={"Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8,x-probe-leak"},
+            )
+            with opener_http.open(req, timeout=5) as r:
+                seen["status"] = r.status
+                seen["csp"] = r.headers.get("Content-Security-Policy", "")
+                seen["body"] = r.read().decode("utf-8")
+
+        threading.Thread(target=drive, daemon=True).start()
+        return True
+
+    monkeypatch.setattr(raixis_auth, "exchange_code", lambda code, verifier, **kw: _sample_session())
+    monkeypatch.setattr(raixis_auth, "fetch_account", lambda **kw: _sample_account())
+    account = login_via_browser(store=store, browser_opener=zh_opener, timeout_s=5.0)
+    assert account["email"] == "user@example.com"
+    assert seen["status"] == 200
+    assert seen["csp"] == CALLBACK_CSP
+    body = str(seen["body"])
+    assert "已登录 StarDive" in body
+    assert "zh-secret-code" not in body
+    assert "x-probe-leak" not in body
 
 
 def test_keychain_rejects_oversized_payload_leading_dash_and_caps_load_stdout(monkeypatch):
@@ -3043,6 +3130,9 @@ def test_cli_enforces_raixis_only_surface_and_retains_self_test(official_build, 
         ["run", "--config", str(cfg_path), "--provider", "ark:coze-2-2-turbo-261215", "--text", "hi"],
         ["run", "--config", str(cfg_path), "--decider", "openai:gpt-6-luna", "--text", "hi"],
         ["run", "--config", str(cfg_path), "--stt", "openai:gpt-4o-mini-transcribe", "--text", "hi"],
+        ["run", "--config", str(cfg_path), "--stt", "whisper-local", "--text", "hi"],
+        ["run", "--config", str(cfg_path), "--stt", "sensevoice:small", "--text", "hi"],
+        ["run", "--config", str(cfg_path), "--stt", "qwen3-asr:1.7b", "--text", "hi"],
         ["run", "--config", str(cfg_path), "--key-env", "openai=OPENAI_API_KEY", "--text", "hi"],
         ["serve", "--config", str(cfg_path), "--provider", "fake:demo", "--port", "0"],
         ["serve", "--config", str(cfg_path), "--provider", "openrouter:anthropic/claude-haiku-5.5", "--port", "0"],
@@ -3053,7 +3143,10 @@ def test_cli_enforces_raixis_only_surface_and_retains_self_test(official_build, 
         assert rc == 2, (argv, rc, err)
         assert "raixis:*" in err or "stardive login" in err, (argv, err)
 
-    # 4. Internal `--self-test` still allows `fake:demo` offline without Raixis login and preserves local STT.
+    assert cli.main(["speech-model", "status"]) == 1
+    assert "官方发行版" in capsys.readouterr().out
+
+    # 4. Internal `--self-test` still allows `fake:demo` offline without Raixis login and clamps STT to off.
     monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: False)
     seen_cfgs: list[Config] = []
 
@@ -3066,6 +3159,7 @@ def test_cli_enforces_raixis_only_surface_and_retains_self_test(official_build, 
         ["serve", "--config", str(cfg_path), "--self-test", "--app-provider", "fake:demo", "--port", "0"]
     ) in (0, None)
     assert seen_cfgs[-1].provider == "fake:demo" and seen_cfgs[-1].stt == "off"
+    assert not seen_cfgs[-1].app_notes and seen_cfgs[-1].stt_language == ""
     assert cli.main(
         [
             "serve",
@@ -3076,15 +3170,21 @@ def test_cli_enforces_raixis_only_surface_and_retains_self_test(official_build, 
             "fake:demo",
             "--stt",
             "whisper-local",
+            "--stt-language",
+            "zh",
             "--port",
             "0",
         ]
     ) in (0, None)
-    assert seen_cfgs[-1].provider == "fake:demo" and seen_cfgs[-1].stt == "whisper-local"
+    assert seen_cfgs[-1].provider == "fake:demo" and seen_cfgs[-1].stt == "off"
+    assert not seen_cfgs[-1].app_notes and seen_cfgs[-1].stt_language == ""
 
-    # 5. Direct enforce_raixis_config accepts Raixis + local STT and rejects wildcard/third-party allowlists.
-    ok_cfg = raixis_auth.enforce_raixis_config(Config(stt="sensevoice:small", decider="local"))
-    assert ok_cfg.stt == "sensevoice:small"
+    # 5. Direct enforce_raixis_config accepts Raixis / off STT, rejects local STT and wildcard/third-party allowlists.
+    ok_cfg = raixis_auth.enforce_raixis_config(Config(stt="off", decider="local", app_notes=True, stt_language="zh"))
+    assert ok_cfg.stt == "off" and not ok_cfg.app_notes and ok_cfg.stt_language == ""
+    for local_stt in ("sensevoice:small", "whisper-local", "qwen3-asr:1.7b"):
+        with pytest.raises(ConfigError):
+            raixis_auth.enforce_raixis_config(Config(stt=local_stt, decider="local"))
     with pytest.raises(ConfigError):
         raixis_auth.enforce_raixis_config(Config(allowed_providers=["*"]))
     with pytest.raises(ConfigError):

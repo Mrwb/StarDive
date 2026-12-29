@@ -87,7 +87,12 @@ _PAGE_KEY = re.compile(r"^page\s+(up|down)$", re.I)
 _ANOTHER_PAGE = re.compile(r"^(?:another|one\s+more|next)\s+(?:full\s+)?(?:page|screen)$|^another(?:\s+one)?$", re.I)
 _TAB = re.compile(r"^(?:(?:go|switch)\s+to\s+)?(?:the\s+)?(next|previous|prev)\s+tab$", re.I)
 # Natural Mandarin dictation mapped onto the same platform and browser checks.
-_ZH_POLITE_PREFIX = re.compile(r"^(?:(?:豆包|star ?dive|seed ?dive)[，,\s]*|(?:请|麻烦)?(?:帮我)?)+", re.I)
+# Longest polite forms first: "请" also matches the start of "请你", and a
+# leftover "你" made every 请你/麻烦你/请你帮我 command miss the map below.
+_ZH_POLITE_PREFIX = re.compile(
+    r"^(?:(?:豆包|star ?dive|seed ?dive)[，,\s]*|(?:请你|请您|麻烦你|麻烦您|你帮我|您帮我|请|麻烦|帮我)[，,\s]*)+",
+    re.I,
+)
 _ZH_COMMANDS = {
     # Scroll
     "向下滚动": "scroll down",
@@ -375,6 +380,22 @@ def _quoted(s: str) -> str | None:
     return None
 
 
+def strip_polite_prefix(text: str) -> str:
+    """The phrase `match` evaluates after polite lead-ins and trailing punctuation.
+
+    Exposed for fast-lane guards that must inspect the same phrase `match` sees
+    (`请你撤回` -> `撤回`), while the caller keeps the original text for planning
+    and logs.
+    """
+    if not isinstance(text, str):
+        return ""
+    request = _POLITE.sub("", text.strip())
+    if please := _PLEASE_SUFFIX.search(request):
+        request = request[: please.start()].rstrip().removesuffix(",")
+    s = request.replace("’", "'").rstrip(" .!。！").strip()
+    return _ZH_POLITE_PREFIX.sub("", s).strip()
+
+
 def match(
     text: str,
     *,
@@ -567,11 +588,14 @@ def match(
     if verb == "press" and rest:
         chord = re.sub(r"^(the\s+)", "", rest, flags=re.I)
         chord = re.sub(r"\s(key|keys)$", "", chord, flags=re.I).strip()
-        words = chord.replace("+", " ").split()
-        if not words or len(words) > 5:
-            return None
-        keys = parse_combo("+".join(words))
-        if keys is None:
+        chord = " ".join(chord.split())
+        # "+" separates keys, and "++" ends with a literal "+" key (cmd++ is
+        # cmd and "+", as in keys.parse_combo). Whitespace around "+" is not a
+        # separator ("shift + t", "cmd + +"), so trim it first; any remaining
+        # whitespace still separates keys ("ctrl shift+t").
+        chord = re.sub(r"\s*\+\s*", "+", chord)
+        keys = parse_combo("+".join(chord.split()))
+        if not keys or len(keys) > 5:
             return None
         return Intent("press", keys=tuple(keys))
 
@@ -621,6 +645,10 @@ def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | Non
     if k == "repeat":
         return [f"scroll {x} {y} {_scaled(intent.dx, intent.scale)} {_scaled(intent.dy, intent.scale)}"]
     if k == "press":
+        # A lone "+" key cannot be spelled "press +" (parse_combo treats "+" as
+        # an empty chord); use its key alias. "cmd++" keeps the ++ spelling.
+        if intent.keys == ("+",):
+            return ["press plus"]
         return ["press " + "+".join(intent.keys)]
     if k == "type":
         return ["type " + quote(intent.text)]

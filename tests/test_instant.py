@@ -59,6 +59,16 @@ from ws_test_server import APP_OWNER_TOKEN, owner_fields, socket_dir, ws_connect
         ("press\tcmd+t", "press", dict(keys=("cmd", "t"))),
         ("press\u00a0cmd+t", "press", dict(keys=("cmd", "t"))),
         ("press command shift t", "press", dict(keys=("cmd", "shift", "t"))),
+        # "++" ends with a literal "+" key, the same combo keys.parse_combo reads.
+        ("press cmd++", "press", dict(keys=("cmd", "+"))),
+        ("press cmd + +", "press", dict(keys=("cmd", "+"))),
+        ("press shift++", "press", dict(keys=("shift", "+"))),
+        ("press ctrl\t+\t+", "press", dict(keys=("control", "+"))),
+        ("press cmd+plus", "press", dict(keys=("cmd", "+"))),
+        # Spaces around "+" are not key separators; other spaces still are.
+        ("press cmd + t", "press", dict(keys=("cmd", "t"))),
+        ("press ctrl shift+t", "press", dict(keys=("control", "shift", "t"))),
+        ("press command shift + plus", "press", dict(keys=("cmd", "shift", "+"))),
         ("press return", "press", dict(keys=("return",))),
         ("click", "click", dict(count=1, button="left")),
         ("double click", "click", dict(count=2)),
@@ -113,6 +123,49 @@ def test_grammar_matches(text, kind, extra):
         assert getattr(m, k) == v
 
 
+@pytest.mark.parametrize("combo", ["cmd++", "cmd + +", "shift++", "cmd+plus", "ctrl+t", "cmd + t", "ctrl + shift + t"])
+def test_press_chords_match_the_command_parser(combo):
+    m = instant.match(f"press {combo}")
+    direct = parse_line(f"press {combo}")
+    assert isinstance(direct, Command)
+    assert m == instant.Intent("press", keys=tuple(direct.args["keys"]))
+
+
+@pytest.mark.parametrize(
+    "combo, keys",
+    [
+        ("cmd + +", ("cmd", "+")),
+        ("command shift + plus", ("cmd", "shift", "+")),
+        ("ctrl shift+t", ("control", "shift", "t")),
+        ("shift + t", ("shift", "t")),
+        ("ctrl + shift + t", ("control", "shift", "t")),
+    ],
+)
+def test_press_chords_keep_mixed_space_and_plus_separators(combo, keys):
+    assert instant.match(f"press {combo}", platform="macos") == instant.Intent("press", keys=keys)
+
+
+@pytest.mark.parametrize("platform", ["macos", "windows", "linux"])
+@pytest.mark.parametrize(
+    "combo, keys",
+    [
+        ("plus", ("+",)),
+        ("cmd++", ("cmd", "+")),
+        ("cmd + +", ("cmd", "+")),
+        ("ctrl shift+t", ("control", "shift", "t")),
+        ("command shift + plus", ("cmd", "shift", "+")),
+    ],
+)
+def test_press_plan_round_trips_through_match_and_parse_line(platform, combo, keys):
+    intent = instant.match(f"press {combo}", platform=platform)
+    assert intent == instant.Intent("press", keys=keys)
+    line = instant.plan(intent, 100, 100)[0]
+    direct = parse_line(line)
+    assert isinstance(direct, Command)
+    assert direct.args["keys"] == list(keys)
+    assert instant.match(line, platform=platform) == intent
+
+
 @pytest.mark.parametrize(
     "text",
     [
@@ -141,6 +194,7 @@ def test_grammar_matches(text, kind, extra):
         "type a reply to Anna",
         "type thanks, see you then",
         "press the blue button",
+        "press cmd+",  # trailing separator, not a "+" key; same as parse_combo
         "scroll down and click buy",
         "scroll down 500",
         "click the Send button",
@@ -773,7 +827,7 @@ def test_linux_background_instant_commands_go_to_the_planner(monkeypatch):
         # stop stays an app, and a host keeps its https link.
         ("Open Notes.", 'open "Notes"', "open_not_found", "no app or folder"),
         ("Open Amazon.com.", 'open "https://Amazon.com"', "open_not_found", "no app or folder"),
-        ("open YouTube", 'open "YouTube"', "off_target_app", "only acts in its target app"),
+        ("open YouTube", 'open "YouTube"', "off_target_app", "only acts on the shared screen"),
     ],
 )
 def test_open_refusals_stay_instant_and_never_call_planner(
@@ -804,3 +858,37 @@ def test_mandarin_shortcuts_respect_platform_and_browser_scope():
     assert instant.match("刷新页面。", platform="windows", app="msedge.exe").keys == ("control", "r")
     assert instant.match("刷新页面", platform="windows", app="notepad") is None
     assert instant.match("向下滚动然后点击确认", platform="windows") is None
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    ["", "请", "请你", "请您", "麻烦", "麻烦你", "麻烦您", "帮我", "请帮我", "请你帮我", "麻烦你帮我", "你帮我"],
+)
+@pytest.mark.parametrize(
+    "base, kind, extra",
+    [
+        ("刷新页面", "press", dict(keys=("cmd", "r"))),
+        ("点击这里", "click", {}),
+        ("向下滚动", "scroll", dict(dy=360)),
+        ("向上翻一页", "scroll", dict(pages=-1.0)),
+        ("放大", "press", dict(keys=("cmd", "="))),
+        ("缩小", "press", dict(keys=("cmd", "-"))),
+        ("新建标签页", "press", dict(keys=("cmd", "t"))),
+        ("后退", "press", dict(keys=("cmd", "["))),
+        ("撤销", "press", dict(keys=("cmd", "z"))),
+        ("打开系统设置", "open", dict(text="系统设置")),
+    ],
+)
+def test_mandarin_polite_prefixes_keep_the_instant_command(prefix, base, kind, extra):
+    # "请你..." left a leading 你 behind, so the command fell through to the model.
+    assert instant.match(prefix + base, platform="macos", app="Safari") == instant.Intent(kind, **extra)
+
+
+def test_mandarin_polite_prefix_guards():
+    assert instant.match("请你把页面刷新一下然后点击确认", platform="macos", app="Safari") is None
+    assert instant.match("请你刷新页面", platform="macos", app="notepad") is None  # browser scope stays
+    assert instant.match("请", platform="macos") is None
+    assert instant.match("请你", platform="macos") is None
+    assert instant.match("你刷新页面", platform="macos", app="Safari") is None  # bare 你 is not a prefix
+    assert instant.match("请你放大", platform="windows").keys == ("control", "=")
+    assert instant.match("请你放大", platform="macos").keys == ("cmd", "=")
