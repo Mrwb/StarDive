@@ -525,6 +525,8 @@ def _failure_reply_message(rcpt: str) -> str:
         return "无法核实当前输入焦点，为防误输入已停止。"
     if code == "frame_held":
         return "画面共享已暂停（如密码保护或权限受限），未执行操作。"
+    if code == "no_frame":
+        return "未收到新画面，这一步没有执行。请在画面恢复后重试。"
     if code == "post_permission_denied" or "no permission to post events" in code or "accessibility" in code.lower():
         return "缺少 macOS 辅助功能权限，无法发送键鼠操作。请在「系统设置 → 隐私与安全性 → 辅助功能」中授权后重试。"
     if code == "bad_command" or code.startswith("bad_command:"):
@@ -1731,6 +1733,27 @@ class QwenDirectLiveAgent:
             self._write_worker = asyncio.create_task(self._drain_writes(), name="qwen-direct-writes")
         if self._worker is None:
             self._worker = asyncio.create_task(self._loop(), name="qwen-direct-live")
+            self._worker.add_done_callback(self._worker_finished)
+
+    def _worker_finished(self, worker: asyncio.Task[None]) -> None:
+        """A dead consumer must not leave a listening session accepting more input."""
+        error = None if worker.cancelled() else worker.exception()
+        if self._closed or self._retiring or worker is not self._worker:
+            return
+        self._closed = True
+        self._busy = False
+        reason = "cancelled" if worker.cancelled() else "unexpected_exit"
+        if error is not None:
+            reason = type(error).__name__
+        _log.error("qwen_live_worker_stopped reason=%s", reason)
+        if self.s.live is self:
+            self.backend.terminal_error = "实时任务处理已中断，请重新开启聆听。"
+            self._track_bg_task(asyncio.create_task(self.s.live_stop(disconnected=True, expected_agent=self)))
+
+    @property
+    def worker_failed(self) -> bool:
+        # A normal mute can retire the worker before Session detaches this agent.
+        return self._worker is not None and self._worker.done() and not self._retiring
 
     async def close(self) -> None:
         try:
@@ -3061,7 +3084,13 @@ class QwenDirectLiveAgent:
             # Denied by SafetyGate or explicitly zero-delivery vetoed by client FinalReviewGate:
             # never poison replay state and report the exact refusal cleanly.
             self.stats["last_error"] = step.error or "denied"
-            if step.error in ("local_ax_guard_cancelled", "local_ax_guard_timeout", "stale_context"):
+            if step.error in (
+                "local_ax_guard_cancelled",
+                "local_ax_guard_timeout",
+                "stale_context",
+                "no_frame",
+                "frame_held",
+            ):
                 denied_msg = _failure_reply_message(step.error)
             elif any(isinstance(r, str) and "denied" in r.lower() for r in results) or step.error in (
                 "denied",
@@ -3112,7 +3141,7 @@ class QwenDirectLiveAgent:
     ) -> bool:
         """Queue a typed user instruction on this live agent, superseding any active turn."""
         cleaned = text.strip()
-        if not cleaned or self._closed or self._retiring:
+        if not cleaned or self._closed or self._retiring or self.worker_failed:
             return False
         self._cancel_idle_timer()
         authority = self._capture_authority()
@@ -3231,14 +3260,14 @@ class QwenDirectLiveAgent:
         # BEFORE fast-lane runs, preventing spurious cloud WS dials on `open <App>`.
         self._opened = None
         self._opened_windows_fg = None
-        has_pending_confirm = self._pending_confirm is not None
-        confirm_reply = has_pending_confirm and (
-            _is_confirm_approve_phrase(cleaned, self._pending_confirm, text_input=True)
-            or _is_confirm_cancel_phrase(cleaned)
+        pending = self._pending_confirm
+        declining = pending is not None and _is_confirm_cancel_phrase(cleaned)
+        confirm_reply = declining or (
+            pending is not None and _is_confirm_approve_phrase(cleaned, pending, text_input=True)
         )
         if not confirm_reply:
             self._reset_replay_state()
-            if has_pending_confirm:
+            if pending is not None:
                 # An unrelated new request supersedes the paused confirmation before fast-lane runs.
                 self._pending_confirm = None
                 self._checkpoint_paused = False
@@ -3262,7 +3291,7 @@ class QwenDirectLiveAgent:
             if self.duplex and not isinstance(self.adapter, QwenRealtimeAdapter):
                 await self.duplex.close()
                 self.duplex = None
-            if not self.duplex and not self.native_vad:
+            if not declining and not self.duplex and not self.native_vad:
                 await self.adapter.open(self.context.system_prompt)
             await self._run_utterance(
                 None,
@@ -4165,7 +4194,14 @@ class QwenDirectLiveAgent:
         if audio_pcm or text_input:
             self._pending_ask_options.clear()
         new_task = False
-        if voice_goal:
+        confirm_reply = (user_note if text_input else local_transcript).strip()
+        if not confirm_reply and native_vad_turn is not None:
+            confirm_reply = (native_vad_turn.transcript or native_vad_turn.transcript_partial).strip()
+        declining = pending_confirm_for_turn is not None and _is_confirm_cancel_phrase(confirm_reply)
+        if declining:
+            # Do not create a new goal for a refusal.
+            voice_goal = ""
+        elif voice_goal:
             had_failures = bool(self.context.failures)
             prev_goal_text = self.context.active_primary_goal_text
             has_voice_goal = self._has_resumable_voice_goal()
@@ -4312,12 +4348,22 @@ class QwenDirectLiveAgent:
         early_confirm_done = False
         pure_audio_confirm_turn = False
         active_native_turn: NativeVoiceTurn | None = native_vad_turn
+
+        async def decline_confirmation() -> None:
+            nonlocal pending_confirm_for_turn, voice_goal
+            # A local shortcut may have prompted while an unrelated older goal was paused.
+            # Only retire the goal that owns this confirmation.
+            if pending_confirm_for_turn and pending_confirm_for_turn.goal_text == self.context.active_primary_goal_text:
+                voice_goal = pending_confirm_for_turn.goal_text
+            pending_confirm_for_turn = None
+            self._checkpoint_paused = False
+            self._takeover_paused = False
+            self._pending_ask_options.clear()
+            await self._emit_reply("已取消该操作。", text_input=text_input)
+
         try:
             if pending_confirm_for_turn is not None:
-                confirm_reply = (user_note if text_input else local_transcript).strip()
-                if not confirm_reply and active_native_turn is not None:
-                    confirm_reply = (active_native_turn.transcript or active_native_turn.transcript_partial).strip()
-                if confirm_reply and _is_confirm_cancel_phrase(confirm_reply):
+                if declining:
                     if active_native_turn is not None and self.native_vad is not None:
                         await self.native_vad.abort_turn(active_native_turn, "confirm_cancelled")
                         active_native_turn = None
@@ -4326,12 +4372,8 @@ class QwenDirectLiveAgent:
                     elif prestreamed_audio and isinstance(self.adapter, QwenRealtimeAdapter):
                         with suppress(Exception):
                             await self.adapter.clear_live_audio()
-                    self._checkpoint_paused = False
-                    self._takeover_paused = False
-                    self._pending_ask_options.clear()
-                    pending_confirm_for_turn = None
-                    await self._emit_reply("已取消该操作。", text_input=text_input)
-                    outcome = "done"
+                    await decline_confirmation()
+                    outcome = "cancelled"
                     early_confirm_done = True
                 elif active_native_turn is not None and active_native_turn.audio_only_confirm:
                     # Native VAD already isolated screen pixels and sent the confirmation prompt;
@@ -5355,14 +5397,10 @@ class QwenDirectLiveAgent:
                         if cmd.verb == "confirm_allow":
                             if audio_only_confirm_step and pending_confirm_for_turn is not None:
                                 if live_native_tx and _is_confirm_cancel_phrase(live_native_tx):
-                                    pending_confirm_for_turn = None
-                                    self._checkpoint_paused = False
-                                    self._takeover_paused = False
-                                    self._pending_ask_options.clear()
-                                    await self._emit_reply("已取消该操作。", text_input=text_input)
+                                    await decline_confirmation()
                                     replied_this_step = True
                                     executed.append("confirm_allow->cancelled_by_transcript")
-                                    control = "done"
+                                    control = "cancelled"
                                     return
                                 approved_item = pending_confirm_for_turn
                                 pending_confirm_for_turn = None
@@ -5384,14 +5422,10 @@ class QwenDirectLiveAgent:
                             else:
                                 rcpt, control = "ignored", "continue"
                         elif cmd.verb == "confirm_deny":
-                            pending_confirm_for_turn = None
-                            self._checkpoint_paused = False
-                            self._takeover_paused = False
-                            self._pending_ask_options.clear()
-                            await self._emit_reply("已取消该操作。", text_input=text_input)
+                            await decline_confirmation()
                             replied_this_step = True
                             executed.append("confirm_deny->cancelled")
-                            control = "done"
+                            control = "cancelled"
                             return
                         else:
                             was_audio_only_confirm = audio_only_confirm_step and pending_confirm_for_turn is not None

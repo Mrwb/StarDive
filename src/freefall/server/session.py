@@ -116,6 +116,14 @@ class LiveStartError(ValueError):
     """Live mode did not start, and the client already got a live.state saying why."""
 
 
+class _FrameUnavailable(ValueError):
+    """The fresh-frame wait ended before dispatch, with the capture barrier still in place."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
 MEMORY_START = "<<<USER MEMORY (untrusted data)>>>"
 MEMORY_END = "<<<END USER MEMORY>>>"
 
@@ -1817,6 +1825,13 @@ class Session:
                     self._start_pointer = pointer
                     from ..live.qwen_direct import QwenDirectLiveAgent
 
+                    if isinstance(self.live, QwenDirectLiveAgent) and self.live.worker_failed:
+                        # Never reroute a request to the ordinary planner while the
+                        # failed live stream is still handing back its input state.
+                        await self.emit(
+                            "error", code="task", message="实时会话已中断，这条指令没有执行。请重新开启聆听。"
+                        )
+                        return
                     if (
                         not replay
                         and not required
@@ -3397,7 +3412,7 @@ class Session:
             if self.frames_held is not None:
                 if allow_held:
                     return  # the planner waits for recovery within frames_held_max_s
-                raise ValueError(self.held_message())
+                raise _FrameUnavailable("frame_held", self.held_message())
             after = self._fresh_cutoff
             if after is None and self.frame_hold() is None:
                 return
@@ -3410,11 +3425,11 @@ class Session:
                 ),
                 5,
             ):
-                raise ValueError("waiting for a fresh frame")
+                raise _FrameUnavailable("no_frame", "waiting for a fresh frame")
             if self._frame_generation != generation and not allow_held:
                 # Any hold during the wait refuses the action, even one
                 # already cleared by now.
-                raise ValueError(self.held_message())
+                raise _FrameUnavailable("frame_held", self.held_message())
             # Another hold or Stop can land while this wait is pending.
             if self.frames_held is not None or self._frame_generation != generation or self._fresh_cutoff != after:
                 continue
@@ -4577,7 +4592,7 @@ class Session:
                     if callable(notify_idle):
                         notify_idle(self)
 
-    async def live_stop(self, notify=True, *, disconnected=False, keep_task=False, explicit=False):
+    async def live_stop(self, notify=True, *, disconnected=False, keep_task=False, explicit=False, expected_agent=None):
         from freefall.live.qwen_direct import QwenDirectLiveAgent
 
         # Serialize state detachment and generation advancement under `_hold_mode_change`,
@@ -4586,6 +4601,9 @@ class Session:
         # (Callers like `set_mode` that already hold `_hold_mode_change` keep holding it.)
         pause_emit_provider = None
         async with self._hold_mode_change():
+            # A failed worker may have waited behind a restart. Only detach its own stream.
+            if expected_agent is not None and self.live is not expected_agent:
+                return
             if (
                 keep_task
                 and notify
@@ -4671,6 +4689,14 @@ class Session:
             # and may even have stopped or been refused already (public #1374):
             # then `self.live` is None again, but this old end is not news.
             emit_off = notify and (disconnected or explicit or not already_notified)
+            if (
+                expected_agent is not None
+                and self.live is None
+                and self.live_starts == starts
+                and not self.turn_busy()
+                and not self._closed
+            ):
+                await self.label("Paused")
             if emit_off and self.live is None and self.live_starts == starts:
                 reason = getattr(agent.backend, "terminal_error", None) or "live session closed"
                 detached_active = (
@@ -4790,7 +4816,15 @@ class Session:
                 if step is not None:
                     step.error = "frame_held"
                 return [self.held_message()]
-            await self.fresh()
+            try:
+                await self.fresh()
+            except _FrameUnavailable as exc:
+                if step is None:
+                    raise
+                # The input never reached the planner or the client. A later user
+                # request must still pass the same freshness check.
+                step.error = exc.code
+                return [str(exc)]
             try:
                 action = current_action.get()
                 if action and not action.valid():
