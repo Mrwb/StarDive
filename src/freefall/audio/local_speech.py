@@ -340,13 +340,13 @@ def problem(spec: str) -> str | None:
     return None
 
 
-def downloaded(exclude: str = "") -> str | None:
+def downloaded(exclude: str | set[str] = "") -> str | None:
     """A speech model on this computer that can run now, other than `exclude`:
     push to talk's fallback when the configured speech-to-text cannot work."""
+    excluded = {exclude} if isinstance(exclude, str) else exclude
     for spec in MODELS:
-        if spec != exclude and installed(spec):
-            if runtime_available(spec):
-                return spec
+        if spec not in excluded and installed(spec) and runtime_available(spec):
+            return spec
     return None
 
 
