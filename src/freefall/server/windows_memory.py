@@ -12,6 +12,21 @@ from freefall.raixis_auth import _windows_session_bytes
 from . import windows_storage as storage
 
 _LIMIT = 12
+ALLOWED_PROVIDERS = frozenset(
+    {
+        "raixis",
+        "ark",
+        "ollama",
+        "openai-compatible",
+        "deepseek",
+        "bailian",
+        "openai",
+        "anthropic",
+        "gemini",
+        "openrouter",
+        "chatgpt",
+    }
+)
 _SENSITIVE = re.compile(
     r"password|passwd|passcode|api[\s_-]*key|secret|token|private[\s_-]*key|credential|"
     r"密码|口令|验证码|密钥|令牌|私钥|助记词|银行卡号|身份证号",
@@ -80,13 +95,16 @@ def _encode(data, tag):
 
 
 class Memory:
-    def __init__(self, provider, *, recover=True):
-        if provider not in ("ark", "raixis"):
+    def __init__(self, provider, *, recover=True, load=True):
+        if not isinstance(provider, str) or provider not in ALLOWED_PROVIDERS:
             raise ValueError("invalid memory provider")
         self.path = Path.home() / ".stardive" / f"memory-{provider}.bin"
         self.tag = f"stardive-memory-{provider}-v1\0".encode()
         self.pending = self.path.with_suffix(".pending.bin")
         self.retry_tag = f"stardive-memory-{provider}-pending-v1\0".encode()
+        self.loaded = False
+        if not load:
+            return  # One-shot writers load the latest snapshot inside update().
         with storage.locked(self.path) as raw:
             self._reload(raw)
             if recover:
@@ -100,6 +118,7 @@ class Memory:
         self.enabled = self._data["enabled"]
         self.tasks = self._data["tasks"].copy()
         self.preferences = self._data["preferences"].copy()
+        self.loaded = True
 
     def _retry(self):
         raw = storage.read_existing(self.pending)
