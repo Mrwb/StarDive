@@ -347,7 +347,7 @@ class TaskProgress:
     consecutive_waits: int = 0
     consecutive_replans: int = 0
     consecutive_same_action: int = 0
-    _last_action_sig: str = ""
+    _last_action_sig: str = field(default="", repr=False)
     consecutive_internal: int = 0
     had_external_since_note: bool = True
     _watchdog_fired: bool = False
@@ -544,6 +544,7 @@ class TaskProgress:
         verified_write: bool = False,
         verified_pixel_change: bool = False,
         click_points: Sequence[tuple[int, int]] = (),
+        step_inputs: Sequence[str] = (),
         click_frame_size: tuple[int, int] | None = None,
         had_failure: bool = False,
         is_pure_observe: bool = False,
@@ -633,6 +634,8 @@ class TaskProgress:
             if novel_note_written and self.consecutive_internal == 0 and self.had_external_since_note:
                 self.consecutive_internal = 1
                 self.had_external_since_note = False
+                self.consecutive_same_action = 0
+                self._last_action_sig = ""
                 self.stall_score = 0.0
                 self.stall_reason = ""
                 return self._finalize_verdict(progressed=True, stall_delta=0.0, is_cycle=False, is_observe_only=False)
@@ -711,6 +714,8 @@ class TaskProgress:
 
         # Track consecutive identical non-scroll actions independent of background video/animation.
         action_sig = self._build_action_signature(norm_verbs, receipts, click_points)
+        if action_sig and step_inputs:
+            action_sig += "|" + "|".join(step_inputs)
         page_changed_early = bool(pkey[0] and self._last_page_key[0] and pkey != self._last_page_key)
         if verified_write or novel_note_written or page_changed_early or not action_sig:
             self.consecutive_same_action = 0
@@ -1075,7 +1080,8 @@ class TaskProgress:
                 parts.append(f"{verb}@{px // 16},{py // 16}")
             elif head:
                 parts.append(head[:120])
-            else:
+            elif verb != "key":
+                # A frame-only update with no receipt cannot establish which key was pressed.
                 parts.append(verb)
         return "|".join(parts)
 
