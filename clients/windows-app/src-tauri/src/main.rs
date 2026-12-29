@@ -1,11 +1,13 @@
 #![windows_subsystem = "windows"]
 
+mod answer;
 mod brain_manager;
 mod confirmation;
 mod desktop_enum;
 mod funnel;
 mod island;
 mod journal;
+mod live_mic;
 mod session_host;
 mod session_lock;
 mod storage;
@@ -398,6 +400,9 @@ fn sync_overlay_visibility(app: &AppHandle) -> bool {
     if let Some(pinned) = app.get_webview_window("pinned") {
         ok &= set_window_capture_excluded(&pinned, exclude);
     }
+    if let Some(answer) = app.get_webview_window("answer") {
+        ok &= set_window_capture_excluded(&answer, exclude);
+    }
     overlay.set_exclude_capture(exclude);
     ok
 }
@@ -664,6 +669,14 @@ fn panel_inner(app: AppHandle, action: &str) -> Result<(), String> {
         "stop" => stop(&app),
         "cancel-login" => notify(&app, json!({"cancel_login":true})),
         "settings" => show(&app, "main"),
+        "general-settings" | "privacy-settings" => {
+            show(&app, "main");
+            let _ = app.emit_to("main", action, ());
+        }
+        "feedback" => {
+            show(&app, "main");
+            let _ = app.emit_to("main", "feedback", ());
+        }
         "voice-settings" => {
             show(&app, "main");
             let _ = app.emit_to("main", "voice-settings", ());
@@ -675,6 +688,11 @@ fn panel_inner(app: AppHandle, action: &str) -> Result<(), String> {
         "check-update" => {
             show(&app, "main");
             let _ = app.emit_to("main", "open-update", ());
+        }
+        "setup-complete" => {
+            let island = app.get_webview_window("island").ok_or("找不到小岛")?;
+            island::show_no_activate(&island)?;
+            app.emit_to("island", "setup-complete", ()).map_err(|e| e.to_string())?;
         }
         "input" => {
             show(&app, "island");
@@ -693,6 +711,7 @@ fn panel_inner(app: AppHandle, action: &str) -> Result<(), String> {
                 clear_overlay(&app);
             }
             if action == "dismiss-ink" {
+                let _ = app.emit_to("island", "answer_escape", ());
                 app.state::<session_host::SessionHost>().dismiss_ink(false);
                 notify(&app, json!({"action":"clear"}));
             }
@@ -764,7 +783,7 @@ fn island_resize(window: WebviewWindow, height: u32) -> Result<(), String> {
     if window.label() != "island" {
         return Err("拒绝请求".into());
     }
-    let clamped = height.clamp(82, 360) as f64;
+    let clamped = height.clamp(82, 472) as f64;
     let _ = window.set_size(tauri::LogicalSize::new(540.0, clamped));
     Ok(())
 }
@@ -795,6 +814,7 @@ fn pinned_layout(window: WebviewWindow, visible: bool, height: u32) -> Result<()
         island::set_no_activate(&window, true);
         let _ = window.show();
     }
+    let _ = answer::position(window.app_handle());
     Ok(())
 }
 
@@ -874,12 +894,18 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
     if op == "apps" {
         return desktop_enum::apps_json();
     }
+    if !official_build() && matches!(op, "login" | "logout" | "whoami" | "recharge" | "funnel") {
+        return Err("开源自编译版仅支持自有密钥或本地模型，不提供锐识账号服务。".into());
+    }
     if op == "voice" {
         if app.state::<Running>().0.lock().is_ok_and(|l| l.is_some()) {
             return Err("请先停止当前任务".into());
         }
         let host = app.state::<session_host::SessionHost>();
         if req["speech"] == "raixis" {
+            if !official_build() {
+                return Err("开源自编译版不提供锐识云端语音，请使用本机转写或本机 Whisper。".into());
+            }
             let val = execute(app.clone(), json!({"op": "whoami"}), None)?;
             let profile = session_host::RaixisProfile::from_bridge_value(&val);
             host.update_raixis_profile(Some(profile));
@@ -890,7 +916,8 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
         if app.state::<Running>().0.lock().is_ok_and(|l| l.is_some()) {
             return Err("请先停止当前任务".into());
         }
-        if req["provider"].as_str().unwrap_or("raixis") == "raixis"
+        if official_build()
+            && req["provider"].as_str().unwrap_or("raixis") == "raixis"
             && app
                 .state::<session_host::SessionHost>()
                 .cached_raixis_profile()
@@ -913,6 +940,9 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
         return res;
     }
     if op == "live" {
+        if !official_build() {
+            return Err("开源自编译版不提供锐识连续语音，请使用本机单次语音或打字。".into());
+        }
         if app.state::<Running>().0.lock().is_ok_and(|l| l.is_some()) {
             return Err("请先停止当前任务".into());
         }
@@ -1218,16 +1248,31 @@ fn decode_pcm(input: &str) -> Option<Vec<u8>> {
 }
 
 #[tauri::command]
-async fn live_audio(app: AppHandle, window: WebviewWindow, stream: String, active: bool) -> Result<(), String> {
+async fn live_audio(
+    app: AppHandle,
+    window: WebviewWindow,
+    stream: String,
+    active: bool,
+    idle: Option<bool>,
+) -> Result<(), String> {
     if window.label() != "island" || stream.len() != 36 {
         return Err("拒绝请求".into());
     }
     tauri::async_runtime::spawn_blocking(move || {
         let host = app.state::<session_host::SessionHost>();
-        host.set_live_audio(stream, active)
+        host.set_live_audio(stream, active, idle.unwrap_or(false))
     })
     .await
     .map_err(|_| "实时语音控制失败".to_string())?
+}
+
+#[tauri::command]
+fn live_playback(app: AppHandle, window: WebviewWindow, stream: String, enabled: bool) -> Result<(), String> {
+    if window.label() != "island" || stream.len() != 36 {
+        return Err("拒绝请求".into());
+    }
+    app.state::<session_host::SessionHost>()
+        .set_live_playback(&stream, enabled)
 }
 
 #[tauri::command]
@@ -1690,6 +1735,7 @@ fn main() {
         .manage(session_host::SessionHost::new(official_build(), overlay_service))
         .manage(NativeMicGate::default())
         .manage(native_audio::NativeAudioService::new())
+        .manage(answer::Answer::default())
         .manage(island::HitArea::default())
         .manage(island::FocusTracker::default())
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app, "main")))
@@ -1712,6 +1758,11 @@ fn main() {
             answer_insert,
             island_resize,
             pinned_layout,
+            answer::answer_available,
+            answer::answer_publish,
+            answer::answer_current,
+            answer::answer_copy_value,
+            answer::answer_event,
             set_overlay_visible,
             set_voice_shortcut,
             set_voice_shortcut_suspended,
@@ -1724,6 +1775,7 @@ fn main() {
             install_update,
             live_pcm,
             live_audio,
+            live_playback,
             live_text,
             native_mic_devices,
             native_mic_start,
@@ -1735,8 +1787,9 @@ fn main() {
             let island = app.get_webview_window("island").unwrap();
             if let Some(m) = island.primary_monitor()? {
                 island.set_position(PhysicalPosition::new(
-                    m.position().x + (m.size().width as i32 - island.outer_size()?.width as i32) / 2,
-                    m.position().y + 12,
+                    m.work_area().position.x
+                        + (m.work_area().size.width as i32 - island.outer_size()?.width as i32) / 2,
+                    m.work_area().position.y + (5.0 * m.scale_factor()).round() as i32,
                 ))?;
             }
             use tauri::menu::{Menu, MenuItem};
@@ -1786,8 +1839,20 @@ fn main() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() == "island"
+                && matches!(
+                    event,
+                    tauri::WindowEvent::Moved(_) | tauri::WindowEvent::ScaleFactorChanged { .. }
+                )
+            {
+                let _ = answer::position(window.app_handle());
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
+                if window.label() == "answer" {
+                    let _ = window.app_handle().emit_to("island", "answer_escape", ());
+                    return;
+                }
                 if window.label() == "island" {
                     stop(window.app_handle());
                     // Closing the floating control stops the job. Keep the control reachable.
@@ -1858,6 +1923,7 @@ mod overlay_tests {
         };
         assert_eq!(protected("main"), Some(false));
         assert_eq!(protected("island"), Some(true));
+        assert_eq!(protected("answer"), Some(true));
         assert_eq!(protected("ink"), None);
     }
 }
