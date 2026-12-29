@@ -23,8 +23,9 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
-from .edition import is_official_build
-from .first_model import LOCAL_DEFAULT
+from freefall import secrets_store
+from freefall.edition import is_official_build
+from freefall.first_model import LOCAL_DEFAULT
 
 ARK_SEED = "ark:coze-2-2-turbo-261215"
 RAIXIS_TEST = os.environ.get("FREEFALL_RAIXIS_TEST") == "1"
@@ -162,6 +163,8 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "app_notes",
         # User-level instructions go into the planner prompt too.
         "instructions",
+        # Local MCP control channel must never be turned on by a cloned repo.
+        "external_control",
         # Sent as-is to OpenAI-compatible servers: on a paid endpoint a higher
         # effort bills more reasoning tokens, so a cloned repo may not raise it.
         "reasoning_effort",
@@ -173,6 +176,8 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "live_max_tokens",
         "live_max_steps",
         "live_max_seconds",
+        "live_checkpoint_tokens",
+        "live_checkpoint_seconds",
         "live_stall_limit",
         "live_milestone_interval",
         "ring_size",
@@ -249,6 +254,8 @@ LIVE_DEFAULT_MAX_STEPS = 0
 LIVE_DEFAULT_STALL_LIMIT = 5.0
 LIVE_DEFAULT_MAX_SECONDS = 0.0
 LIVE_DEFAULT_MAX_TOKENS = 0
+LIVE_DEFAULT_CHECKPOINT_TOKENS = 1_000_000
+LIVE_DEFAULT_CHECKPOINT_SECONDS = 900.0
 LIVE_DEFAULT_MILESTONE_INTERVAL = 12
 
 
@@ -316,6 +323,10 @@ class Config:
     # ws:// to a host that is not this Mac is refused unless this is set.
     dexter_allow_cleartext: bool = False
 
+    # External local MCP/CLI control channel. None: disabled by default when
+    # the brain is app-managed (owner_only) and enabled for manual CLI `serve`.
+    external_control: bool | None = None
+
     # voice
     stt: str = field(default_factory=lambda: RAIXIS_SEED if is_official_build() else "off")
     # Spoken language as an ISO 639-1 code ("es", "fr", "pt-BR" -> "pt"); ""
@@ -338,6 +349,8 @@ class Config:
     live_stall_limit: float = LIVE_DEFAULT_STALL_LIMIT
     live_max_seconds: float = LIVE_DEFAULT_MAX_SECONDS
     live_max_tokens: int = LIVE_DEFAULT_MAX_TOKENS
+    live_checkpoint_tokens: int = LIVE_DEFAULT_CHECKPOINT_TOKENS
+    live_checkpoint_seconds: float = LIVE_DEFAULT_CHECKPOINT_SECONDS
     live_milestone_interval: int = LIVE_DEFAULT_MILESTONE_INTERVAL
 
     # ChatGPT plan (provider "chatgpt:"): runs the user's own Codex CLI. Off
@@ -394,18 +407,18 @@ class Config:
             return bailian_host(self.bailian_workspace)
         raise ValueError("FREEFALL_BAILIAN_PLATFORM must be beijing or qianwen")
 
-    # ---- secrets (never stored, read from env at call time) ----
+    # ---- secrets (never stored on disk; check stdin memory store first, then env) ----
     def api_key(self, vendor: str) -> str | None:
         for name in self.key_envs.get(vendor, []):
-            value = os.environ.get(name)
+            value = secrets_store.get_api_key(name) or os.environ.get(name)
             if value:
                 return value
         return None
 
     def api_key_source(self, vendor: str) -> str | None:
-        """Name of the env var that supplies the key (never the value)."""
+        """Name of the secret/env var that supplies the key (never the value)."""
         for name in self.key_envs.get(vendor, []):
-            if os.environ.get(name):
+            if secrets_store.has_api_key(name) or os.environ.get(name):
                 return name
         return None
 
@@ -428,7 +441,7 @@ class Config:
         stricter check of their own (whisper-local: loopback only, in
         audio/stt.loopback_url)."""
         if vendor == "raixis":
-            if os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
+            if is_official_build() or os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
                 return DEFAULT_BASE_URLS["raixis"]
             env = (os.environ.get("FREEFALL_RAIXIS_BASE_URL") or "").strip()
             if env:
@@ -514,7 +527,7 @@ def _checked(key: str, current: Any, value: Any) -> Any:
     risk >= threshold). Ints are allowed for float fields: TOML users write
     fps = 4, not 4.0.
     """
-    if isinstance(current, bool):
+    if isinstance(current, bool) or (current is None and key == "external_control"):
         expected, ok = "a boolean", isinstance(value, bool)
     elif isinstance(current, int):
         expected, ok = "an integer", isinstance(value, int) and not isinstance(value, bool)
@@ -579,7 +592,7 @@ def _apply(cfg: Config, data: dict[str, Any]) -> set[str]:
 
 
 def _coerce(current: Any, raw: str, env: str = "") -> Any:
-    if isinstance(current, bool):
+    if isinstance(current, bool) or (current is None and env == "FREEFALL_EXTERNAL_CONTROL"):
         return raw.lower() in {"1", "true", "yes", "on"}
     if isinstance(current, int):
         try:
@@ -752,6 +765,14 @@ def load_config(
         raise ConfigError("live_max_seconds must be 0 or more (check FREEFALL_LIVE_MAX_SECONDS or the config file)")
     if cfg.live_max_tokens < 0:
         raise ConfigError("live_max_tokens must be 0 or more (check FREEFALL_LIVE_MAX_TOKENS or the config file)")
+    if cfg.live_checkpoint_tokens < 0:
+        raise ConfigError(
+            "live_checkpoint_tokens must be 0 or more (check FREEFALL_LIVE_CHECKPOINT_TOKENS or the config file)"
+        )
+    if cfg.live_checkpoint_seconds < 0:
+        raise ConfigError(
+            "live_checkpoint_seconds must be 0 or more (check FREEFALL_LIVE_CHECKPOINT_SECONDS or the config file)"
+        )
     if cfg.live_milestone_interval < 0:
         raise ConfigError(
             "live_milestone_interval must be 0 or more (check FREEFALL_LIVE_MILESTONE_INTERVAL or the config file)"
