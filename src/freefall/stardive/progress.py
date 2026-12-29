@@ -1080,9 +1080,10 @@ class TaskProgress:
                 parts.append(f"{verb}@{px // 16},{py // 16}")
             elif head:
                 parts.append(head[:120])
-            elif verb != "key":
-                # A frame-only update with no receipt cannot establish which key was pressed.
-                parts.append(verb)
+            else:
+                # Without a concrete receipt command or click coordinate, generic verbs
+                # like `key` cannot distinguish distinct inputs and must not false-trip.
+                return ""
         return "|".join(parts)
 
     def consume_inspect_flag(self) -> tuple[str, tuple[int, int] | None] | None:
