@@ -3548,9 +3548,14 @@ class Session:
                         else "stopped"
                     )
                 )
-                reason = self.INSTANT_ERRORS.get(why.split(":")[0], reason)
-                why = self.INSTANT_ERRORS.get(why.split(":")[0], why)
-                await self.emit("error", code="instant", message=f"“{t.title[:80]}” did not run: {why}"[:300])
+                code = why.partition(":")[0]
+                reason = self.INSTANT_ERRORS.get(code, reason)
+                if code == "open_not_found" and intent.kind == "open" and not SCHEME.match(intent.text):
+                    # Keep this name miss distinct from links. The Mac client localizes the whole notice.
+                    message = "I found no app or folder with that name. Check the full name or type your request if I misheard you."
+                else:
+                    message = f"“{t.title[:80]}” did not run: {self.INSTANT_ERRORS.get(code, why)}"[:300]
+                await self.emit("error", code="instant", message=message)
             else:
                 status = "done"
         except AgentActing as exc:

@@ -822,6 +822,7 @@ def test_linux_background_instant_commands_go_to_the_planner(monkeypatch):
     "request_text, expected_line, refusal, expected_err",
     [
         ("open Nonexistent App", 'open "Nonexistent"', "open_not_found", "no app or folder"),
+        ("打开我的话图程序。", 'open "我的话图"', "open_not_found: local detail", "no app or folder"),
         ("open example.com", 'open "https://example.com"', "open_not_found", "no app or folder"),
         # Public #923 with the lead's rule: an app name with a spoken full
         # stop stays an app, and a host keeps its https link.
@@ -845,6 +846,13 @@ def test_open_refusals_stay_instant_and_never_call_planner(
             await ack(ws, c, ok=False, error=refusal)
             err = await until(ws, "error", code="instant")
             assert expected_err in err["message"]
+            if refusal.startswith("open_not_found") and "://" not in expected_line:
+                assert err["message"] == (
+                    "I found no app or folder with that name. "
+                    "Check the full name or type your request if I misheard you."
+                )
+            elif "://" in expected_line:
+                assert err["message"] == f"“{request_text}” did not run: no app or folder by that name"
             await until(ws, "computer.label.updated", label="Listening")
             await asyncio.wait_for(s.job, 3)
             assert s.stopped

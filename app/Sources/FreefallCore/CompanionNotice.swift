@@ -163,9 +163,20 @@ public struct CompanionNotice: Equatable, Sendable {
         return (turns, extended)
     }
 
+    /// Only the fixed name lookup failure, never an error quoting a command or a link.
+    public static func missingOpenTarget(code: String, message: String) -> CompanionNotice? {
+        guard code == "instant",
+              message == "I found no app or folder with that name. Check the full name or type your request if I misheard you." else { return nil }
+        return CompanionNotice(
+            short: tr("未找到匹配的应用或文件夹", "No matching app or folder"),
+            full: tr("没找到匹配的应用或文件夹。请核对完整名称。如果语音识别有误，可以直接输入指令。", message)
+        )
+    }
+
     /// A plain line for an `error` event. Short messages pass as they are;
     /// long ones get a plain summary by code, and the card keeps the message.
     public static func error(code: String, message: String) -> CompanionNotice {
+        if let missing = missingOpenTarget(code: code, message: message) { return missing }
         if let pause = screenFailure(code: code, message: message) { return pause }
         if let text = taskFeedback(code: code, message: message) {
             return CompanionNotice(short: text, full: text)

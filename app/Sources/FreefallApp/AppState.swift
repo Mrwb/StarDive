@@ -2885,6 +2885,13 @@ final class AppState: ObservableObject {
                 // A server error with the same text must not change it.
                 return
             }
+            if let notice = CompanionNotice.missingOpenTarget(code: e.code, message: e.message) {
+                guard self.overlay.model.confirm == nil, !self.waitingForDecision, !self.answerIsProblem,
+                      self.turnProgress != .question, self.questionOptions.isEmpty else { return }
+                if self.usesSeedModel { self.barDetail = notice.full }
+                self.showProblem(notice.full)
+                return
+            }
             if let notice = CompanionNotice.screenFailure(code: e.code, message: e.message) {
                 // A service notice cannot replace a pending approval or local permission card.
                 guard self.overlay.model.confirm == nil, !self.waitingForDecision, !self.answerIsProblem else { return }

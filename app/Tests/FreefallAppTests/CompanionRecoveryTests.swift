@@ -94,6 +94,40 @@ struct CompanionRecoveryTests {
         #expect(starts() == 0 && state.reconnectAttempt == 0 && state.status == .connected)
     }
 
+    @Test func missingAppOrFolderExplainsHowToRetryWithoutReplacingAnotherProblem() throws {
+        let (state, _, _) = app()
+        state.provider = Doubao.name
+        let client = ClientSession(config: SessionConfig(), overlay: state.overlay)
+        state.session = client
+        state.wire(client)
+        let message = "I found no app or folder with that name. Check the full name or type your request if I misheard you."
+        let event = ErrorEvent(code: "instant", message: message)
+        try client.handle(Envelope(type: EventType.error, ts: 0, data: JSONValue.from(event)))
+        let detail = tr("没找到匹配的应用或文件夹。请核对完整名称。如果语音识别有误，可以直接输入指令。", message)
+        #expect(state.overlay.model.labelText == tr("未找到匹配的应用或文件夹", "No matching app or folder"))
+        #expect(state.answerIsProblem && state.answer == detail)
+        #expect(state.barDetail == detail)
+        state.dismissProblemNotice()
+        #expect(state.answer == nil && state.barDetail.isEmpty)
+
+        state.showAnswer("Choose a folder", question: true, options: ["A", "B"])
+        client.events.error(event)
+        #expect(state.answer == "Choose a folder" && state.questionOptions == ["A", "B"])
+        state.showAnswer("Done")
+        state.showProblem("Permission needed", pane: .privacy)
+        client.events.error(event)
+        #expect(state.answer == "Permission needed")
+        #expect(state.problemSettingsPane == .privacy)
+    }
+
+    @Test func onlyTheExactInstantNameMissGetsAnOpenHint() {
+        let message = "I found no app or folder with that name. Check the full name or type your request if I misheard you."
+        let short = tr("未找到匹配的应用或文件夹", "No matching app or folder")
+        #expect(CompanionNotice.error(code: "task", message: message).short != short)
+        #expect(CompanionNotice.error(code: "instant", message: "“\(message)” did not run: stopped").short != short)
+        #expect(CompanionNotice.error(code: "instant", message: message + " Extra").short != short)
+    }
+
     @Test func aLongErrorFitsTheCompanionAndTheCardHasItAll() throws {
         let (state, _, _) = app()
         let s = session(state)
