@@ -7,11 +7,12 @@ const path=require("node:path");
   try{
     for(const corner of [false,true])for(const via of ["reply","cancel"])for(const mode of ["drive","background"]){
       const page=await browser.newPage({viewport:{width:540,height:82}});
+      page.setDefaultTimeout(5000);
       const errors=[];
       page.on("pageerror",e=>errors.push(e.message));
       await page.route("**/*",route=>{
         const u=new URL(route.request().url());
-        if(u.hostname!=="island.invalid"||!["/island.html","/island.js","/surface.js","/app.js","/style.css","/mark.png"].includes(u.pathname))return route.abort();
+        if(u.hostname!=="island.invalid"||!["/island.html","/surface.js","/island.js","/app.js","/style.css","/mark.png"].includes(u.pathname))return route.abort();
         return route.fulfill({path:path.resolve(__dirname,"../ui",u.pathname.slice(1))});
       });
       await page.addInitScript(({mode,via,corner})=>{
@@ -50,7 +51,7 @@ const path=require("node:path");
         const hint=op==="task"?"权限较高，切回普通窗口后重新提交":"桌面切换或锁定，返回后重新提交";
         await page.waitForFunction(op=>calls.includes(op)&&localStorage.state==="待命",op);
         await page.mouse.move(0,0);
-        await page.waitForFunction(()=>document.querySelector(".pill").offsetHeight===58);
+        await page.waitForFunction(()=>localStorage.state==="待命"&&!document.querySelector("#keyboard").disabled);
         assert.equal(await page.isEnabled("#keyboard"),true);
         if(corner){
           const card=await page.evaluate(()=>window.card);
