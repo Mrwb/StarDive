@@ -119,23 +119,16 @@ mod tests {
         assert_eq!(peer.recv(Duration::ZERO).unwrap(), None);
     }
 
-    fn live_client(discard_audio: Option<bool>) -> (Client<MemTransport>, MemTransport) {
+    #[test]
+    fn idle_discards_unfinished_speech_and_a_hard_stop_keeps_nothing() {
         let (backends, _) = fakes::backends();
         let (end, mut peer) = mem_pair();
         let mut client = Client::new(ClientConfig::new("stardive-windows/0.1"), end, backends);
-        let mut data = json!({"session":"s_1", "brain":"test"});
-        if let Some(supported) = discard_audio {
-            data["discard_audio"] = json!(supported);
-        }
-        peer.send_text(json!({"type":"session.created", "data":data}).to_string())
-            .unwrap();
-        client.pump(Duration::ZERO).unwrap();
-        (client, peer)
-    }
-
-    #[test]
-    fn idle_discards_unfinished_speech_and_a_hard_stop_keeps_nothing() {
-        let (mut client, mut peer) = live_client(Some(true));
+        peer.send_text(
+            json!({"type":"session.created","data":{"session":"s1","brain":"test","discard_audio":true}}).to_string(),
+        )
+        .unwrap();
+        assert!(client.pump(Duration::ZERO).unwrap().is_some());
         let mut mic = LiveMic::Listening;
         mic.request(&mut client, false, true, "test", false).unwrap();
         assert_eq!(next(&mut peer, "input.audio.end"), json!({"discard":true}));
@@ -153,8 +146,16 @@ mod tests {
 
     #[test]
     fn idle_pauses_without_an_audio_end_when_discard_is_not_supported() {
-        for capability in [None, Some(false)] {
-            let (mut client, mut peer) = live_client(capability);
+        for data in [
+            json!({"session":"s1","brain":"test"}),
+            json!({"session":"s1","brain":"test","discard_audio":false}),
+        ] {
+            let (backends, _) = fakes::backends();
+            let (end, mut peer) = mem_pair();
+            let mut client = Client::new(ClientConfig::new("stardive-windows/0.1"), end, backends);
+            peer.send_text(json!({"type":"session.created","data":data}).to_string())
+                .unwrap();
+            assert!(client.pump(Duration::ZERO).unwrap().is_some());
             let mut mic = LiveMic::Listening;
             mic.request(&mut client, false, true, "test", false).unwrap();
             assert_eq!(next(&mut peer, "live.stop"), json!({"keep_task":true}));
