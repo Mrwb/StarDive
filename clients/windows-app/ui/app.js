@@ -3452,7 +3452,7 @@ function island(){
     startLog("session_start");
     const current=()=>gen===generation;
     let submitted=false;
-    let reply="";
+    let reply="",receivedFinalAnswer=false;
     let mut_native = { active: false, hasRealStream: false, unlisten: null };
     let micProfile;
     let ctx, mic, signal, processor, connected=false, muted=false, idlePauseTimer=null, idleDeadlineAt=0, sustainedVoiceFrames=0, togglingMic=false, unlisten, cursor=0, queued=0, tail=Promise.resolve();
@@ -3834,6 +3834,7 @@ function island(){
         if(!live.replyRevision||live.replyDone){live.replyRevision=bumpAnswerRevision();live.replyDone=false;}
         if(m.final){
           live.replyDone=true;
+          receivedFinalAnswer=true;
           if(gateway&&connected)reply=stripped.text;
           if(!isQ){
             view?.completed?.();
@@ -3867,7 +3868,8 @@ function island(){
           view?.render();
         }else if(end?.muted){
           listeningPaused=true;
-          const finalReply=live?.lastAnswer||end?.text||"";
+          // The host joins all final answers in this call. A new turn can intentionally clear the previous one.
+          const finalReply=live?.lastAnswer||(receivedFinalAnswer?"":end?.text||"");
           // A muted session can finish after the current question was already shown.
           const currentQuestion=corner?.kind==="reply"&&corner.question&&corner.text===finalReply&&
             live?.replyRevision&&live.replyRevision===lastOutput?.revision&&live.replyRevision===answerRevision;

@@ -355,6 +355,28 @@ const {chromium}=require("playwright");
     await island.waitForFunction(()=>document.querySelector("#caption strong")?.textContent==="暂停聆听");
     await advance(6100);
     assert.equal(await hideCalls(),hidesBeforeEnd+2,"idle auto-hide re-arms when busy drops after muted live ends");
+    // The host joins every answer from one call. A new turn without a reply must stay clear on idle mute.
+    await island.goto("https://island.invalid/island.html");
+    await island.click("#mic");
+    await island.waitForFunction(()=>window.stream);
+    await voice({kind:"state",on:true});
+    await voice({kind:"transcript",role:"agent",final:true,text:"上一次的答复"});
+    await display("reply");
+    await voice({kind:"user_turn",active:false});
+    assert.equal(await island.evaluate(()=>card),null);
+    await voice({kind:"state",on:false});
+    await island.evaluate(()=>finishLive({muted:true,text:"上一次的答复"}));
+    await island.waitForFunction(()=>calls.findLast(c=>c.name==="island_activity")?.args?.active===false);
+    assert.equal(await island.evaluate(()=>card),null,"mute replayed the previous turn");
+    // With no final transcript in this call, its first reply may arrive only in the return value.
+    await island.goto("https://island.invalid/island.html");
+    await island.click("#mic");
+    await island.waitForFunction(()=>window.stream);
+    await voice({kind:"state",on:true});
+    await voice({kind:"state",on:false});
+    await island.evaluate(()=>finishLive({muted:true,text:"收尾才到的回复"}));
+    await island.waitForFunction(()=>calls.findLast(c=>c.name==="island_activity")?.args?.active===false);
+    assert.equal((await display("reply")).text,"收尾才到的回复");
     // The host returns the same text on mute without the transcript's question flag.
     await island.goto("https://island.invalid/island.html");
     await island.click("#mic");
