@@ -40,6 +40,18 @@ impl<T: Transport> Client<T> {
         if c.element.is_some() {
             return Err("no_target_app".into());
         }
+        let verb = c
+            .line
+            .trim()
+            .split(|ch: char| !(ch.is_ascii_alphabetic() || ch == '_'))
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        // Only the Windows coordinate path can ask the shared parser for a point.
+        let coordinate_point = parsed_point && verb == "point";
+        if !coordinate_point && verb != "copy" && !draw::is_draw_verb(&draw::alias(&verb)) {
+            return Err(original);
+        }
         if c.target
             .as_ref()
             .and_then(|t| t.display)
@@ -48,6 +60,9 @@ impl<T: Transport> Client<T> {
             return Err("stale_target".into());
         }
         let seq = c.frame_seq.or(c.seq).ok_or_else(|| original.clone())?;
+        if self.frames_held.is_some() {
+            return Err("stale_target".into());
+        }
         let Some((_, mapping)) = self.frames.iter().find(|(s, _)| *s == seq) else {
             return Err("no_frame_mapping".into());
         };
@@ -93,7 +108,7 @@ impl<T: Transport> Client<T> {
             return Ok(json!({"via":"clipboard","copied":"picture","highlighted":highlighted}));
         }
         let shape = match cmd.verb.as_str() {
-            "point_at" if parsed_point => "point",
+            "point_at" if coordinate_point => "point",
             verb if draw::is_any_draw_verb(verb) => draw::base_verb(verb),
             _ => return Err(original),
         };
