@@ -50,6 +50,10 @@ pub struct ClientConfig {
     /// `platform` in session.create (macos, windows, linux): the brain plans
     /// ctrl shortcuts on Windows and Linux. From the client name by default.
     pub platform: Option<String>,
+    /// Quiescent cooldown (seconds) after physical user takeover during which
+    /// mutating commands are vetoed as `stale_context`. 0 disables the window.
+    /// 1:1 with macOS `SessionConfig.takeoverCooldownSeconds` (PR #699).
+    pub takeover_cooldown_secs: f64,
     /// The token the launcher started the brain with. Set: `start` sends
     /// the owner proof and fails unless the brain proves the same token, so
     /// nothing is captured for a program that only holds the port.
@@ -70,6 +74,7 @@ impl ClientConfig {
             advertise_ui_pinned: false,
             pointer_visual: false,
             platform: platform_of(client_name).map(str::to_string),
+            takeover_cooldown_secs: 0.0,
             owner_token: None,
         }
     }
@@ -337,15 +342,19 @@ pub struct Client<T: Transport> {
     voice_frames_received: u64,
     /// Monotonic serial for native overlay pointer animations.
     pointer_serial: u64,
-    /// Coalesced on-demand high-resolution inspect capture request (`frame.request`).
-    pending_inspect_max_edge: Option<u32>,
+    /// Keep the ID and region together when capture is queued, replaced, or interrupted.
+    pending_inspect: Option<FrameRequest>,
+    active_inspect: Option<FrameRequest>,
+    /// True when the most recent `capture_inspect` call emitted a cropped native ROI frame
+    /// (read-only evidence that must not clear full-surface pacer pending state).
+    last_inspect_was_roi: bool,
 }
 
 impl<T: Transport> Client<T> {
     pub fn new(cfg: ClientConfig, t: T, mut b: Backends) -> Self {
         let guard = FrameGuard::new(&cfg.scope);
         let started = Instant::now();
-        let final_gate = Arc::new(FinalReviewGate::new());
+        let final_gate = Arc::new(FinalReviewGate::with_takeover_cooldown(cfg.takeover_cooldown_secs));
         if let Some(overlay) = b.overlay.as_mut() {
             overlay.attach_final_gate(Arc::clone(&final_gate), started, cfg.mode == Mode::Drive);
         }
@@ -393,7 +402,9 @@ impl<T: Transport> Client<T> {
             voice_output: None,
             voice_frames_received: 0,
             pointer_serial: 0,
-            pending_inspect_max_edge: None,
+            pending_inspect: None,
+            active_inspect: None,
+            last_inspect_was_roi: false,
         }
     }
 
@@ -517,18 +528,30 @@ impl<T: Transport> Client<T> {
         self.queue.clear();
         self.wake = None;
         self.finished.clear();
-        self.pending_inspect_max_edge = None;
+        self.clear_pending_inspect();
         self.sync_agent_busy(false);
     }
 
-    /// Take any coalesced `frame.request(max_edge)` waiting for immediate capture.
+    fn clear_pending_inspect(&mut self) {
+        self.pending_inspect = None;
+        self.active_inspect = None;
+    }
+
+    /// True when the last `capture_inspect` call emitted a cropped ROI frame rather
+    /// than a full-surface frame.
+    pub fn last_inspect_was_roi(&self) -> bool {
+        self.last_inspect_was_roi
+    }
+
+    /// Take any coalesced `frame.request(max_edge[, region])` waiting for immediate capture.
     pub fn take_pending_inspect(&mut self) -> Option<u32> {
-        self.pending_inspect_max_edge.take()
+        self.active_inspect = self.pending_inspect.take();
+        self.active_inspect.map(|req| req.max_edge)
     }
 
     /// True when a `frame.request` is queued and should bypass pacing cooldown.
     pub fn has_pending_inspect(&self) -> bool {
-        self.pending_inspect_max_edge.is_some()
+        self.pending_inspect.is_some()
     }
 
     pub fn set_pointer_tolerance(&mut self, value: safety::PointerTolerance) {
@@ -682,6 +705,10 @@ impl<T: Transport> Client<T> {
         // exclusive with resolution-changing `frame.inspect`.
         if self.b.capture.supports_frame_inspect() && !advertise_private_click {
             capabilities.push("frame.inspect".into());
+            if self.b.capture.supports_frame_inspect_region() {
+                capabilities.push("frame.inspect.region".into());
+                capabilities.push("frame.inspect.id".into());
+            }
         }
         if self.cfg.platform.as_deref() == Some("windows")
             && self.cfg.mode == Mode::Drive
@@ -924,24 +951,45 @@ impl<T: Transport> Client<T> {
 
     /// Start live voice mode over the persistent WebSocket connection.
     pub fn start_live(&mut self, provider: Option<&str>, speak: bool) -> Result<(), String> {
-        let payload = brain::LiveStart {
-            provider: provider.map(str::to_string),
-            speak: Some(speak),
-            record_replay: None,
-        };
         self.reset_private_state();
         self.final_gate.reset_epoch_for_new_live_run();
         let is_qwen = provider
             .is_some_and(|p| p == "raixis-realtime:qwen3.8-omni-flash-realtime" || p.starts_with("qwen-direct:"));
         self.hosted_qwen_text = false;
         self.raixis_qwen_live = false;
-        if let Err(err) = self.send(ev::LIVE_START, &payload) {
+        if let Err(err) = self.send_live_start(provider, speak) {
             self.seed_live = false;
             return Err(err);
         }
         self.seed_live = true;
         self.raixis_qwen_live = is_qwen;
         Ok(())
+    }
+
+    fn send_live_start(&mut self, provider: Option<&str>, speak: bool) -> Result<(), String> {
+        let payload = brain::LiveStart {
+            provider: provider.map(str::to_string),
+            speak: Some(speak),
+            record_replay: None,
+        };
+        self.send(ev::LIVE_START, &payload)
+    }
+
+    /// Restore audio on a draining live turn without resetting its input epoch or target.
+    pub fn resume_live(&mut self, provider: Option<&str>, speak: bool) -> Result<(), String> {
+        self.send_live_start(provider, speak)
+    }
+
+    /// Retire a partial utterance before an automatic idle pause.
+    pub fn discard_live_audio(&mut self) -> Result<(), String> {
+        self.send(
+            ev::INPUT_AUDIO_END,
+            &brain::InputAudioEnd {
+                pointer: None,
+                discard: Some(true),
+                transcribe_only: None,
+            },
+        )
     }
 
     /// Stop live voice listening. Pass `keep_task = true` to pause audio capture/upload
@@ -952,7 +1000,7 @@ impl<T: Transport> Client<T> {
             self.seed_live = false;
             self.hosted_qwen_text = false;
             self.raixis_qwen_live = false;
-            self.pending_inspect_max_edge = None;
+            self.clear_pending_inspect();
             self.reset_private_state();
         }
         let payload = brain::LiveStop {
@@ -1007,7 +1055,7 @@ impl<T: Transport> Client<T> {
 
     fn clear_observations(&mut self) {
         self.review = None;
-        self.pending_inspect_max_edge = None;
+        self.clear_pending_inspect();
         self.frames.clear();
         self.frame_times.clear();
         self.tables.clear();
@@ -1026,7 +1074,8 @@ impl<T: Transport> Client<T> {
         let cmd_ids: Vec<String> = self.queue.drain(..).map(|c| c.cmd_id).collect();
         self.sync_agent_busy(false);
         let at = self.now();
-        self.final_gate.record_interrupt(at, false);
+        let is_physical = matches!(scope, NackScope::UserInput | NackScope::Escape);
+        self.final_gate.record_interrupt_with_takeover(at, false, is_physical);
         if let Some(overlay) = self.b.overlay.as_mut() {
             overlay.clear();
         }
@@ -1129,13 +1178,35 @@ impl<T: Transport> Client<T> {
     }
 
     /// Capture and send one on-demand high-resolution inspect frame capped at up
-    /// to `max_edge` (`1280..=4096`) on its long edge. Never posts input and
-    /// never widens the sharing scope.
+    /// to `max_edge` (`1280..=4096`) on its long edge (or native ROI sub-region
+    /// queued by `take_pending_inspect`). Never posts input and never widens
+    /// the sharing scope.
     pub fn capture_inspect(&mut self, max_edge: u32) -> Result<bool, String> {
-        self.capture_once_with(Some(max_edge.clamp(1280, 4096)), false)
+        let request = self.active_inspect.take().unwrap_or(FrameRequest {
+            max_edge,
+            region: None,
+            inspect_id: None,
+        });
+        self.capture_once_with(Some(request), false)
     }
 
-    fn capture_once_with(&mut self, inspect_max_edge: Option<u32>, idle_confirm: bool) -> Result<bool, String> {
+    /// Capture and send one on-demand native ROI sub-region inspect frame.
+    pub fn capture_inspect_region(&mut self, max_edge: u32, region: [u32; 4]) -> Result<bool, String> {
+        self.active_inspect = None;
+        self.capture_once_with(
+            Some(FrameRequest {
+                max_edge,
+                region: Some(region),
+                inspect_id: None,
+            }),
+            false,
+        )
+    }
+
+    fn capture_once_with(&mut self, inspect: Option<FrameRequest>, idle_confirm: bool) -> Result<bool, String> {
+        let inspect_max_edge = inspect.map(|req| req.max_edge.clamp(1280, 4096));
+        let inspect_region = inspect.and_then(|req| req.region);
+        self.last_inspect_was_roi = false;
         if self.guard.tripped().is_some() || self.sharing_stopped()? {
             self.invalidate_private_frames();
             return Ok(false);
@@ -1182,6 +1253,7 @@ impl<T: Transport> Client<T> {
             "frame sequence overflow".to_string()
         })?;
         let observed_private = if self.private_click_active()
+            && inspect_region.is_none()
             && plan.windows == Some(1)
             && let Some(target) = self.binding()
             && let Some([keep]) = plan.keep.as_deref()
@@ -1206,18 +1278,25 @@ impl<T: Transport> Client<T> {
             }
             None
         };
-        let timed = self.private_click_active() && plan.windows == Some(1);
+        let timed = self.private_click_active() && plan.windows == Some(1) && inspect_region.is_none();
         let result = self.b.capture.grab_with_options(
             display,
             &plan,
             crate::backend::GrabOptions {
                 timed,
                 inspect_max_edge,
+                inspect_region,
                 idle_confirm,
             },
         );
+        let crop_region = self.b.capture.take_last_crop_region();
         let (frame, reported) = match result {
             Ok(frame) => frame,
+            Err(err) if err == crate::backend::CAPTURE_FRAME_HELD => {
+                self.invalidate_private_frames();
+                push_bounded(&mut self.log, "no frame: held".into());
+                return Ok(false);
+            }
             Err(err) => {
                 self.invalidate_private_frames();
                 return Err(err);
@@ -1248,6 +1327,36 @@ impl<T: Transport> Client<T> {
             return Err(err);
         }
         let private = plan.keep.is_some();
+        if crop_region.is_some() {
+            self.last_inspect_was_roi = true;
+            // On-demand native ROI capture is read-only visual evidence: emit
+            // authoritative `crop_region` without overwriting full-surface input
+            // mappings, tile-diff baselines, or post-action causal timestamps.
+            let meta = FrameMeta {
+                seq,
+                width: frame.width,
+                height: frame.height,
+                display,
+                scale: display_scale,
+                changed_rect: None,
+                region: private.then_some(plan.region),
+                windows: plan.windows,
+                captured: Some(captured),
+                mapping_floor: None,
+                tile_grid: None,
+                tile_diff_ratio: None,
+                tile_rgb_diff_ratio: None,
+                diff_tiles: None,
+                diff_tile_overflow: None,
+                crop_region,
+                inspect_id: inspect.and_then(|req| req.inspect_id),
+            };
+            if let Err(err) = self.send_frame_meta(&meta) {
+                self.invalidate_private_frames();
+                return Err(err);
+            }
+            return Ok(true);
+        }
         self.b.capture.record_sent_frame(seq);
         let tile = self.b.capture.last_tile_diff();
         let meta = FrameMeta {
@@ -1270,6 +1379,8 @@ impl<T: Transport> Client<T> {
             tile_rgb_diff_ratio: tile.as_ref().map(|t| t.rgb_change_ratio),
             diff_tiles: tile.as_ref().map(|t| t.diff_tiles.clone()),
             diff_tile_overflow: tile.as_ref().map(|t| t.diff_tile_overflow),
+            crop_region: None,
+            inspect_id: None,
         };
         if let Err(err) = self.send_frame_meta(&meta) {
             self.invalidate_private_frames();
@@ -1548,7 +1659,7 @@ impl<T: Transport> Client<T> {
                     // nothing stays held; the brain forgets its holds here too.
                     self.queue.clear();
                     self.wake = None;
-                    self.pending_inspect_max_edge = None;
+                    self.clear_pending_inspect();
                     self.release_input();
                     self.sync_agent_busy(false);
                     if let Some(overlay) = self.b.overlay.as_mut() {
@@ -1716,10 +1827,30 @@ impl<T: Transport> Client<T> {
                     && self.b.capture.supports_frame_inspect()
                     && (1280..=4096).contains(&req.max_edge)
                 {
-                    self.pending_inspect_max_edge = Some(
-                        self.pending_inspect_max_edge
-                            .map_or(req.max_edge, |prev| prev.max(req.max_edge)),
-                    );
+                    let valid_region = match req.region {
+                        None => Some(None),
+                        Some([rx, ry, rw, rh])
+                            if self.b.capture.supports_frame_inspect_region()
+                                && rx < 1000
+                                && ry < 1000
+                                && (1..=1000).contains(&rw)
+                                && (1..=1000).contains(&rh) =>
+                        {
+                            Some(Some([rx, ry, rw, rh]))
+                        }
+                        Some(_) => None,
+                    };
+                    if let Some(region) = valid_region {
+                        // Coalesce only full-surface requests. A newer ROI owns its own ID.
+                        let mut next = *req;
+                        if region.is_none()
+                            && let Some(prev) = self.pending_inspect
+                            && prev.region.is_none()
+                        {
+                            next.max_edge = prev.max_edge.max(req.max_edge);
+                        }
+                        self.pending_inspect = Some(next);
+                    }
                 }
             }
             BrainEvent::LiveActivity(activity) => {
@@ -1741,7 +1872,7 @@ impl<T: Transport> Client<T> {
                     }
                     self.queue.clear();
                     self.wake = None;
-                    self.pending_inspect_max_edge = None;
+                    self.clear_pending_inspect();
                     self.release_input();
                     self.sync_agent_busy(false);
                     if let Some(overlay) = self.b.overlay.as_mut() {
@@ -1992,7 +2123,12 @@ impl<T: Transport> Client<T> {
     }
 
     fn begin_pointer_overlay(&mut self, c: &WireCommand) -> Option<(u64, &'static str)> {
-        if c.readonly_mode == Some(true) || !self.cfg.pointer_visual || self.stopped || self.b.overlay.is_none() {
+        if c.readonly_mode == Some(true)
+            || self.final_gate.in_takeover_cooldown(self.now())
+            || !self.cfg.pointer_visual
+            || self.stopped
+            || self.b.overlay.is_none()
+        {
             return None;
         }
         let mode = c.mode.unwrap_or(self.cfg.mode);
@@ -2130,6 +2266,11 @@ impl<T: Transport> Client<T> {
         {
             return (Err("focus_unverified".into()), None);
         }
+        if self.final_gate.in_takeover_cooldown(self.now()) {
+            self.final_gate.record_veto(FinalReviewVetoGate::Gate1TemporalEpoch);
+            self.lose_bound_text();
+            return (Err("stale_context".into()), None);
+        }
         if c.readonly_mode == Some(true) {
             self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
             self.lose_bound_text();
@@ -2240,6 +2381,11 @@ impl<T: Transport> Client<T> {
             || !self.unreported_buttons.is_empty()
         {
             return Err("stale_target".into());
+        }
+        if self.final_gate.in_takeover_cooldown(self.now()) {
+            self.final_gate.record_veto(FinalReviewVetoGate::Gate1TemporalEpoch);
+            self.lose_bound_text();
+            return Err("stale_context".into());
         }
         if c.readonly_mode == Some(true) {
             self.final_gate.record_veto(FinalReviewVetoGate::Gate2ReadOnlyOrTarget);
@@ -2425,6 +2571,14 @@ impl<T: Transport> Client<T> {
             Ok(line) => line,
             Err(e) => return self.annotation(c, format!("bad_command: {e}")),
         };
+        if line.posts_input() && self.final_gate.in_takeover_cooldown(self.now()) {
+            self.final_gate.record_veto(FinalReviewVetoGate::Gate1TemporalEpoch);
+            self.lose_bound_text();
+            if !self.b.input.held().is_empty() || !self.unreported_buttons.is_empty() {
+                self.release_input();
+            }
+            return Err("stale_context".into());
+        }
         if c.readonly_mode == Some(true)
             && (line.posts_input() || matches!(line, Line::Move { .. } | Line::Release { .. }))
         {
@@ -2954,6 +3108,10 @@ impl<T: Transport> Client<T> {
             )
         {
             self.review = None;
+            let now = self.now();
+            if self.final_gate.in_takeover_cooldown(now) {
+                self.final_gate.record_physical_activity(now);
+            }
         }
         let interrupts = self.cfg.mode == Mode::Drive;
         let busy = interrupts
