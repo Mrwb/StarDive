@@ -951,24 +951,45 @@ impl<T: Transport> Client<T> {
 
     /// Start live voice mode over the persistent WebSocket connection.
     pub fn start_live(&mut self, provider: Option<&str>, speak: bool) -> Result<(), String> {
-        let payload = brain::LiveStart {
-            provider: provider.map(str::to_string),
-            speak: Some(speak),
-            record_replay: None,
-        };
         self.reset_private_state();
         self.final_gate.reset_epoch_for_new_live_run();
         let is_qwen = provider
             .is_some_and(|p| p == "raixis-realtime:qwen3.8-omni-flash-realtime" || p.starts_with("qwen-direct:"));
         self.hosted_qwen_text = false;
         self.raixis_qwen_live = false;
-        if let Err(err) = self.send(ev::LIVE_START, &payload) {
+        if let Err(err) = self.send_live_start(provider, speak) {
             self.seed_live = false;
             return Err(err);
         }
         self.seed_live = true;
         self.raixis_qwen_live = is_qwen;
         Ok(())
+    }
+
+    fn send_live_start(&mut self, provider: Option<&str>, speak: bool) -> Result<(), String> {
+        let payload = brain::LiveStart {
+            provider: provider.map(str::to_string),
+            speak: Some(speak),
+            record_replay: None,
+        };
+        self.send(ev::LIVE_START, &payload)
+    }
+
+    /// Restore audio on a draining live turn without resetting its input epoch or target.
+    pub fn resume_live(&mut self, provider: Option<&str>, speak: bool) -> Result<(), String> {
+        self.send_live_start(provider, speak)
+    }
+
+    /// Retire a partial utterance before an automatic idle pause.
+    pub fn discard_live_audio(&mut self) -> Result<(), String> {
+        self.send(
+            ev::INPUT_AUDIO_END,
+            &brain::InputAudioEnd {
+                pointer: None,
+                discard: Some(true),
+                transcribe_only: None,
+            },
+        )
     }
 
     /// Stop live voice listening. Pass `keep_task = true` to pause audio capture/upload
