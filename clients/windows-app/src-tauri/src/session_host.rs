@@ -59,6 +59,7 @@ const RAIXIS_REALTIME_LIVE: &str = "raixis-realtime:1.3.0.0";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const LIVE_START_TIMEOUT: Duration = Duration::from_secs(15);
 const LIVE_STOP_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
+const LIVE_TURN_HANDOFF_WINDOW: Duration = Duration::from_secs(3);
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_millis(1500);
 const IDLE_UI_INITIAL_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 const IDLE_UI_QUIET_SETTLE: Duration = Duration::from_millis(600);
@@ -748,6 +749,26 @@ pub(crate) fn compute_task_executing(has_active: bool, live_idle: bool) -> bool 
     has_active && !live_idle
 }
 
+pub(crate) fn arm_live_turn_handoff(now: Instant) -> Option<Instant> {
+    Some(now + LIVE_TURN_HANDOFF_WINDOW)
+}
+
+pub(crate) fn live_turn_handoff_active(deadline: Option<Instant>, now: Instant) -> bool {
+    deadline.is_some_and(|d| now < d)
+}
+
+pub(crate) fn event_clears_live_turn_handoff(event: &BrainEvent) -> bool {
+    match event {
+        BrainEvent::Label(_)
+        | BrainEvent::TaskUpdated(_)
+        | BrainEvent::Error(_)
+        | BrainEvent::LiveState(_)
+        | BrainEvent::Say(_) => true,
+        BrainEvent::LiveTranscript(tr) => tr.role == Speaker::Agent && tr.is_final == Some(true),
+        _ => false,
+    }
+}
+
 struct LiveIdleReset<'a>(&'a AtomicBool);
 
 impl Drop for LiveIdleReset<'_> {
@@ -1001,6 +1022,30 @@ impl SessionHost {
             active,
             by_idle_silence,
         })
+    }
+
+    /// Gate and pause any open Live microphone stream before an exclusive destructive
+    /// operation (`login`/`logout`/`update_apply`/`*_save`/`*_remove`) starts, without
+    /// emitting a global `"cancel"` event that would dismiss an open `raixis_signin` card.
+    pub fn pause_live_audio_for_exclusive_op(&self) {
+        let stream_id = if let Ok(guard) = self.live_audio.lock()
+            && let Some(b) = guard.as_ref()
+        {
+            b.active.store(false, Ordering::Release);
+            b.clear_decision_audio();
+            b.sender.clear_pending_audio();
+            self.voice_player.flush();
+            Some(b.stream_id.clone())
+        } else {
+            None
+        };
+        if let Some(sid) = stream_id {
+            let _ = self.send_cmd(HostCmd::LiveAudio {
+                stream_id: sid,
+                active: false,
+                by_idle_silence: true,
+            });
+        }
     }
 
     /// Playback is negotiated once per call. A stale WebView callback must never
@@ -1543,7 +1588,7 @@ fn execute_idle_ui_turn(
                     );
                 }
                 BrainEvent::Error(e) => {
-                    let msg = friendly_problem(&e.message, &provider_name);
+                    let msg = friendly_problem_with_code(Some(e.code.as_str()), &e.message, &provider_name);
                     let _ = app.emit("progress", json!({"idleUi": true, "event": "error", "text": msg}));
                 }
                 BrainEvent::Label(l) => {
@@ -2218,8 +2263,7 @@ fn redact_url_userinfo(out: &mut String) {
     }
 }
 
-fn redact_credential_pairs(out: &mut String) {
-    const CN_KEYS: &[&str] = &["密码", "密钥", "验证码", "口令"];
+fn redact_en_credential_pairs(out: &mut String) {
     const EN_KEYS: &[&str] = &[
         "api_key",
         "api-key",
@@ -2241,38 +2285,6 @@ fn redact_credential_pairs(out: &mut String) {
         "secret",
         "token",
     ];
-    for key in CN_KEYS {
-        let mut cursor = 0usize;
-        while cursor < out.len() {
-            let Some(rel) = out[cursor..].find(key) else {
-                break;
-            };
-            let pos = cursor + rel;
-            let after_key = pos + key.len();
-            let rest = &out[after_key..];
-            let mut sep_len = 0usize;
-            for ch in rest.chars() {
-                if ch.is_whitespace() || matches!(ch, ':' | '：' | '=' | '是' | '"' | '\'') {
-                    sep_len += ch.len_utf8();
-                } else {
-                    break;
-                }
-            }
-            let val_start = after_key + sep_len;
-            if val_start >= out.len() || out[val_start..].starts_with("[已脱敏]") {
-                cursor = val_start.max(after_key);
-                continue;
-            }
-            let tok_len = token_end(&out[val_start..]);
-            if tok_len > 0 {
-                let replacement = " [已脱敏]";
-                out.replace_range(after_key..val_start + tok_len, replacement);
-                cursor = after_key + replacement.len();
-            } else {
-                cursor = after_key;
-            }
-        }
-    }
     for key in EN_KEYS {
         let mut cursor = 0usize;
         while cursor < out.len() {
@@ -2320,6 +2332,77 @@ fn redact_credential_pairs(out: &mut String) {
     }
 }
 
+fn redact_credential_pairs(out: &mut String) {
+    const CN_KEYS: &[&str] = &["密码", "密钥", "验证码", "口令"];
+    for key in CN_KEYS {
+        let mut cursor = 0usize;
+        while cursor < out.len() {
+            let Some(rel) = out[cursor..].find(key) else {
+                break;
+            };
+            let pos = cursor + rel;
+            let after_key = pos + key.len();
+            let rest = &out[after_key..];
+            let mut sep_len = 0usize;
+            for ch in rest.chars() {
+                if ch.is_whitespace() || matches!(ch, ':' | '：' | '=' | '是' | '"' | '\'') {
+                    sep_len += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let val_start = after_key + sep_len;
+            if val_start >= out.len() || out[val_start..].starts_with("[已脱敏]") {
+                cursor = val_start.max(after_key);
+                continue;
+            }
+            let tok_len = token_end(&out[val_start..]);
+            if tok_len > 0 {
+                let replacement = " [已脱敏]";
+                out.replace_range(after_key..val_start + tok_len, replacement);
+                cursor = after_key + replacement.len();
+            } else {
+                cursor = after_key;
+            }
+        }
+    }
+    redact_en_credential_pairs(out);
+}
+
+const SECRET_PREFIXES: &[(&str, usize)] = &[
+    ("github_pat_", 20),
+    ("sk-", 8),
+    ("gsk_", 16),
+    ("xai-", 16),
+    ("vck_", 16),
+    ("xoxb-", 8),
+    ("xoxp-", 8),
+    ("xoxa-", 8),
+    ("xoxo-", 8),
+    ("xoxs-", 8),
+    ("xoxr-", 8),
+    ("ghp_", 20),
+    ("gho_", 20),
+    ("ghu_", 20),
+    ("ghs_", 20),
+    ("ghr_", 20),
+    ("AIza", 30),
+    ("AKIA", 16),
+    ("ASIA", 16),
+];
+
+fn redact_problem_secrets(raw: &str) -> String {
+    let mut out = raw.trim().to_string();
+    redact_url_userinfo(&mut out);
+    redact_auth_schemes(&mut out);
+    redact_jwts(&mut out);
+    for &(prefix, min_len) in SECRET_PREFIXES {
+        redact_prefix_tokens(&mut out, prefix, min_len, true);
+    }
+    redact_en_credential_pairs(&mut out);
+    out
+}
+
 /// Redact secrets (API keys, bearer/basic tokens, JWTs, AWS keys, URL credentials,
 /// and Chinese/English password/secret pairs) before persisting task history.
 fn redact_history_text(raw: &str, max_chars: usize) -> String {
@@ -2327,27 +2410,7 @@ fn redact_history_text(raw: &str, max_chars: usize) -> String {
     redact_url_userinfo(&mut out);
     redact_auth_schemes(&mut out);
     redact_jwts(&mut out);
-    for (prefix, min_len) in [
-        ("github_pat_", 20),
-        ("sk-", 8),
-        ("gsk_", 16),
-        ("xai-", 16),
-        ("vck_", 16),
-        ("xoxb-", 8),
-        ("xoxp-", 8),
-        ("xoxa-", 8),
-        ("xoxo-", 8),
-        ("xoxs-", 8),
-        ("xoxr-", 8),
-        ("ghp_", 20),
-        ("gho_", 20),
-        ("ghu_", 20),
-        ("ghs_", 20),
-        ("ghr_", 20),
-        ("AIza", 30),
-        ("AKIA", 16),
-        ("ASIA", 16),
-    ] {
+    for &(prefix, min_len) in SECRET_PREFIXES {
         redact_prefix_tokens(&mut out, prefix, min_len, true);
     }
     redact_credential_pairs(&mut out);
@@ -2990,7 +3053,8 @@ fn execute_task(
                     {
                         mark_raixis_profile_stale(raixis_profile);
                     }
-                    last_error = Some(friendly_problem(&e.message, &service.provider));
+                    let msg = friendly_problem_with_code(Some(e.code.as_str()), &e.message, &service.provider);
+                    last_error = Some(msg);
                     if task_state.is_none()
                         && (e.code == "missing_key"
                             || (live_text
@@ -3304,6 +3368,7 @@ fn execute_live(
     let mut action_armed_at: Option<Instant> = None;
     let mut task_active = false;
     let mut busy_label = false;
+    let mut turn_starting_until: Option<Instant> = None;
     let mut last_answers: Vec<String> = Vec::new();
     let mut end_error: Option<String> = None;
     let mut ended_muted = false;
@@ -3313,7 +3378,9 @@ fn execute_live(
     let mut spoken_answer: Option<(String, bool)> = None;
 
     loop {
-        let is_idle = compute_live_idle(saw_live_state, task_active, busy_label, pending_confirm.is_some());
+        let now_idle = Instant::now();
+        let busy_now = busy_label || live_turn_handoff_active(turn_starting_until, now_idle);
+        let is_idle = compute_live_idle(saw_live_state, task_active, busy_now, pending_confirm.is_some());
         live_idle.store(is_idle, Ordering::Release);
         run.check()?;
         if shutdown_flag.load(Ordering::Acquire) {
@@ -3398,7 +3465,9 @@ fn execute_live(
                     }
                 }
                 Ok(HostCmd::StopTask) => {
-                    if task_active || pending_confirm.is_some() || busy_label {
+                    let handoff = live_turn_handoff_active(turn_starting_until, Instant::now());
+                    turn_starting_until = None;
+                    if task_active || pending_confirm.is_some() || busy_label || handoff {
                         bridge.clear_decision_audio();
                         spoken_answer = None;
                         decision = None;
@@ -3424,7 +3493,7 @@ fn execute_live(
                         *slot = None;
                         return Err(format!("实时文本发送失败：{err}"));
                     }
-                    busy_label = true;
+                    turn_starting_until = arm_live_turn_handoff(Instant::now());
                     live_idle.store(false, Ordering::Release);
                     report(crate::funnel::Stage::Command);
                 }
@@ -3585,6 +3654,9 @@ fn execute_live(
         }
 
         if let Some(ref event) = ev {
+            if event_clears_live_turn_handoff(event) {
+                turn_starting_until = None;
+            }
             if confirmation::invalidates_card(event) {
                 bridge.clear_decision_audio();
                 spoken_answer = None;
@@ -3729,6 +3801,7 @@ fn execute_live(
                 }
                 BrainEvent::LiveActivity(act) => {
                     if crate::funnel::voice_end(act.who.as_deref(), act.active, act.manual_input) {
+                        turn_starting_until = arm_live_turn_handoff(Instant::now());
                         report(crate::funnel::Stage::Command);
                     }
                     if act.interrupted == Some(true) && act.cancel_actions != Some(false) {
@@ -3851,7 +3924,7 @@ fn execute_live(
                     {
                         mark_raixis_profile_stale(raixis_profile);
                     }
-                    let msg = friendly_problem(&e.message, "raixis");
+                    let msg = friendly_problem_with_code(Some(e.code.as_str()), &e.message, "raixis");
                     let _ = app.emit_to(
                         "island",
                         "live",
@@ -3862,7 +3935,9 @@ fn execute_live(
             }
         }
 
-        let is_idle = compute_live_idle(saw_live_state, task_active, busy_label, pending_confirm.is_some());
+        let now_idle = Instant::now();
+        let busy_now = busy_label || live_turn_handoff_active(turn_starting_until, now_idle);
+        let is_idle = compute_live_idle(saw_live_state, task_active, busy_now, pending_confirm.is_some());
         live_idle.store(is_idle, Ordering::Release);
 
         match step_frame_pacer(
@@ -4213,7 +4288,10 @@ fn transcribe_recording(
                 {
                     return Ok(json!({"text": t.text}));
                 }
-                BrainEvent::Error(e) => return Err(friendly_problem(&e.message, &session.provider)),
+                BrainEvent::Error(e) => {
+                    let msg = friendly_problem_with_code(Some(e.code.as_str()), &e.message, &session.provider);
+                    return Err(msg);
+                }
                 _ => {}
             },
             _ => {}
@@ -5150,30 +5228,48 @@ fn label_cn(label: &str) -> String {
     }
 }
 
+fn auth_problem_for_provider(provider: &str) -> String {
+    if provider == "raixis" {
+        "锐识账号未登录或登录已过期，请重新登录锐识账号。".into()
+    } else {
+        "模型服务鉴权失败（401），请在「模型与语音」核对 API Key。".into()
+    }
+}
+
 fn friendly_problem(message: &str, provider: &str) -> String {
+    friendly_problem_with_code(None, message, provider)
+}
+
+fn friendly_problem_with_code(code: Option<&str>, message: &str, provider: &str) -> String {
     let trimmed = message.trim();
+    let norm_code = code.map(str::trim);
+    let has_cjk = contains_cjk(trimmed);
+    if trimmed.is_empty() || !has_cjk {
+        if norm_code == Some("auth_expired") {
+            return auth_problem_for_provider(provider);
+        }
+        if norm_code == Some("insufficient_credits") {
+            return "请检查账号积分或余额。".into();
+        }
+    }
     if trimmed.is_empty() {
         return "模型请求未完成，请检查网络和服务状态。".into();
     }
     if provider == "ollama" && is_ollama_unreachable(trimmed) {
         return "请检查 Ollama 服务是否已启动、接口地址是否正确，以及所选模型是否支持看图。".into();
     }
-    let has_cjk = contains_cjk(trimmed);
     if !has_cjk && has_structured_auth_code(trimmed) {
-        return if provider == "raixis" {
-            "锐识账号未登录或登录已过期，请重新登录锐识账号。".into()
-        } else {
-            "模型服务鉴权失败（401），请在「模型与语音」核对 API Key。".into()
-        };
+        return auth_problem_for_provider(provider);
     }
     if !has_cjk && has_structured_credit_code(trimmed) {
         return "请检查账号积分或余额。".into();
     }
-    let char_count = trimmed.chars().count();
+    let scrubbed = redact_problem_secrets(trimmed);
+    let char_count = scrubbed.chars().count();
     if char_count <= MAX_PROBLEM_CHARS {
-        trimmed.to_string()
+        scrubbed
     } else {
-        let mut out: String = trimmed.chars().take(MAX_PROBLEM_CHARS - 1).collect();
+        let mut out: String = scrubbed.chars().take(MAX_PROBLEM_CHARS - 1).collect();
         out.push('…');
         out
     }
@@ -6080,6 +6176,41 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
         assert_eq!(bounded.chars().count(), MAX_PROBLEM_CHARS);
         assert!(bounded.ends_with('…'));
         assert_eq!(friendly_problem("   ", "raixis"), generic_err);
+
+        // 4. Structured error codes (`auth_expired` / `insufficient_credits`) map empty or non-CJK messages.
+        let got_raixis = friendly_problem_with_code(Some("auth_expired"), "", "raixis");
+        assert_eq!(got_raixis, raixis_401);
+        let got_ark = friendly_problem_with_code(Some("auth_expired"), "token expired", "ark");
+        assert_eq!(got_ark, key_401);
+        let got_credit = friendly_problem_with_code(Some("insufficient_credits"), "quota depleted", "raixis");
+        assert_eq!(got_credit, credit_402);
+        let cjk_credit = "锐识积分不足，请充值后恢复监听。";
+        let got_cjk = friendly_problem_with_code(Some("insufficient_credits"), cjk_credit, "raixis");
+        assert_eq!(got_cjk, cjk_credit);
+
+        // 5. Secret redaction scrubs leaked keys/tokens/URLs without mangling "核对密钥".
+        let synth_sk = ["sk", "-live-secret-987654321"].concat();
+        let synth_jwt = [
+            "ey",
+            "J0eXAiOiJKV1QiLCJhbGciOiJIUzI1NiJ9.",
+            "ey",
+            "JzdWIiOiIxMjMifQ.",
+            "sig9999",
+        ]
+        .concat();
+        let synth_url = ["https://bob:", "p4ssw0rd@example.com/v1"].concat();
+        let synth_kv = ["api", "_key", "=", "secretvalue123"].concat();
+        let cjk_401 = format!("网关鉴权失败（HTTP 401）：{synth_sk} Bearer {synth_jwt} {synth_url} {synth_kv}");
+        let scrubbed_401 = friendly_problem_with_code(Some("task"), &cjk_401, "openai");
+        for leaked in [synth_sk.as_str(), &synth_jwt[..16], "p4ssw0rd", "secretvalue123"] {
+            assert!(!scrubbed_401.contains(leaked), "leaked {leaked} in {scrubbed_401}");
+        }
+        let cn_copy = "请在「模型与语音」核对密钥后重试，验证码与口令说明保持原样。";
+        assert_eq!(friendly_problem(cn_copy, "ark"), cn_copy);
+        let long_secret = format!("{}{synth_sk}", "前".repeat(595));
+        let scrubbed_long = friendly_problem(&long_secret, "openai");
+        assert!(!scrubbed_long.contains(&synth_sk));
+        assert!(!scrubbed_long.contains("sk-live"));
     }
 
     #[test]
@@ -6094,6 +6225,26 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
         assert!(!compute_live_idle(true, true, false, false));
         assert!(!compute_live_idle(true, false, true, false));
         assert!(!compute_live_idle(true, false, false, true));
+
+        // Bounded pre-label handoff window after LiveText / voice_end prevents busy_label latch.
+        let t0 = Instant::now();
+        let deadline = arm_live_turn_handoff(t0);
+        let active_handoff = live_turn_handoff_active(deadline, t0 + Duration::from_secs(1));
+        assert!(active_handoff);
+        assert!(!compute_live_idle(true, false, active_handoff, false));
+        let expired_handoff = live_turn_handoff_active(deadline, t0 + LIVE_TURN_HANDOFF_WINDOW);
+        assert!(!expired_handoff);
+        assert!(compute_live_idle(true, false, expired_handoff, false));
+
+        let parse_ev = |raw: &str| BrainEvent::parse(raw).unwrap();
+        let agent_final = parse_ev(r#"{"type":"live.transcript","data":{"role":"agent","text":"好","final":true}}"#);
+        let agent_part = parse_ev(r#"{"type":"live.transcript","data":{"role":"agent","text":"好","final":false}}"#);
+        let user_final = parse_ev(r#"{"type":"live.transcript","data":{"role":"user","text":"你好","final":true}}"#);
+        let err_ev = parse_ev(r#"{"type":"error","data":{"code":"task","message":"bad"}}"#);
+        assert!(event_clears_live_turn_handoff(&agent_final));
+        assert!(!event_clears_live_turn_handoff(&agent_part));
+        assert!(!event_clears_live_turn_handoff(&user_final));
+        assert!(event_clears_live_turn_handoff(&err_ev));
     }
 
     #[test]

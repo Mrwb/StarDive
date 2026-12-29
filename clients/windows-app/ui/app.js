@@ -1888,7 +1888,8 @@ function settings(){
     if(!$("memoryOn").closest("section").hidden)memoryAction("read");
   });
   const buttons=official?["login","whoami","logout","recharge"].map($):[];
-  let accountBusy=false,lowCredits=false;
+  let accountBusy=false,accountOp=null,accountToken=0,lowCredits=false;
+  try{if(localStorage.getItem(RAIXIS_AUTH_STATE_KEY)==="signing_in")localStorage.removeItem(RAIXIS_AUTH_STATE_KEY);}catch{}
   const balanceRefresh=$("balanceRefresh"),balanceError=$("balanceError");
   async function recharge(){
     if(!official)return;
@@ -1902,8 +1903,23 @@ function settings(){
     }
   }
   async function accountAction(op){
-    if(!official||accountBusy)return;
+    if(!official){
+      if(op==="login"){
+        try{if(localStorage.getItem(RAIXIS_AUTH_STATE_KEY)==="signing_in")localStorage.removeItem(RAIXIS_AUTH_STATE_KEY);}catch{}
+      }
+      return;
+    }
+    if(accountBusy){
+      if(!(op==="login"&&accountOp==="whoami")){
+        if(op==="login"&&accountOp!=="login"){
+          try{if(localStorage.getItem(RAIXIS_AUTH_STATE_KEY)==="signing_in")localStorage.removeItem(RAIXIS_AUTH_STATE_KEY);}catch{}
+        }
+        return;
+      }
+    }
+    const myToken=++accountToken;
     accountBusy=true;
+    accountOp=op;
     balanceRefresh.disabled=true;
     balanceRefresh.textContent="刷新中…";
     balanceError.hidden=true;
@@ -1915,6 +1931,7 @@ function settings(){
     if(op==="login"){try{localStorage.setItem(RAIXIS_AUTH_STATE_KEY,"signing_in");}catch{}}
     try{
       const a=await request(op);
+      if(myToken!==accountToken)return;
       signedIn=a.signed===true;
       try{
         if(signedIn)localStorage.setItem(RAIXIS_AUTH_STATE_KEY,"signed_in");
@@ -1998,6 +2015,7 @@ function settings(){
       }
       render();
     }catch(e){
+      if(myToken!==accountToken)return;
       if(op==="whoami"&&lowCredits){
         // Keep the last known balance until the server confirms recovery or sign-out.
         balanceError.textContent="刷新失败，显示上次余额。请检查网络后重试。";
@@ -2021,18 +2039,21 @@ function settings(){
       }
       $("accountNote").textContent=String(e);
     }finally{
-      accountBusy=false;
-      balanceRefresh.disabled=false;
-      balanceRefresh.textContent="刷新余额";
-      $("accountBannerAction").disabled=false;
-      $("cancelLogin").hidden=true;
-      buttons.forEach(x=>x.disabled=false);
-      if(op==="login"&&signedIn)loginPending=true;
-      if(!signedIn)loginPending=false;
-      updateFeedbackUiVisibility?.();
-      syncSetup();
-      checkVoiceGuide();
-      globalThis.StarDiveI18n?.applyDocument?.(document,p.uiLanguage);
+      if(myToken===accountToken){
+        accountBusy=false;
+        accountOp=null;
+        balanceRefresh.disabled=false;
+        balanceRefresh.textContent="刷新余额";
+        $("accountBannerAction").disabled=false;
+        $("cancelLogin").hidden=true;
+        buttons.forEach(x=>x.disabled=false);
+        if(op==="login"&&signedIn)loginPending=true;
+        if(!signedIn)loginPending=false;
+        updateFeedbackUiVisibility?.();
+        syncSetup();
+        checkVoiceGuide();
+        globalThis.StarDiveI18n?.applyDocument?.(document,p.uiLanguage);
+      }
     }
   }
   if(official){
@@ -4141,7 +4162,14 @@ function island(){
       say("设置已变化","设置已变化，请重新打开指令框（指令已保留）。","failure_visible");return;
     }
     if(live?.connected){
-      if([...text].length>2000){input.setCustomValidity("连续语音中每条指令最多 2000 字");input.reportValidity();return;}
+      if([...text].length>2000){
+        const limitMsg=globalThis.StarDiveI18n?.t
+          ?globalThis.StarDiveI18n.t("连续语音中每条指令最多 2000 字","Each live voice message is limited to 2000 characters",p.uiLanguage)
+          :"连续语音中每条指令最多 2000 字";
+        input.setCustomValidity(limitMsg);
+        input.reportValidity();
+        return;
+      }
       const call=live;
       call.lastAnswer="";call.lastQuestion=false;call.replyRevision=0;call.replyDone=false;
       clearOutput();clearChoices();edit(false);

@@ -820,6 +820,17 @@ fn validate_live_text_payload(stream: &str, text: &str) -> Result<String, &'stat
     Ok(trimmed.to_string())
 }
 
+fn check_live_input_allowed(activate: bool, exclusive_running: bool) -> Result<(), &'static str> {
+    if activate && exclusive_running {
+        return Err("请先停止当前任务");
+    }
+    Ok(())
+}
+
+fn stop_dispatch_plan(session_active: bool, has_running: bool) -> (bool, bool) {
+    (!session_active, !session_active || has_running)
+}
+
 fn set_window_capture_excluded(window: &WebviewWindow, exclude: bool) -> bool {
     use windows::Win32::{
         Foundation::HWND,
@@ -1051,8 +1062,12 @@ static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
 fn stop(app: &AppHandle) {
     let active = app.state::<session_host::SessionHost>().stop_active();
-    if !active {
+    let has_running = app.state::<Running>().0.lock().is_ok_and(|l| l.is_some());
+    let (run_cancel_local, run_notify_stop) = stop_dispatch_plan(active, has_running);
+    if run_cancel_local {
         cancel_local(app, None);
+    }
+    if run_notify_stop {
         let bg = app.clone();
         let _ = std::thread::Builder::new()
             .name("stardive-stop".into())
@@ -1602,12 +1617,16 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
     );
     let mut cmd = launch(exe.parent().ok_or("无法定位本机服务")?, use_boot)?;
     let mut lock = runtime.0.lock().map_err(|_| "任务状态异常")?;
-    let exclusive_job = check_bridge_op_allowed(
-        op,
-        lock.is_some(),
-        app.state::<session_host::SessionHost>().is_task_executing(),
-    )
-    .map_err(str::to_string)?;
+    let host = app.state::<session_host::SessionHost>();
+    let task_exec = host.is_task_executing();
+    let exclusive_job = check_bridge_op_allowed(op, lock.is_some(), task_exec).map_err(str::to_string)?;
+    if exclusive_job && host.is_busy() {
+        app.state::<NativeMicGate>().open.store(false, Ordering::Release);
+        host.pause_live_audio_for_exclusive_op();
+        if host.is_task_executing() {
+            return Err("请先停止当前任务".into());
+        }
+    }
     let mut child = cmd.spawn().map_err(|err| {
         log_bridge_error("bridge_spawn", Some(op), err.raw_os_error(), None);
         "找不到内置 Python 服务".to_string()
@@ -1823,6 +1842,8 @@ async fn live_audio(
     if window.label() != "island" || stream.len() != 36 {
         return Err("拒绝请求".into());
     }
+    let exclusive_running = app.state::<Running>().0.lock().is_ok_and(|l| l.is_some());
+    check_live_input_allowed(active, exclusive_running).map_err(str::to_string)?;
     let by_idle = by_idle_silence.or(idle).unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         let host = app.state::<session_host::SessionHost>();
@@ -1847,6 +1868,8 @@ async fn live_text(app: AppHandle, window: WebviewWindow, stream: String, text: 
         return Err("拒绝请求".into());
     }
     let payload = validate_live_text_payload(&stream, &text).map_err(str::to_string)?;
+    let exclusive_running = app.state::<Running>().0.lock().is_ok_and(|l| l.is_some());
+    check_live_input_allowed(true, exclusive_running).map_err(str::to_string)?;
     tauri::async_runtime::spawn_blocking(move || {
         let host = app.state::<session_host::SessionHost>();
         host.send_live_text(stream, payload)
@@ -2929,5 +2952,22 @@ mod shell_tests {
         assert_eq!(validate_live_text_payload(stream, &cjk_2001), Err("拒绝请求"));
         assert_eq!(validate_live_text_payload(stream, "   "), Err("拒绝请求"));
         assert_eq!(validate_live_text_payload("short-stream", "你好"), Err("拒绝请求"));
+    }
+
+    #[test]
+    fn live_input_and_stop_plan_respect_exclusive_running_jobs() {
+        assert_eq!(check_live_input_allowed(true, false), Ok(()));
+        assert_eq!(check_live_input_allowed(false, false), Ok(()));
+        // Muting (`activate == false`) remains permitted even during an exclusive Running job.
+        assert_eq!(check_live_input_allowed(false, true), Ok(()));
+        // Unmuting or sending live_text (`activate == true`) is blocked while Running is occupied.
+        assert_eq!(check_live_input_allowed(true, true), Err("请先停止当前任务"));
+
+        // stop() runs cancel_local only when no SessionHost run is active, while notify_stop
+        // fires whenever SessionHost is inactive OR an exclusive Running bridge child is active.
+        assert_eq!(stop_dispatch_plan(false, false), (true, true));
+        assert_eq!(stop_dispatch_plan(false, true), (true, true));
+        assert_eq!(stop_dispatch_plan(true, false), (false, false));
+        assert_eq!(stop_dispatch_plan(true, true), (false, true));
     }
 }
