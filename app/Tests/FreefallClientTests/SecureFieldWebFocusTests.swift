@@ -519,6 +519,31 @@ import FreefallCore
         runAll(c)
     }
 
+    @Test func onlyTheSameWebAppCarriesMissingFieldsAmongVisibleWindows() {
+        let (m, c) = mask()
+        let display = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        let scope = SecureFieldMask.Scope.screen(front: 42, display: display)
+        let front = Self.box, back = front.offsetBy(dx: 300, dy: 0)
+        let moved = back.offsetBy(dx: 0, dy: 45)
+        m.pidOnDisplay = { _, _ in true }
+        m.visibleWindowPIDs = { _ in [77, 42] }
+        m.scan = { pid in .init(rects: [pid == 42 ? front : back]) }
+        #expect(m.verdict(scope) == .hold(.webFieldUnknown))
+        runAll(c)
+        c.t = 0.5
+        m.scan = { pid in .init(rects: pid == 42 ? [] : [moved]) }
+        #expect(m.verdict(scope) == .mask([front, back]))
+        #expect(c.queued.count == 3)  // one page check, one scan per visible app
+        runAll(c)
+        #expect(m.verdict(scope) == .mask([front.insetBy(dx: -4, dy: -4), moved]))
+        #expect(m.verdict(.screen(front: 77, display: display)) == .mask([moved]))
+        #expect(c.queued.isEmpty)
+        c.t = 1
+        #expect(m.verdict(scope) == .mask([moved]))
+        runAll(c)
+        #expect(m.verdict(scope) == .mask([moved]))
+    }
+
     @Test func aSlowScanDoesNotReviveOldWebFields() {
         let (m, c) = mask()
         let scope = SecureFieldMask.Scope.screen(front: 42)
