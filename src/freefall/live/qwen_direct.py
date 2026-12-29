@@ -1913,12 +1913,9 @@ class QwenDirectLiveAgent:
 
                         session_log(f"memory.clear live fastbrain store failed: {type(exc).__name__}: {exc}")
                     if self.stats["write_failures"] == 1 and not self._closed and self.context.store.path != ":memory:":
-                        # A disconnected client must not strand the remaining writes.
-                        with suppress(Exception):
-                            async with asyncio.timeout(0.5):
-                                await self.s.emit(
-                                    "live.transcript", role="agent", text="本次会话的历史记录未能完整保存。", final=True
-                                )
+                        from ..server.session import log as session_log
+
+                        session_log(f"fastbrain history store write failed: {type(exc).__name__}")
                 finally:
                     self._write_queue.task_done()
             while self.context._purge_on_exit_prefix is not None:

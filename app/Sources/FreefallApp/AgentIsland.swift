@@ -113,8 +113,7 @@ struct AgentIsland: View {
             if state.turnProgress == .question { return tr("等你回答", "Waiting for your answer") }
             return phase == .listening ? listeningPrompt : tr("等待就绪", "Waiting")
         case .done: return tr("已完成", "Done")
-        case .error: return state.turnProgress == .failedStep
-            ? tr("这一步未成功", "Step failed") : tr("需要你处理", "Needs attention")
+        case .error: return tr("需要你处理", "Needs attention")
         }
     }
 

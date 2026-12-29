@@ -2823,8 +2823,8 @@ final class AppState: ObservableObject {
             self.label = BuddyState(label: l.label)
             switch self.label {
             case .paused: self.progress(.idle)
-            case .thinking where self.turnProgress != .failedStep: self.progress(.thinking)
-            case .working where self.turnProgress != .failedStep: self.progress(.working)
+            case .thinking: self.progress(.thinking)
+            case .working: self.progress(.working)
             case .listening, .idle:
                 if !self.drainingLiveTask && (self.turnProgress == .working || self.turnProgress == .thinking || self.turnProgress == .waiting) {
                     self.progress(.idle)
@@ -4184,9 +4184,7 @@ final class AppState: ObservableObject {
             let result = !out.ok ? "执行失败" : "客户端已回执"
             run.archive.event("action", detail: "\(label) · \(result)")
         }
-        if !out.ok {
-            progress(.failedStep)
-        } else if turnProgress == .working {
+        if turnProgress == .working {
             progress(current == nil ? .idle : .thinking)
         }
         var s = Step.executed(c, out)
