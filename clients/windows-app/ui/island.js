@@ -117,7 +117,7 @@ function createIslandView({snapshot,edit,send,submit,changeMode,pause,close}){
         ()=>changeMode(mode),busy||!!recording,p.mode===mode?"selected":"");
     }
     divider();
-    item("共享范围："+(p.scope==="app"?p.label||"选择应用":"整个屏幕"),"M3 4h18v16H3zM3 9h18",()=>panel("privacy-settings"));
+    item("共享一个屏幕："+(p.target==="pointer"?"鼠标所在屏":(p.label||"选择屏幕")),"M3 4h18v16H3zM3 9h18",()=>panel("privacy-settings"));
     divider();
     if(live?.connected&&!live.muted)item("暂停聆听","M3 3l18 18M9 4a3 3 0 0 1 6 0v6M5 11a7 7 0 0 0 10 6M12 18v4",pause);
     if(card?.kind==="reply"){
@@ -149,7 +149,7 @@ function createIslandView({snapshot,edit,send,submit,changeMode,pause,close}){
   const handle=$("islandHandle");
   let hoverDelay;
   function canShrink({busy,recording,editing,card,approval,live}){
-    return menu.hidden&&!recording&&!editing&&!card&&!approval&&
+    return menu.hidden&&!recording&&!editing&&!card&&!approval&&!live?.pendingAudio&&
       !pill.matches(".has-choices,.has-surface,.has-confirm")&&
       (!busy||live?.connected&&live.muted&&!live.working&&!live.planning&&!live.hearing);
   }
@@ -216,6 +216,7 @@ function createIslandView({snapshot,edit,send,submit,changeMode,pause,close}){
     pill.style.removeProperty("--ready-width");
     const idle=!busy&&!recording&&!approval;
     const showStarters=idle&&!card&&eligible(p);
+    if(showStarters)starters.querySelector("span").textContent=names[p.mode]+"模式";
     if(starters.hidden===showStarters){starters.hidden=!showStarters;size();}
     keyboard.hidden=!!recording||!!task||phase==="draft";
     keyboard.disabled=busy&&!connected;
@@ -227,7 +228,7 @@ function createIslandView({snapshot,edit,send,submit,changeMode,pause,close}){
     else{more.dataset.mode=p.mode;more.innerHTML=names[p.mode]+svg("M4 9l8 8 8-8");}
     more.title=names[p.mode]+" · 更多操作";
     $("foldIsland").hidden=unified||!idle;
-    $("stop").hidden=!(task||recording||live&&!connected);
+    $("stop").hidden=!(task||recording||live&&!connected||live?.pendingAudio);
     mic.hidden=!!approval||task&&!connected||!!live&&!connected||!!editing&&!unified;
     mic.dataset.style=unified?(connected&&!muted?"on":"off"):"plain";
     mic.innerHTML=recording?svg("M12 2a10 10 0 1 0 .1 0M9 9h6v6H9z"):
@@ -238,7 +239,10 @@ function createIslandView({snapshot,edit,send,submit,changeMode,pause,close}){
     const paused=unified&&(idle||muted)&&!task;
     const resting=title==="连续语音"||title==="随时听候"||title==="已暂停聆听"||title==="静默超时已静音";
     if(!approval){
-      if(paused&&resting){
+      if(title==="发出第一条指令"){
+        sub.textContent=(showStarters?"":names[p.mode]+" · ")+detail;
+        $("caption").title=title+"　"+sub.textContent;
+      }else if(paused&&resting){
         head.textContent="暂停聆听";
         const prefix=live?.pausedByIdleSilence?"静默超时已静音":"已静音省 Token";
         sub.textContent=p.voiceShortcut?prefix+" · "+voiceShortcutDisplay(p.voiceShortcut)+" 或点麦恢复":"点麦克风恢复聆听";
