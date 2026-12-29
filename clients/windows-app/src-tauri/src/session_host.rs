@@ -93,6 +93,8 @@ pub(crate) fn windows_speaker_profile_paths(service_home: &Path, mic_uid: Option
     }
 }
 
+const MAX_PENDING_MEMORY_CLEAR_BYTES: u64 = 4096;
+
 fn pending_memory_clear_path(service_home: &Path) -> PathBuf {
     service_home.join(".stardive").join(PENDING_MEMORY_CLEAR_FILE)
 }
@@ -110,11 +112,20 @@ pub(crate) fn mark_pending_memory_clear(service_home: &Path) {
 }
 
 pub(crate) fn has_pending_memory_clear(service_home: &Path) -> bool {
+    let dir = service_home.join(".stardive");
     let path = pending_memory_clear_path(service_home);
-    !is_symlink_or_reparse(&path) && path.is_file()
+    if is_symlink_or_reparse(service_home) || is_symlink_or_reparse(&dir) || is_symlink_or_reparse(&path) {
+        return false;
+    }
+    fs::symlink_metadata(&path)
+        .is_ok_and(|meta| meta.is_file() && meta.len() > 0 && meta.len() <= MAX_PENDING_MEMORY_CLEAR_BYTES)
 }
 
 pub(crate) fn clear_pending_memory_clear(service_home: &Path) {
+    let dir = service_home.join(".stardive");
+    if is_symlink_or_reparse(service_home) || is_symlink_or_reparse(&dir) {
+        return;
+    }
     let path = pending_memory_clear_path(service_home);
     if !is_symlink_or_reparse(&path) {
         let _ = fs::remove_file(&path);
@@ -909,7 +920,7 @@ impl SessionHost {
     /// `VoiceContext`, and the StarDive 4-table cold/hot store.
     pub fn sync_memory(&self, provider: &str, text: String, enabled: bool, clear: bool) {
         let _ = self.send_cmd(HostCmd::MemorySync {
-            provider: provider.to_owned(),
+            provider: provider.trim().to_owned(),
             text: if enabled && !clear { text } else { String::new() },
             enabled: Some(enabled),
             clear: clear.then_some(true),
@@ -1228,8 +1239,24 @@ fn execute_idle_ui_turn(
                     enabled,
                     clear,
                 }) => {
-                    if memory_sync_matches(&provider, Some(&session.provider), clear) {
-                        handle_active_memory_sync(&mut session.client, &m, enabled, clear);
+                    if memory_sync_matches(&provider, Some(&session.provider)) {
+                        if !send_provider_memory_sync(
+                            &mut session.client,
+                            &session.sender,
+                            &provider,
+                            &m,
+                            enabled,
+                            clear,
+                        ) {
+                            drop_session = true;
+                            stop_err = Some("本机执行连接中断：记忆状态同步失败。".into());
+                            break;
+                        }
+                    } else if clear == Some(true)
+                        && uses_managed_fastbrain_db(&provider)
+                        && let Ok(paths) = BrainRuntimePaths::discover_desktop()
+                    {
+                        mark_pending_memory_clear(&paths.service_home);
                     }
                 }
                 Ok(HostCmd::UiAction { action, .. }) => {
@@ -1484,8 +1511,13 @@ fn run_session_worker(
                 clear,
             }) => {
                 let resident = session.as_ref().map(|s| s.provider.as_str());
-                if memory_sync_matches(&provider, resident, clear) {
-                    handle_memory_sync(&mut session, &text, enabled, clear);
+                if memory_sync_matches(&provider, resident) {
+                    handle_memory_sync(&mut session, &provider, &text, enabled, clear);
+                } else if clear == Some(true)
+                    && uses_managed_fastbrain_db(&provider)
+                    && let Ok(paths) = BrainRuntimePaths::discover_desktop()
+                {
+                    mark_pending_memory_clear(&paths.service_home);
                 }
             }
             Ok(HostCmd::UiAction { app, action }) => {
@@ -1800,44 +1832,88 @@ fn closed_history_action(line: &str) -> &'static str {
 }
 
 // Settings may change providers while an earlier session stays connected.
-// Explicit clear retains its existing global delivery and pending-clear marker.
-fn memory_sync_matches(provider: &str, resident: Option<&str>, clear: Option<bool>) -> bool {
-    clear == Some(true) || resident == Some(provider)
+// Never deliver one provider's memory toggle or clear frame to another resident provider;
+// only `raixis` mounts the shared on-disk 4-table `stardive-memory.sqlite` store.
+fn memory_sync_matches(provider: &str, resident: Option<&str>) -> bool {
+    resident == Some(provider.trim())
 }
 
-fn handle_memory_sync(session: &mut Option<PersistentSession>, text: &str, enabled: Option<bool>, clear: Option<bool>) {
-    if clear == Some(true)
-        && let Ok(paths) = BrainRuntimePaths::discover_desktop()
-    {
+fn uses_managed_fastbrain_db(provider: &str) -> bool {
+    provider.trim() == "raixis"
+}
+
+fn sender_can_deliver_control(sender: &freefall_client_core::backpressure::PrioritizedSender) -> bool {
+    !sender.is_closed() && sender.fatal_error().is_none()
+}
+
+type MemorySetFrame = (String, Option<bool>, Option<bool>);
+
+fn memory_set_frames_for_sync(
+    provider: &str,
+    text: &str,
+    enabled: Option<bool>,
+    clear: Option<bool>,
+) -> (bool, Vec<MemorySetFrame>) {
+    if clear == Some(true) {
+        if uses_managed_fastbrain_db(provider) {
+            return (true, vec![(text.to_owned(), enabled, Some(true))]);
+        }
+        // Non-raixis providers never own `stardive-memory.sqlite`: revoke in-RAM session layers
+        // via `enabled = false` (`purge = False`) without touching `raixis`'s on-disk SQLite DB,
+        // then restore `enabled = true` with empty text if the provider's switch remains on.
+        let mut frames = vec![(String::new(), Some(false), None)];
+        if enabled == Some(true) {
+            frames.push((String::new(), Some(true), None));
+        }
+        return (false, frames);
+    }
+    (false, vec![(text.to_owned(), enabled, None)])
+}
+
+fn send_provider_memory_sync(
+    client: &mut Client<PrioritizedWsTransport>,
+    sender: &freefall_client_core::backpressure::PrioritizedSender,
+    provider: &str,
+    text: &str,
+    enabled: Option<bool>,
+    clear: Option<bool>,
+) -> bool {
+    let (purge_disk_db, frames) = memory_set_frames_for_sync(provider, text, enabled, clear);
+    if purge_disk_db && let Ok(paths) = BrainRuntimePaths::discover_desktop() {
         mark_pending_memory_clear(&paths.service_home);
     }
-    if let Some(s) = session.as_mut() {
-        if s.client.send_memory_set(text, enabled, clear).is_err() {
-            *session = None;
-        } else if clear == Some(true)
-            && let Ok(paths) = BrainRuntimePaths::discover_desktop()
+    if !sender_can_deliver_control(sender) {
+        return false;
+    }
+    for (frame_text, frame_enabled, frame_clear) in frames {
+        if client.send_memory_set(&frame_text, frame_enabled, frame_clear).is_err()
+            || !sender_can_deliver_control(sender)
         {
-            clear_pending_memory_clear(&paths.service_home);
+            return false;
         }
     }
+    if purge_disk_db && let Ok(paths) = BrainRuntimePaths::discover_desktop() {
+        clear_pending_memory_clear(&paths.service_home);
+    }
+    true
 }
 
-fn handle_active_memory_sync(
-    client: &mut Client<PrioritizedWsTransport>,
+fn handle_memory_sync(
+    session: &mut Option<PersistentSession>,
+    provider: &str,
     text: &str,
     enabled: Option<bool>,
     clear: Option<bool>,
 ) {
-    if clear == Some(true)
+    if let Some(s) = session.as_mut() {
+        if !send_provider_memory_sync(&mut s.client, &s.sender, provider, text, enabled, clear) {
+            *session = None;
+        }
+    } else if clear == Some(true)
+        && uses_managed_fastbrain_db(provider)
         && let Ok(paths) = BrainRuntimePaths::discover_desktop()
     {
         mark_pending_memory_clear(&paths.service_home);
-    }
-    if client.send_memory_set(text, enabled, clear).is_ok()
-        && clear == Some(true)
-        && let Ok(paths) = BrainRuntimePaths::discover_desktop()
-    {
-        clear_pending_memory_clear(&paths.service_home);
     }
 }
 
@@ -2374,35 +2450,56 @@ fn ensure_connected_session<'a>(
         });
     }
 
-    let session = slot.as_mut().expect("session just initialized");
-    session.client.reset_stopped_for_new_run();
-    run.bind(session)?;
+    {
+        let session = slot.as_mut().expect("session just initialized");
+        session.client.reset_stopped_for_new_run();
+        run.bind(session)?;
+    }
     // Bind the current run before queuing any post-handshake user data.
     if !reusable && let Ok(paths) = BrainRuntimePaths::discover_desktop() {
-        let pending_clear = has_pending_memory_clear(&paths.service_home);
+        let pending_clear =
+            uses_managed_fastbrain_db(&service.provider) && has_pending_memory_clear(&paths.service_home);
         if is_memory_provider(&service.provider)
             && let Ok(mem) = load_dpapi_memory(&paths.service_home, &service.provider)
         {
             run.check()?;
-            let clear_arg = pending_clear.then_some(true);
-            let res = if mem.enabled {
-                session
-                    .client
-                    .send_memory_set(&mem.format_context(), Some(true), clear_arg)
-            } else {
-                session.client.send_memory_set("", Some(false), clear_arg)
+            let ok = {
+                let session = slot.as_mut().expect("session just initialized");
+                sender_can_deliver_control(&session.sender) && {
+                    let clear_arg = pending_clear.then_some(true);
+                    let res = if mem.enabled {
+                        session
+                            .client
+                            .send_memory_set(&mem.format_context(), Some(true), clear_arg)
+                    } else {
+                        session.client.send_memory_set("", Some(false), clear_arg)
+                    };
+                    res.is_ok() && sender_can_deliver_control(&session.sender)
+                }
             };
-            if pending_clear && res.is_ok() {
+            if !ok {
+                *slot = None;
+                return Err("本机执行连接中断：记忆状态同步失败。".into());
+            }
+            if pending_clear {
                 clear_pending_memory_clear(&paths.service_home);
             }
         } else if pending_clear {
             run.check()?;
-            if session.client.send_memory_set("", Some(false), Some(true)).is_ok() {
-                clear_pending_memory_clear(&paths.service_home);
+            let ok = {
+                let session = slot.as_mut().expect("session just initialized");
+                sender_can_deliver_control(&session.sender)
+                    && session.client.send_memory_set("", Some(false), Some(true)).is_ok()
+                    && sender_can_deliver_control(&session.sender)
+            };
+            if !ok {
+                *slot = None;
+                return Err("本机执行连接中断：记忆状态同步失败。".into());
             }
+            clear_pending_memory_clear(&paths.service_home);
         }
     }
-    Ok((session, scope))
+    Ok((slot.as_mut().expect("session just initialized"), scope))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2550,8 +2647,25 @@ fn execute_task(
                     enabled,
                     clear,
                 }) => {
-                    if memory_sync_matches(&provider, Some(&session.provider), clear) {
-                        handle_active_memory_sync(&mut session.client, &m, enabled, clear);
+                    if memory_sync_matches(&provider, Some(&session.provider)) {
+                        if !send_provider_memory_sync(
+                            &mut session.client,
+                            &session.sender,
+                            &provider,
+                            &m,
+                            enabled,
+                            clear,
+                        ) {
+                            fail_closed_confirm(app, &mut session.client, &mut pending_confirm, Some(trace));
+                            drop_session = true;
+                            stop_err = Some("本机执行连接中断：记忆状态同步失败。".into());
+                            break;
+                        }
+                    } else if clear == Some(true)
+                        && uses_managed_fastbrain_db(&provider)
+                        && let Ok(paths) = BrainRuntimePaths::discover_desktop()
+                    {
+                        mark_pending_memory_clear(&paths.service_home);
                     }
                 }
                 Ok(HostCmd::UiAction { action, .. }) => {
@@ -3212,8 +3326,27 @@ fn execute_live(
                     enabled,
                     clear,
                 }) => {
-                    if memory_sync_matches(&provider, Some(&session.provider), clear) {
-                        handle_active_memory_sync(&mut session.client, &m, enabled, clear);
+                    if memory_sync_matches(&provider, Some(&session.provider)) {
+                        if !send_provider_memory_sync(
+                            &mut session.client,
+                            &session.sender,
+                            &provider,
+                            &m,
+                            enabled,
+                            clear,
+                        ) {
+                            bridge.active.store(false, Ordering::Release);
+                            bridge.clear_decision_audio();
+                            fail_closed_confirm(app, &mut session.client, &mut pending_confirm, None);
+                            let _ = session.client.release_input();
+                            *slot = None;
+                            return Err("本机执行连接中断：记忆状态同步失败。".into());
+                        }
+                    } else if clear == Some(true)
+                        && uses_managed_fastbrain_db(&provider)
+                        && let Ok(paths) = BrainRuntimePaths::discover_desktop()
+                    {
+                        mark_pending_memory_clear(&paths.service_home);
                     }
                 }
                 Ok(HostCmd::UiAction { action, .. }) => {
@@ -4990,14 +5123,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn memory_sync_follows_the_resident_provider_except_for_explicit_clear() {
+    fn memory_sync_never_crosses_providers_and_protects_raixis_fastbrain_sqlite() {
         let resident = Some("ollama");
-        assert!(memory_sync_matches("ollama", resident, None));
-        assert!(!memory_sync_matches("chatgpt", resident, None));
-        assert!(!memory_sync_matches("chatgpt", Some("ollama"), Some(false)));
-        assert!(!memory_sync_matches("ollama", None, None));
-        assert!(memory_sync_matches("chatgpt", resident, Some(true)));
-        assert!(memory_sync_matches("chatgpt", None, Some(true)));
+        assert!(memory_sync_matches("ollama", resident));
+        assert!(memory_sync_matches(" ollama ", resident));
+        assert!(!memory_sync_matches("chatgpt", resident));
+        assert!(!memory_sync_matches("ollama", None));
+        assert!(!memory_sync_matches("chatgpt", None));
+
+        assert!(uses_managed_fastbrain_db("raixis"));
+        assert!(uses_managed_fastbrain_db(" raixis "));
+        assert!(!uses_managed_fastbrain_db("chatgpt"));
+        assert!(!uses_managed_fastbrain_db("ollama"));
+        assert!(!uses_managed_fastbrain_db("qwen"));
+
+        // Raixis explicit clear sets clear=Some(true) and arms on-disk SQLite purge flag.
+        let (purge_raixis, frames_raixis) = memory_set_frames_for_sync("raixis", "", Some(true), Some(true));
+        assert!(purge_raixis);
+        assert_eq!(frames_raixis, vec![(String::new(), Some(true), Some(true))]);
+
+        // Non-raixis explicit clear revokes RAM layers without `clear: true` so `raixis`'s
+        // shared `stardive-memory.sqlite` is never wiped, then restores `enabled = true` if on.
+        let (purge_on, frames_on) = memory_set_frames_for_sync("chatgpt", "", Some(true), Some(true));
+        assert!(!purge_on);
+        assert_eq!(
+            frames_on,
+            vec![(String::new(), Some(false), None), (String::new(), Some(true), None)]
+        );
+
+        let (purge_off, frames_off) = memory_set_frames_for_sync("chatgpt", "", Some(false), Some(true));
+        assert!(!purge_off);
+        assert_eq!(frames_off, vec![(String::new(), Some(false), None)]);
+
+        // Normal same-provider update sends a single non-clear frame.
+        let (purge_upd, frames_upd) = memory_set_frames_for_sync("ollama", "pref", Some(true), None);
+        assert!(!purge_upd);
+        assert_eq!(frames_upd, vec![("pref".to_owned(), Some(true), None)]);
     }
 
     #[test]
