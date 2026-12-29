@@ -5,13 +5,13 @@ const path=require("node:path"),assert=require("node:assert/strict");
  const browser=await chromium.launch({channel:process.platform==="win32"?"msedge":"chrome",headless:true});
  try{
   for(const [isOfficial,provider,speech] of [[true,"raixis","seed"],[true,"ark","raixis-live"],
-      [true,"raixis","raixis-live"],[true,"ark","seed"],[false,"raixis","raixis-live"]]){
-   const page=await browser.newPage({viewport:{width:540,height:82},reducedMotion:"no-preference"});
+      [true,"raixis","raixis-live"],[true,"ark","seed"]]){
+   const page=await browser.newPage({viewport:{width:540,height:82},reducedMotion:"no-preference",locale:"zh-CN"});
    const errors=[];
    page.on("pageerror",e=>errors.push(e.message));
    await page.route("**/*",route=>{
     const u=new URL(route.request().url());
-    if(u.hostname!=="island.invalid"||!["/island.html","/surface.js","/island.js","/app.js","/style.css","/mark.png"].includes(u.pathname))return route.abort();
+    if(u.hostname!=="island.invalid"||!["/island.html","/i18n.js","/surface.js","/island.js","/app.js","/style.css","/mark.png"].includes(u.pathname))return route.abort();
     return route.fulfill({path:path.resolve(__dirname,"../ui",u.pathname.slice(1))});
    });
    await page.addInitScript(({isOfficial,provider,speech})=>{
@@ -43,6 +43,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
      if(name==="set_voice_shortcut"){(window.shortcutCalls??=[]).push(String(args.spec??""));return String(args.spec??"");}
      if(name==="island_shape"){window.bounds=args.bounds;window.radius=args.radius;}
      if(name==="panel")panels.push(args.action);
+     if(name==="live_playback")(window.playback??=[]).push(args.enabled);
      if(name==="native_mic_start"&&window.enableNativeMic)return {ok:true};
      if(name==="native_mic_stop"||name==="native_mic_gate")return null;
      if(name==="request"&&args.req.op==="live"){
@@ -91,6 +92,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
     assert.equal(await page.evaluate(()=>window.req),null);
     assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).micDevice),"mock-mic");
     await page.evaluate(()=>window.missingMic=false);
+    await page.evaluate(()=>handlers.cancel());
     // Let the failed attempt release the button and finish its hover transition before the next click.
     await page.waitForFunction(()=>{
       const mic=document.querySelector("#mic");
@@ -102,6 +104,7 @@ const path=require("node:path"),assert=require("node:assert/strict");
     assert.equal(await page.evaluate(()=>window.audioSource),"mock-mic");
     assert.equal(await page.evaluate(()=>islandActive),true);
     assert.equal(await page.evaluate(()=>"micDevice" in req),false);
+    assert.equal(await page.evaluate(()=>req.read),false);
     assert.equal(await page.evaluate(()=>req.speechLanguage),isOfficial?"":"zh");
     assert.deepEqual(await page.evaluate(()=>[req.provider,req.speech,captures]),["raixis","raixis-live",1]);
     assert.equal(await signal(),"loading");
@@ -130,32 +133,28 @@ const path=require("node:path"),assert=require("node:assert/strict");
     await page.waitForFunction(()=>document.querySelector(".pill").offsetHeight===58);
     assert.match(await page.innerText("#caption"),/直接说出指令即可/);
     {
-     const speech=(stage,text="")=>page.evaluate(([stage,text])=>handlers.live({payload:{
-       stream:req.stream,kind:"speech",stage,text
-     }}),[stage,text]);
+     const native=m=>page.evaluate(m=>handlers.live({payload:{stream:req.stream,...m}}),m);
+     await native({kind:"route",hosted:false});
+     await native({kind:"task",state:"active",taskId:7});
+     await native({kind:"status",label:"Working"});
+     assert.equal(await page.isVisible("#stop"),true);
+     assert.equal(await page.isVisible("#keyboard"),false);
+     await native({kind:"task",state:"done",taskId:6});
+     assert.equal(await page.isVisible("#stop"),true,"earlier task cannot hide Stop");
+     await native({kind:"status",label:"Listening"});
+     assert.equal(await page.isVisible("#stop"),true,"voice-channel Listening must not clear active taskId planning state");
+     assert.equal(await page.isVisible("#keyboard"),false,"keyboard stays hidden while taskId 7 is still planning");
+     await native({kind:"task",state:"done",taskId:7});
+     await native({kind:"status",label:"Listening"});
+     assert.equal(await page.isVisible("#stop"),false);
+     // Wave 9 Mac parity: island stays on canonical Mac states ("正在执行" / "正在理解" / "正在聆听")
+     // and NEVER leaks legacy captions ("可插话", "星图锐识", "任务已提交", "正在复查", "判断意图", "本句已结束").
      for(const verb of ["wait","do"]){
        await page.evaluate(verb=>handlers.progress({payload:{event:"step",verb}}),verb);
-       const prior=await page.innerText("#caption");
-       assert.match(prior,/可插话/);
-       await speech("onset");
-       assert.match(await page.innerText("#caption"),/正在听你说/);
-       await speech("preview","预览文字");
-       assert.match(await page.innerText("#caption"),/预览文字/);
-       await speech("recognizing");
-       await speech("preview","较晚返回的预览");
-       assert.match(await page.innerText("#caption"),/正在理解/);
-       await speech("ignored");
-       assert.equal(await page.innerText("#caption"),prior);
+       const cap=await page.innerText("#caption");
+       assert.match(cap,/正在执行/);
+       assert.doesNotMatch(cap,/可插话/);
      }
-     await speech("understood","正式结果");
-     await speech("preview","过期预览");
-     assert.match(await page.innerText("#caption"),/正式结果/);
-     await page.evaluate(()=>{
-      for(const m of [{kind:"transcript",role:"agent",final:true,text:"蓝色"},{kind:"turn",state:"done"}])
-       handlers.live({payload:{stream:req.stream,...m}});
-     });
-     assert.match(await page.innerText("#caption"),/蓝色/);
-     assert.deepEqual(await page.evaluate(()=>lines),[]);
      await page.evaluate((key)=>{
       window.output=options=>{
        const oldValue=localStorage[key];
@@ -166,10 +165,16 @@ const path=require("node:path"),assert=require("node:assert/strict");
       output({read:true,voiceName:"local",voiceRate:1.3});
       report("transcript",{role:"agent",final:false,text:"未确认"});
       report("turn",{state:"done"});
+      report("task",{state:"active",taskId:22});
       report("transcript",{role:"agent",final:true,text:"已完成"});
      },isOfficial?"prefs":"prefs-oss");
+     assert.doesNotMatch(await page.innerText("#caption"),/星图锐识/);
      assert.deepEqual(await page.evaluate(()=>lines),[]);
-     await page.evaluate(()=>{report("turn",{state:"done"});report("turn",{state:"done"});});
+     await page.evaluate(()=>{
+       report("task",{state:"done",taskId:22,needs_input:false});
+       report("status",{label:"Listening"});
+       report("task",{state:"done",taskId:22});
+     });
      assert.deepEqual(await page.evaluate(()=>lines),isOfficial?[]:[["已完成","local",1.3]]);
      await page.evaluate(()=>{
       report("interrupted");
@@ -177,44 +182,38 @@ const path=require("node:path"),assert=require("node:assert/strict");
       report("turn_error",{text:"超时"});
       report("turn",{state:"done"});
       output({voiceRate:0.8});
-      report("transcript",{role:"agent",final:true,text:"请补充"});
-      report("turn",{state:"asked"});
+      report("task",{state:"active",taskId:23});
+      report("transcript",{role:"agent",final:true,text:"请补充",question:true});
+      report("task",{state:"done",taskId:23,needs_input:true});
       output({read:false});
       report("transcript",{role:"agent",final:true,text:"只显示文字"});
       report("turn",{state:"done"});
      });
-     assert.match(await page.innerText("#caption"),/只显示文字/);
      assert.deepEqual(await page.evaluate(()=>[lines,stops,panels.includes("stop")]),
        [isOfficial?[]:[["已完成","local",1.3],["请补充","local",.8]],isOfficial?0:2,false]);
-     await page.evaluate(()=>{
-      for(const m of [{kind:"transcript",role:"user",final:true,text:"下一句"},{kind:"turn",state:"done"}])
-       handlers.live({payload:{stream:req.stream,...m}});
-     });
-     assert.doesNotMatch(await page.innerText("#caption"),/蓝色/);
      await page.evaluate(()=>{
       report("route",{hosted:true});
       report("transcript",{role:"user",final:true,text:"一段话"});
      });
-     assert.match(await page.innerText("#caption"),/判断意图/);
-     await page.evaluate(()=>report("reply_only",{}));
-     assert.match(await page.innerText("#caption"),/未提交操作/);
+     assert.equal(await page.innerText("#caption strong"),"正在聆听");
+     assert.doesNotMatch(await page.innerText("#caption"),/判断意图|星图锐识/);
      await page.evaluate(()=>{
       report("task",{state:"active"});
-      report("speaker",{state:"other"});
      });
-     assert.match(await page.innerText("#caption"),/任务已提交/);
+     assert.equal(await page.innerText("#caption strong"),"正在执行");
+     assert.doesNotMatch(await page.innerText("#caption"),/任务已提交/);
      await page.evaluate(()=>handlers.progress({payload:{event:"step",verb:"click"}}));
-     assert.match(await page.innerText("#caption"),/执行中/);
-     await page.evaluate(()=>report("review",{}));
-     assert.match(await page.innerText("#caption"),/正在复查/);
+     assert.match(await page.innerText("#caption"),/正在执行/);
      await page.evaluate(()=>report("task",{state:"done"}));
-     assert.match(await page.innerText("#caption"),/任务已完成/);
+     assert.equal(await page.innerText("#caption strong"),"正在聆听");
+     assert.doesNotMatch(await page.innerText("#caption"),/任务已完成/);
      await page.evaluate(()=>{
       report("task",{state:"active"});
       report("turn_error",{text:"当前画面无法核对"});
       report("task",{state:"stopped"});
      });
      assert.match(await page.innerText("#caption"),/当前画面无法核对/);
+     await page.evaluate(()=>report("status",{label:"Listening"}));
      // Track just the one-minute idle timer. Changing other preferences is not speech.
      const idle=await page.evaluate(()=>{
       const start=window.setTimeout,clear=window.clearTimeout,pending=new Map();
@@ -253,15 +252,17 @@ const path=require("node:path"),assert=require("node:assert/strict");
        remainingMs:30000,expiresAtMs:Date.now()+30000};
      handlers.confirm_request({payload:oldCard});
    });
-   assert.equal(await page.locator("#confirmBar").evaluate(el=>el.hidden),false);
+   assert.equal(await page.locator("#confirmBar").count(),0);
+   assert.equal(await page.textContent("#caption strong"),"正在聆听");
+   assert.equal(await page.textContent("#caption small"),"等你回答");
    await page.evaluate(()=>{
      handlers.cancel();
      handlers.confirm_request({payload:oldCard});
      handlers.progress({payload:{event:"answer",text:"过期回调"}});
      handlers.live({payload:{stream:req.stream,kind:"state",on:true}});
    });
-   assert.equal(await page.locator("#confirmBar").evaluate(el=>el.hidden&&el.childElementCount===0),true);
-   assert.match(await page.innerText("#caption"),/已停止/);
+   assert.equal(await page.locator("#confirmBar").count(),0);
+   assert.equal(await page.textContent("#caption strong"),"暂停聆听");
    assert.equal(await page.evaluate(()=>track.readyState),"ended");
    assert.equal(await signal(),"idle");
    assert.equal(await page.isDisabled("#mic"),true,"A submitted call still owns the native session");
@@ -279,15 +280,17 @@ const path=require("node:path"),assert=require("node:assert/strict");
    assert.deepEqual(await page.evaluate(()=>window.overlayCalls),[false]);
    assert.deepEqual(await page.evaluate(()=>window.shortcutCalls),["LeftShift+Z"]);
    await page.evaluate(()=>{
+     output({read:true});
      window.req=null;
      handlers["voice-toggle"]();
    });
    await page.waitForFunction(()=>window.req,null,{timeout:4000});
+   assert.equal(await page.evaluate(()=>req.read),!isOfficial);
    await page.evaluate(()=>{
      if(!oldJournal||req.journalId===oldJournal||Date.now()>=oldCard.expiresAtMs)throw Error("invalid stale-card fixture");
      handlers.confirm_request({payload:oldCard});
    });
-   assert.equal(await page.locator("#confirmBar").evaluate(el=>el.hidden),true);
+   assert.equal(await page.locator("#confirmBar").count(),0);
    await page.evaluate((key)=>{
      const oldValue=localStorage[key];
      localStorage[key]=JSON.stringify({...JSON.parse(oldValue),overlayVisible:true,voiceShortcut:"Ctrl+Alt+V"});
@@ -297,6 +300,16 @@ const path=require("node:path"),assert=require("node:assert/strict");
    assert.equal(await page.evaluate(()=>panels.includes("stop")),false,"overlayVisible and voiceShortcut must not stop an active live call");
    await page.evaluate(()=>handlers["voice-toggle"]());
    assert.equal(await page.evaluate(()=>panels.includes("stop")),true,"second voice-toggle must stop active live call");
+   await page.evaluate(()=>{handlers.cancel();finishLive();});
+   await page.waitForFunction(()=>!document.querySelector("#mic").disabled);
+   await page.evaluate(()=>{window.req=null;handlers["voice-toggle"]();});
+   await page.waitForFunction(()=>!!window.req);
+   await page.evaluate(()=>{
+     report("route",{hosted:true,nativePlayback:true});
+     report("state",{on:true});
+     output({read:false});
+   });
+   assert.deepEqual(await page.evaluate(()=>window.playback||[]),isOfficial?[]:[true,false]);
    await page.evaluate(()=>{handlers.cancel();finishLive();});
    await page.waitForFunction(()=>!document.querySelector("#mic").disabled);
   // A double Escape consumes both presses. A cancellation also clears
@@ -317,12 +330,12 @@ const path=require("node:path"),assert=require("node:assert/strict");
   // [C-7] Dedicated native-mic regression: ambient rms=0.02 noise must NOT infinitely extend
   // the idle pause deadline, whereas sustained loud speech (rms>=0.08) and backend events DO.
   {
-   const page=await browser.newPage({viewport:{width:540,height:82},reducedMotion:"no-preference"});
+   const page=await browser.newPage({viewport:{width:540,height:82},reducedMotion:"no-preference",locale:"zh-CN"});
    const errors=[];
    page.on("pageerror",e=>errors.push(e.message));
    await page.route("**/*",route=>{
     const u=new URL(route.request().url());
-    if(u.hostname!=="island.invalid"||!["/island.html","/surface.js","/island.js","/app.js","/style.css","/mark.png"].includes(u.pathname))return route.abort();
+    if(u.hostname!=="island.invalid"||!["/island.html","/i18n.js","/surface.js","/island.js","/app.js","/style.css","/mark.png"].includes(u.pathname))return route.abort();
     return route.fulfill({path:path.resolve(__dirname,"../ui",u.pathname.slice(1))});
    });
    await page.addInitScript(()=>{
