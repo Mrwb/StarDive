@@ -91,8 +91,9 @@ public final class SecureFieldMask: @unchecked Sendable {
     let pageRefresh = 0.5
 
     private let lock = NSLock()
-    /// The last scan: its app, when, and the password fields found.
-    private var last: (pid: pid_t, at: Double, rects: [CGRect])?
+    /// One app scan and, for a page with unresolved focus, the previous
+    /// scan's missing fields. Never feed those extra masks into another scan.
+    private var last: (pid: pid_t, at: Double, rects: [CGRect], page: Int?, prior: [CGRect])?
     private var scanning = false
     private var pageChecks: [Int: (at: Double, result: PageCheck)] = [:]
     private var pageChecking = Set<Int>()
@@ -131,15 +132,27 @@ public final class SecureFieldMask: @unchecked Sendable {
         let pageHold = webPage.flatMap { self.pageHold($0) }
         guard let pid else { return pageHold.map { .hold($0) } ?? .mask(out) }
         lock.lock()
-        let known = last?.pid == pid ? last?.rects ?? [] : []
-        let due = !scanning && (last?.pid != pid || now() - (last?.at ?? 0) >= ttl)
+        let cached = last?.pid == pid ? last : nil
+        let age = cached.map { now() - $0.at } ?? .infinity
+        let page = webPage
+        let samePage = page != nil && cached?.page == page
+        let due = !scanning && age >= ttl
         if due { scanning = true }
         lock.unlock()
         if due {
             let refresh: @Sendable () -> Void = { [self] in
                 let found = scan(pid)
+                let t = now()
+                // A newly clean page may still have pixels from before the
+                // refresh. Keep the missing fields for just this scan (Freefall #3608).
+                var prior: [CGRect] = []
+                if samePage, let cached, t - cached.at < pageTTL, !cached.rects.isEmpty, cached.rects != found.rects {
+                    let present = Set(found.rects.map { NSValue(rect: $0) })
+                    prior = cached.rects.filter { !present.contains(NSValue(rect: $0)) }
+                        .map { $0.insetBy(dx: -4, dy: -4) }
+                }
                 lock.lock()
-                last = (pid, now(), found.rects)
+                last = (pid, t, found.rects, page, prior)
                 scanning = false
                 let first = found.capped && cappedLogged.insert(pid).inserted
                 lock.unlock()
@@ -160,7 +173,10 @@ public final class SecureFieldMask: @unchecked Sendable {
             }
         }
         if let pageHold { return .hold(pageHold) }
-        out += known
+        if let cached {
+            out += cached.rects
+            if samePage, age < ttl { out += cached.prior }
+        }
         return .mask(out)
     }
 
