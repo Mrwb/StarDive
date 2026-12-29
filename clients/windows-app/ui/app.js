@@ -2335,8 +2335,8 @@ function observeIsland(pill){
 }
 
 function island(){
-  // WebView2 populates the installed voices asynchronously on first access.
-  localVoices();
+  // Only open-source builds can enable local read-aloud. WebView2 loads voices asynchronously.
+  if(!official)localVoices();
   if(window.ResizeObserver)observeIsland($("voiceSignal").parentElement);
   let busy=false, recording=null, generation=0, cancelledGeneration=-1;
   const caption=$("caption"), input=$("prompt");
