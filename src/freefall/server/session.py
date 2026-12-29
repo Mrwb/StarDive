@@ -626,6 +626,7 @@ class Session:
         self.control_question = None
         self.state = {}
         self.state_t = 0.0  # monotonic time of the last client.state
+        self.state_seq = 0  # monotonic counter of accepted client.state updates
         # When and after which command a line last moved keyboard focus
         # (SessionBrain); a focus report older than that does not count.
         self.focus_moved_t = 0.0
@@ -1775,6 +1776,7 @@ class Session:
                 self.state.pop("pointer", None)
                 self.state.update(d)
                 self.state_t = time.monotonic()
+                self.state_seq += 1
                 kept_pointer = self._pointer_on_shared_display(self.state.get("pointer"))
                 if kept_pointer is not None:
                     self.state["pointer"] = kept_pointer

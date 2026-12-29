@@ -10,6 +10,7 @@ from pathlib import Path
 import time
 import types
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock
 
 import httpx
@@ -226,7 +227,7 @@ def test_no_win32_ctypes_foreground_polling_and_wire_state_tracks_windows_open(m
                     sent_cmds.append(item["line"])
                     at = s.clock.now()
                     observed = (
-                        {"via": "windows-app", "open": "app", "opened_app": "Notepad"}
+                        {"via": "windows-app", "open": "app", "opened_app": parse_line(item["line"]).args["text"]}
                         if item["line"].startswith("open ")
                         else {"via": "hid-events"}
                     )
@@ -396,3 +397,360 @@ def test_canonical_client_error_codes_and_platform_aware_failure_messages():
         msg = _failure_reply_message(code, platform="windows")
         assert msg != fallback, f"{code} fell through to generic fallback"
         assert expected_substr in msg
+
+
+def test_deepseek_desktop_profile_preserves_explicit_stt_and_overrides(monkeypatch, tmp_path):
+    """[P1-1] FREEFALL_EXIT_WITH_APP=1 with DeepSeek must not clobber explicit --stt or --key-env."""
+    from freefall import cli, raixis_auth, server
+
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text('allowed_providers = ["deepseek:deepseek-flash"]\n', encoding="utf-8")
+    monkeypatch.setenv("FREEFALL_EXIT_WITH_APP", "1")
+    monkeypatch.setenv("STARDIVE_EDITION", "opensource")
+    monkeypatch.setenv("CUSTOM_DS_KEY", "synthetic-ds-key")
+    monkeypatch.setattr(cli, "exit_with_app", lambda: None)
+    monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: False)
+    started = AsyncMock()
+    monkeypatch.setattr(server, "serve", started)
+
+    rc = cli.main(
+        [
+            "serve",
+            "--port",
+            "0",
+            "--config",
+            str(cfg_path),
+            "--app-provider",
+            "deepseek:deepseek-flash",
+            "--stt",
+            "sensevoice:small",
+            "--key-env",
+            "deepseek=CUSTOM_DS_KEY",
+        ]
+    )
+    assert rc == 0
+    started.assert_awaited_once()
+    cfg = started.await_args.args[2]
+    assert cfg.provider == "deepseek:deepseek-flash"
+    assert cfg.stt == "sensevoice:small"
+    assert cfg.key_envs["deepseek"][0] == "CUSTOM_DS_KEY"
+    assert cfg.allowed_providers == ["deepseek:deepseek-flash"]
+
+
+def test_windows_open_rejects_stale_pre_open_bundle_and_latches_late_client_state(monkeypatch):
+    """[P1-2] Pre-open frontmost_bundle ('explorer.exe') must never be mistaken for post-open identity,
+    cold-start 'unknown' retries once, and late post-open client.state latches the opened executable."""
+    import brain_host
+
+    brain_host.as_brain_host(monkeypatch, "windows")
+
+    async def run():
+        holder: list[Session] = []
+        ax_replies = iter(["unknown", "foreground"])
+        sent_cmds: list[str] = []
+
+        class FakeWS:
+            request = None
+
+            async def send(self, raw: str) -> None:
+                msg = json.loads(raw)
+                s = holder[0]
+                if msg["type"] == "ax.query":
+                    await s.receive(
+                        json.dumps(
+                            {
+                                "type": "ax.result",
+                                "data": {"query_id": msg["data"]["query_id"], "open_state": next(ax_replies)},
+                            }
+                        )
+                    )
+                    return
+                if msg["type"] == "computer.commands":
+                    (item,) = msg["data"]["cmds"]
+                    sent_cmds.append(item["line"])
+                    at = s.clock.now()
+                    observed = (
+                        {"via": "windows-app", "open": "app", "opened_app": parse_line(item["line"]).args["text"]}
+                        if item["line"].startswith("open ")
+                        else {"via": "hid-events"}
+                    )
+                    # Realistic Windows order: send_results() arrives BEFORE post-open sync_state()!
+                    await s.receive(
+                        json.dumps(
+                            {
+                                "type": "computer.command.results",
+                                "data": {
+                                    "results": [{"cmd_id": item["cmd_id"], "ok": True, "at": at, "observed": observed}]
+                                },
+                            }
+                        )
+                    )
+                    seq = len(sent_cmds) + 1
+                    s.media(HEADER.pack(1, at + 0.05, seq) + _jpeg_bytes(color=(seq * 30, 80, 120)))
+                    await s.receive(
+                        json.dumps(
+                            {
+                                "type": "media.frame.meta",
+                                "data": {"seq": seq, "display": 1, "scale": 1.0, "captured": at + 0.04},
+                            }
+                        )
+                    )
+
+        s = Session(Config(stt="none", provider="fake", decider="local"), FakeWS())
+        holder.append(s)
+        s.local = False
+        s.platform = "windows"
+        s.owner = True
+        s.owner_proof = "a" * 64
+        s.mode = "drive"
+        s.modes = {"drive"}
+        s.capabilities.update({"live", "ax.query", "input.open_app", "input.local_confirm"})
+
+        class IdleAdapter:
+            async def close(self) -> None:
+                return None
+
+        agent = s.live = QwenDirectLiveAgent(s, RAIXIS_STARDIVE, adapter=IdleAdapter(), heartbeat_s=0.3)
+        try:
+            # Pre-open foreground is explorer.exe!
+            await s.receive(json.dumps({"type": "client.state", "data": {"frontmost_bundle": "explorer.exe"}}))
+            s.media(HEADER.pack(1, 0.1, 1) + _jpeg_bytes(color=(10, 20, 30)))
+            await s.receive(json.dumps({"type": "media.frame.meta", "data": {"seq": 1, "display": 1, "scale": 1.0}}))
+
+            rcpt1, status1 = await agent._dispatch_dsl(
+                parse_dsl_line("open Notepad"),
+                s.ring.newest(),
+                time.monotonic(),
+            )
+            assert (rcpt1, status1) == ("dispatched_check_new_frame", "observe")
+            assert agent._target_valid() is True
+
+            # Late post-open sync_state() arrives with notepad.exe -> latches notepad.exe!
+            await s.receive(json.dumps({"type": "client.state", "data": {"frontmost_bundle": "notepad.exe"}}))
+            assert agent._target_valid() is True
+
+            # User switches back to pre-open explorer.exe -> MUST NOT match!
+            await s.receive(json.dumps({"type": "client.state", "data": {"frontmost_bundle": "explorer.exe"}}))
+            assert agent._target_valid() is False
+            rcpt2, status2 = await agent._dispatch_dsl(
+                parse_dsl_line("click 500 500"),
+                s.ring.newest(),
+                time.monotonic(),
+            )
+            assert (rcpt2, status2) == ("target_not_frontmost", "observe")
+
+            # Without ax.query capability, stale pre-open explorer.exe must NEVER false-confirm open!
+            s.capabilities.discard("ax.query")
+            agent._opened = None
+            agent._opened_windows_wire = None
+            agent._replay_lock.reset()
+            rcpt3, status3 = await agent._dispatch_dsl(
+                parse_dsl_line("open Calculator"),
+                s.ring.newest(),
+                time.monotonic(),
+            )
+            assert (rcpt3, status3) == ("effect_unknown", "failed")
+        finally:
+            await agent.close()
+            await s.close()
+
+    asyncio.run(run())
+
+
+def test_no_opened_windows_fg_residue_and_windows_fast_lane_open_verifies_wire(monkeypatch):
+    """[P1-3] Zero _opened_windows_fg references remain, and Windows fast-lane open runs _verify_windows_open."""
+    import brain_host
+
+    brain_host.as_brain_host(monkeypatch, "windows")
+
+    for rel in ("src/freefall/live/qwen_direct.py", "src/freefall/live/seed_agent.py"):
+        assert "_opened_windows_fg" not in (ROOT / rel).read_text(encoding="utf-8")
+        assert "_opening_windows_fg" not in (ROOT / rel).read_text(encoding="utf-8")
+
+    async def run(open_state: str) -> tuple[bool, Any, str]:
+        holder: list[Session] = []
+
+        class FakeWS:
+            request = None
+
+            async def send(self, raw: str) -> None:
+                msg = json.loads(raw)
+                s = holder[0]
+                if msg["type"] == "ax.query":
+                    await s.receive(
+                        json.dumps(
+                            {
+                                "type": "ax.result",
+                                "data": {"query_id": msg["data"]["query_id"], "open_state": open_state},
+                            }
+                        )
+                    )
+                    return
+                if msg["type"] == "computer.commands":
+                    (item,) = msg["data"]["cmds"]
+                    at = s.clock.now()
+                    await s.receive(
+                        json.dumps(
+                            {
+                                "type": "computer.command.results",
+                                "data": {
+                                    "results": [
+                                        {
+                                            "cmd_id": item["cmd_id"],
+                                            "ok": True,
+                                            "at": at,
+                                            "observed": {
+                                                "via": "windows-app",
+                                                "open": "app",
+                                                "opened_app": "计算器",
+                                            },
+                                        }
+                                    ]
+                                },
+                            }
+                        )
+                    )
+                    if open_state == "foreground":
+                        await s.receive(json.dumps({"type": "client.state", "data": {"frontmost_bundle": "calc.exe"}}))
+
+        s = Session(Config(stt="none", provider="fake", decider="local"), FakeWS())
+        holder.append(s)
+        s.local = False
+        s.platform = "windows"
+        s.owner = True
+        s.owner_proof = "a" * 64
+        s.mode = "drive"
+        s.modes = {"drive"}
+        s.capabilities.update({"live", "ax.query", "input.open_app", "input.local_confirm"})
+
+        class IdleAdapter:
+            async def close(self) -> None:
+                return None
+
+        agent = s.live = QwenDirectLiveAgent(s, RAIXIS_STARDIVE, adapter=IdleAdapter(), heartbeat_s=0.2)
+        try:
+            await s.receive(json.dumps({"type": "client.state", "data": {"frontmost_bundle": "explorer.exe"}}))
+            s.media(HEADER.pack(1, 0.1, 1) + _jpeg_bytes(color=(10, 20, 30)))
+            await s.receive(json.dumps({"type": "media.frame.meta", "data": {"seq": 1, "display": 1, "scale": 1.0}}))
+
+            handled = await agent._try_local_fast_lane("打开计算器", text_input=True)
+            assert handled is True
+            opened = agent._opened
+            if open_state == "foreground":
+                assert agent._target_valid() is True
+                await s.receive(json.dumps({"type": "client.state", "data": {"frontmost_bundle": "explorer.exe"}}))
+                still_valid = agent._target_valid()
+            else:
+                still_valid = False
+            return still_valid, opened, agent.stats["last_error"]
+        finally:
+            await agent.close()
+            await s.close()
+
+    still_valid_ok, opened_ok, err_ok = asyncio.run(run("foreground"))
+    assert opened_ok == ("计算器", None)
+    assert err_ok == ""
+    assert still_valid_ok is False
+
+    _, opened_fail, err_fail = asyncio.run(run("background"))
+    assert opened_fail is None
+    assert err_fail == "effect_unknown"
+
+
+def test_seed_agent_windows_open_rejects_stale_pre_open_bundle_and_queries_ax(monkeypatch):
+    """[P1-4] SeedRealtimeAgent must not snapshot pre-open frontmost_bundle or accept arbitrary bundle."""
+    import brain_host
+    from freefall.live.seed_agent import SeedAction, SeedRealtimeAgent, SentView, current_action
+    from freefall.live.seed_view import SeedView
+    from freefall.types import Frame
+
+    brain_host.as_brain_host(monkeypatch, "windows")
+
+    async def run():
+        s = Session(Config(stt="none", provider="fake", decider="local"), AsyncMock())
+        s.local = False
+        s.platform = "windows"
+        s.owner = True
+        s.owner_proof = "a" * 64
+        s.mode = "drive"
+        s.modes = {"drive"}
+        s.capabilities.update({"input.open_app"})
+
+        class FakeBackend:
+            name = "seed-realtime:test"
+            max_fps = 1
+            response_id = "resp_1"
+            filtered_audio_packets = 0
+            observe = None
+            on_delivery = None
+
+            def require_user_turns(self) -> None:
+                return None
+
+            async def connect(self, instructions, tools) -> None:
+                return None
+
+            async def close(self) -> None:
+                return None
+
+            async def events(self):
+                await asyncio.Event().wait()
+                if False:
+                    yield
+
+        agent = s.live = SeedRealtimeAgent(
+            s, FakeBackend(), SimpleNamespace(ax_query=None, on_lookup=None), decider=SimpleNamespace()
+        )
+        await agent.start()
+
+        def fresh_action() -> SeedAction:
+            f = s.ring.push(
+                Frame(_jpeg_bytes(), 640, 400, s.clock.now(), meta={"display": 1, "scale": 1.0, "meta_received": True})
+            )
+            sv = SentView(SeedView.native_size(f), f, agent._scope(), None)
+            return SeedAction(agent=agent, sent=sv, reply="resp_1")
+
+        try:
+            # 1. Without ax.query, stale pre-open explorer.exe must NOT match!
+            await s.receive(json.dumps({"type": "client.state", "data": {"frontmost_bundle": "explorer.exe"}}))
+            s.cmd_id = "c_000000000001"
+            fresh_action().acknowledged(parse_line('open "Notepad"'), opened_app="Notepad")
+
+            tok = current_action.set(fresh_action())
+            try:
+                line_out, err = await agent._resolve_line("click 100 100")
+                assert (line_out, err) == (None, "app_not_in_front")
+            finally:
+                current_action.reset(tok)
+
+            # Post-open client.state arrives with a NEW executable ('notepad.exe' != 'explorer.exe') -> matches!
+            await s.receive(json.dumps({"type": "client.state", "data": {"frontmost_bundle": "notepad.exe"}}))
+            tok = current_action.set(fresh_action())
+            try:
+                line_out2, err2 = await agent._resolve_line("click 100 100")
+                assert err2 is None and line_out2 is not None
+            finally:
+                current_action.reset(tok)
+
+            # 2. With ax.query capability, _resolve_line queries open_cmd_id and rejects non-foreground!
+            s.capabilities.add("ax.query")
+            s.cmd_id = "c_000000000002"
+            fresh_action().acknowledged(parse_line('open "Calculator"'), opened_app="Calculator")
+            s.request = AsyncMock(return_value={"open_state": "background"})
+            tok = current_action.set(fresh_action())
+            try:
+                line_out3, err3 = await agent._resolve_line("click 100 100")
+                assert (line_out3, err3) == (None, "app_not_in_front")
+
+                # When ax.query confirms foreground (even after one 'unknown' cold-start probe), it succeeds!
+                s.request = AsyncMock(side_effect=[{"open_state": "unknown"}, {"open_state": "foreground"}])
+                line_out4, err4 = await agent._resolve_line("click 100 100")
+                assert err4 is None and line_out4 is not None
+                assert s.request.await_count == 2
+            finally:
+                current_action.reset(tok)
+        finally:
+            await agent.close()
+            await s.close()
+
+    asyncio.run(run())

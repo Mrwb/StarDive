@@ -10,7 +10,7 @@ from collections import deque
 from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from . import spoken_decision
 from .. import __version__, draw
@@ -207,6 +207,9 @@ class _ActionFeedback:
         return _UNCONFIRMED
 
 
+_UNSET = object()
+
+
 @dataclass
 class SeedAction:
     agent: SeedRealtimeAgent
@@ -290,20 +293,38 @@ class SeedAction:
         *,
         opened_app: str | None = None,
         opened_bundle: str | None = None,
+        open_cmd_id: str | None = None,
+        pre_state_t: float | None = None,
+        pre_state_seq: int | None = None,
+        pre_bundle: Any = _UNSET,
         text_target: str | None = None,
         posted_client_t: float | None = None,
     ) -> None:
         self.agent._last_posted_client_t = posted_client_t
         if cmd.verb == "open":
             # No input from the previous app, including calls already in the queue.
+            s = self.agent.s
+            resolved_t = float(getattr(s, "state_t", 0.0) or 0.0) if pre_state_t is None else pre_state_t
+            resolved_seq = int(getattr(s, "state_seq", 0) or 0) if pre_state_seq is None else pre_state_seq
+            if pre_bundle is _UNSET:
+                raw_pre = s.state.get("frontmost_bundle")
+                resolved_pre_bundle = raw_pre if isinstance(raw_pre, str) and raw_pre else None
+            else:
+                resolved_pre_bundle = pre_bundle if isinstance(pre_bundle, str) and pre_bundle else None
+            resolved_cmd_id = open_cmd_id or getattr(s, "sent_cmd_id", None) or getattr(s, "cmd_id", None)
             self.agent._forget()
             if self.agent._mode == "drive":
-                wire_bundle = opened_bundle
-                if wire_bundle is None and windows_desktop_open(self.agent.s):
-                    candidate = self.agent.s.state.get("frontmost_bundle")
-                    if isinstance(candidate, str) and candidate:
-                        wire_bundle = candidate
-                self.agent._opening = (opened_app or cmd.args["text"], wire_bundle)
+                self.agent._opening = (opened_app or cmd.args["text"], opened_bundle)
+                if windows_desktop_open(s):
+                    self.agent._opening_windows_wire = {
+                        "open_cmd_id": resolved_cmd_id
+                        if isinstance(resolved_cmd_id, str) and resolved_cmd_id
+                        else None,
+                        "pre_state_t": resolved_t,
+                        "pre_state_seq": resolved_seq,
+                        "pre_bundle": resolved_pre_bundle,
+                        "bundle": opened_bundle,
+                    }
             return
         if cmd.verb in {"click", "double"}:
             # An ACK says the click was dispatched, not where the caret landed.
@@ -452,6 +473,7 @@ class SeedRealtimeAgent(LiveAgent):
         self._history: deque[Frame] = deque(maxlen=24)
         self._duplicate_frames = 0
         self._opening: tuple[str, str | None] | None = None
+        self._opening_windows_wire: dict[str, Any] | None = None
         self._recent_tools: deque[dict] = deque(maxlen=24)
         self._click: Click | None = None
         self._last_posted_client_t: float | None = None
@@ -1116,6 +1138,7 @@ class SeedRealtimeAgent(LiveAgent):
         self._record("views_reset", count=len(self._views), had_click=self._click is not None)
         self._encoder = ViewEncoder()
         self._opening = None
+        self._opening_windows_wire = None
         self._click = None
         self.refs.clear()
         self._views.clear()
@@ -1738,6 +1761,76 @@ class SeedRealtimeAgent(LiveAgent):
             pass
         return None
 
+    async def _verify_windows_opening(self, app: str, w: dict[str, Any]) -> bool:
+        if getattr(self.s, "frames_held", None) is not None:
+            return False
+        pre_t = float(w.get("pre_state_t", 0.0))
+        pre_seq = int(w.get("pre_state_seq", 0))
+        pre_bundle = w.get("pre_bundle")
+        latched_bundle = w.get("bundle")
+        open_cmd_id = w.get("open_cmd_id")
+        expected_app = app.casefold().removesuffix(".app")
+
+        def _post_state_arrived() -> bool:
+            cur_t = float(getattr(self.s, "state_t", 0.0) or 0.0)
+            cur_seq = int(getattr(self.s, "state_seq", 0) or 0)
+            return cur_seq > pre_seq or cur_t > pre_t
+
+        if open_cmd_id and "ax.query" in getattr(self.s, "capabilities", ()):
+            confirmed = False
+            for attempt in range(2):
+                qid = "ax_" + uuid.uuid4().hex
+                try:
+                    reply = await self.s.request(qid, "ax.query", 0.8, query_id=qid, open_cmd_id=open_cmd_id)
+                except Exception:
+                    return False
+                state = (reply or {}).get("open_state")
+                if state == "foreground":
+                    confirmed = True
+                    break
+                if state in ("hidden", "minimized", "background", "unknown") and attempt == 0:
+                    await asyncio.sleep(0.05)
+                    continue
+                return False
+            if not confirmed:
+                return False
+            if not _post_state_arrived():
+                await asyncio.sleep(0)
+            if getattr(self.s, "frames_held", None) is not None:
+                return False
+            if _post_state_arrived():
+                cb_raw = self.s.state.get("frontmost_bundle")
+                ca_raw = self.s.state.get("frontmost_app")
+                cb = cb_raw if isinstance(cb_raw, str) and cb_raw else None
+                ca = ca_raw if isinstance(ca_raw, str) and ca_raw else None
+                if cb is None and ca is None:
+                    return False
+                if ca is not None and ca.casefold() != expected_app:
+                    return False
+                if isinstance(latched_bundle, str) and latched_bundle:
+                    if not cb or cb.casefold() != latched_bundle.casefold():
+                        return False
+                elif cb is not None:
+                    w["bundle"] = cb
+            return True
+
+        if not _post_state_arrived():
+            return False
+        cb_raw = self.s.state.get("frontmost_bundle")
+        ca_raw = self.s.state.get("frontmost_app")
+        cb = cb_raw if isinstance(cb_raw, str) and cb_raw else None
+        ca = ca_raw if isinstance(ca_raw, str) and ca_raw else None
+        if ca is not None:
+            return ca.casefold() == expected_app
+        if not cb:
+            return False
+        if isinstance(latched_bundle, str) and latched_bundle:
+            return cb.casefold() == latched_bundle.casefold()
+        if isinstance(pre_bundle, str) and pre_bundle and cb.casefold() == pre_bundle.casefold():
+            return False
+        w["bundle"] = cb
+        return True
+
     async def _resolve_line(self, line):
         # Checked under act_lock, including calls already queued at failure.
         if self._feedback.wait_for_user:
@@ -1760,15 +1853,18 @@ class SeedRealtimeAgent(LiveAgent):
         if self._opening is not None:
             app, bundle = self._opening
             front = self.s.state.get("frontmost_app")
-            if bundle:
+            if self._opening_windows_wire is not None and windows_desktop_open(self.s):
+                matched = await self._verify_windows_opening(app, self._opening_windows_wire)
+                if not action.valid():
+                    return None, "stale_view"
+            elif bundle:
                 matched = self.s.state.get("frontmost_bundle") == bundle
-            elif isinstance(front, str) and front:
-                matched = front.casefold() == app.casefold().removesuffix(".app")
             else:
-                matched = windows_desktop_open(self.s) and bool(self.s.state.get("frontmost_bundle"))
+                matched = isinstance(front, str) and front.casefold() == app.casefold().removesuffix(".app")
             if not matched:
                 return None, "app_not_in_front"
             self._opening = None
+            self._opening_windows_wire = None
         if isinstance(cmd, Command):
             if cmd.verb in _POINTER:
                 if action.pixel_target:

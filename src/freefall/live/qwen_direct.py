@@ -1245,7 +1245,7 @@ class QwenDirectLiveAgent:
         if resolved_scope is None and str(resolved_db) != ":memory:":
             resolved_scope = self._compute_scope_key(resolved_db)
         self._opened: tuple[str, str | None] | None = None
-        self._opened_windows_wire: tuple[str | None, str | None] | None = None
+        self._opened_windows_wire: dict[str, Any] | None = None
         self._custom_system_prompt = system_prompt
         self._memory_revoked = False
         self._closed = False
@@ -3184,6 +3184,10 @@ class QwenDirectLiveAgent:
         results: list[str] = []
         busy_rejected = False
         began_ai_cmds: list[Command] = []
+        pre_open_state_t = float(getattr(self.s, "state_t", 0.0) or 0.0)
+        pre_open_state_seq = int(getattr(self.s, "state_seq", 0) or 0)
+        raw_pre_bundle = self.s.state.get("frontmost_bundle")
+        pre_open_bundle = raw_pre_bundle if isinstance(raw_pre_bundle, str) and raw_pre_bundle else None
         for cmd in planned.commands:
             if self._begin_ai_pointer_move(cmd.verb, cmd.args, raw_frame):
                 began_ai_cmds.append(cmd)
@@ -3278,23 +3282,63 @@ class QwenDirectLiveAgent:
                 denied_msg = "操作未执行，请确认当前画面后再试。"
             await self._emit_action_failure(denied_msg, text_input=text_input)
         else:
-            self.stats["local_fast_lane_hits"] += 1
-            self.stats["local_fast_lane_ms"].append(round(planned.match_ms, 3))
-            self._unconfirmed = ""
-            # Record action in ContextManager so subsequent cloud turns remain coherent.
-            for line in planned.lines:
-                self.context.remember_action(line, "ok")
-            if intent.kind == "open" and step.opened and planned.commands:
-                name, bundle = step.opened
-                self._opened = (name or str(planned.commands[0].args.get("text", "")), bundle)
-                self._opened_windows_fg = None
-            if intent.kind in ("scroll", "repeat") and planned.commands:
-                c0 = planned.commands[0]
-                self._last_fast_lane_scroll = (
-                    time.monotonic(),
-                    int(c0.args.get("dx", 0)),
-                    int(c0.args.get("dy", 0)),
+            win_open_ok = True
+            win_wire_fg: dict[str, Any] | None = None
+            open_name = ""
+            open_bundle: str | None = None
+            if intent.kind == "open" and planned.commands:
+                if step.opened:
+                    raw_name, open_bundle = step.opened
+                    open_name = raw_name or str(planned.commands[0].args.get("text", ""))
+                else:
+                    open_name = str(planned.commands[0].args.get("text", ""))
+                if windows_desktop_open(self.s):
+                    if not step.opened or not step.open_cmd_id:
+                        win_open_ok = False
+                    else:
+                        self._opened = (open_name, open_bundle)
+                        self._opened_windows_wire = None
+                        open_obs_s = (
+                            max(self.heartbeat_s, _OPEN_APP_OBS_BUDGET_S)
+                            if self.heartbeat_s >= 1.0
+                            else self.heartbeat_s
+                        )
+                        win_open_ok, win_wire_fg, _ = await self._verify_windows_open(
+                            step.open_cmd_id,
+                            raw_frame,
+                            step.acknowledged_at,
+                            step.client_at,
+                            None,
+                            obs_budget_s=open_obs_s,
+                            pre_state_t=pre_open_state_t,
+                            pre_state_seq=pre_open_state_seq,
+                            pre_bundle=pre_open_bundle,
+                        )
+            if not win_open_ok:
+                self._opened = None
+                self._opened_windows_wire = None
+                self.stats["last_error"] = "effect_unknown"
+                await self._emit_action_failure(
+                    _failure_reply_message("effect_unknown", platform=live_platform(self.s)),
+                    text_input=text_input,
                 )
+            else:
+                self.stats["local_fast_lane_hits"] += 1
+                self.stats["local_fast_lane_ms"].append(round(planned.match_ms, 3))
+                self._unconfirmed = ""
+                # Record action in ContextManager so subsequent cloud turns remain coherent.
+                for line in planned.lines:
+                    self.context.remember_action(line, "ok")
+                if intent.kind == "open" and step.opened and planned.commands:
+                    self._opened = (open_name, open_bundle)
+                    self._opened_windows_wire = win_wire_fg
+                if intent.kind in ("scroll", "repeat") and planned.commands:
+                    c0 = planned.commands[0]
+                    self._last_fast_lane_scroll = (
+                        time.monotonic(),
+                        int(c0.args.get("dx", 0)),
+                        int(c0.args.get("dy", 0)),
+                    )
 
         # The task-only client treats Working -> Listening as its terminal
         # boundary. Deliver the outcome or question before handing it back.
@@ -3996,7 +4040,7 @@ class QwenDirectLiveAgent:
         if audio_pcm or text_input:
             self._pending_confirm = None
             self._opened = None
-            self._opened_windows_fg = None
+            self._opened_windows_wire = None
             reply_candidate = (user_note if text_input else local_transcript).strip()
             is_confirm_cont = bool(
                 pending_confirm_for_turn is not None
@@ -7016,19 +7060,36 @@ class QwenDirectLiveAgent:
             return True
         name, bundle = self._opened
         if self._opened_windows_wire is not None:
-            wire_bundle, wire_app = self._opened_windows_wire
-            cur_bundle = self.s.state.get("frontmost_bundle")
-            cur_app = self.s.state.get("frontmost_app")
-            if wire_bundle:
-                return cur_bundle == wire_bundle
-            if wire_app:
-                return isinstance(cur_app, str) and cur_app.casefold() == wire_app.casefold()
-            # Client confirmed foreground via ax.query before any client.state arrived:
-            # remain valid until a conflicting wire foreground report arrives.
-            if isinstance(cur_app, str) and cur_app:
-                return cur_app.casefold() == name.casefold()
-            if isinstance(cur_bundle, str) and cur_bundle and bundle:
-                return cur_bundle == bundle
+            if getattr(self.s, "frames_held", None) is not None:
+                return False
+            w = self._opened_windows_wire
+            wire_bundle = w.get("bundle")
+            wire_app = w.get("app")
+            cur_bundle_raw = self.s.state.get("frontmost_bundle")
+            cur_app_raw = self.s.state.get("frontmost_app")
+            cur_bundle = cur_bundle_raw if isinstance(cur_bundle_raw, str) and cur_bundle_raw else None
+            cur_app = cur_app_raw if isinstance(cur_app_raw, str) and cur_app_raw else None
+            if isinstance(wire_bundle, str) and wire_bundle:
+                return bool(cur_bundle and cur_bundle.casefold() == wire_bundle.casefold())
+            if isinstance(wire_app, str) and wire_app:
+                return bool(cur_app and cur_app.casefold() == wire_app.casefold())
+            cur_t = float(getattr(self.s, "state_t", 0.0) or 0.0)
+            cur_seq = int(getattr(self.s, "state_seq", 0) or 0)
+            if cur_seq <= int(w.get("confirm_state_seq", 0)) and cur_t <= float(w.get("confirm_state_t", 0.0)):
+                return True
+            # First post-confirm client.state arrived: latch the reported target identity.
+            if cur_app:
+                if cur_app.casefold() != name.casefold():
+                    return False
+                w["app"] = cur_app
+                if cur_bundle:
+                    w["bundle"] = cur_bundle
+                return True
+            if not cur_bundle:
+                return False
+            if bundle and cur_bundle.casefold() != bundle.casefold():
+                return False
+            w["bundle"] = cur_bundle
             return True
         if bundle:
             return self.s.state.get("frontmost_bundle") == bundle
@@ -7037,19 +7098,24 @@ class QwenDirectLiveAgent:
 
     async def _verify_windows_open(
         self,
-        open_cmd_id: str,
-        raw_frame: Frame,
-        acknowledged_at: float,
-        client_at: float | None,
-        changed: Frame | None,
+        open_cmd_id: str | None,
+        raw_frame: Frame | None = None,
+        acknowledged_at: float | None = None,
+        client_at: float | None = None,
+        changed: Frame | None = None,
         obs_budget_s: float | None = None,
-    ) -> tuple[bool, tuple[str | None, str | None] | None, Frame | None]:
+        *,
+        pre_state_t: float = 0.0,
+        pre_state_seq: int = 0,
+        pre_bundle: str | None = None,
+    ) -> tuple[bool, dict[str, Any] | None, Frame | None]:
         """Confirm Windows native `open` landed in front via session wire RPC/state only."""
+        ack_t = self.s.clock.now() if acknowledged_at is None else acknowledged_at
         budget = self.heartbeat_s if obs_budget_s is None else obs_budget_s
         confirmed_by_client = False
-        if "ax.query" in getattr(self.s, "capabilities", ()):
+        if open_cmd_id and "ax.query" in getattr(self.s, "capabilities", ()):
             for attempt in range(2):
-                remaining = max(0.0, acknowledged_at + budget - self.s.clock.now())
+                remaining = max(0.0, ack_t + budget - self.s.clock.now())
                 timeout = min(0.8, remaining)
                 if timeout <= 0:
                     return False, None, changed
@@ -7064,34 +7130,75 @@ class QwenDirectLiveAgent:
                 if state == "foreground":
                     confirmed_by_client = True
                     break
-                if state in ("hidden", "minimized", "background") and attempt == 0:
+                if state in ("hidden", "minimized", "background", "unknown") and attempt == 0:
                     await asyncio.sleep(min(0.05, remaining))
                     continue
                 return False, None, changed
-        wire_bundle_raw = self.s.state.get("frontmost_bundle")
-        wire_app_raw = self.s.state.get("frontmost_app")
-        wire_bundle = wire_bundle_raw if isinstance(wire_bundle_raw, str) and wire_bundle_raw else None
-        wire_app = wire_app_raw if isinstance(wire_app_raw, str) and wire_app_raw else None
-        if not confirmed_by_client:
-            expected_name, expected_bundle = self._opened or ("", None)
-            if expected_bundle:
-                if wire_bundle != expected_bundle:
-                    return False, None, changed
-            elif wire_app:
-                if wire_app.casefold() != expected_name.casefold():
-                    return False, None, changed
-            elif not wire_bundle:
+
+        def _post_state_arrived() -> bool:
+            cur_t = float(getattr(self.s, "state_t", 0.0) or 0.0)
+            cur_seq = int(getattr(self.s, "state_seq", 0) or 0)
+            return cur_seq > pre_state_seq or cur_t > pre_state_t
+
+        if confirmed_by_client and not _post_state_arrived():
+            # Yield once so any `client.state` queued immediately behind `send_results()` is ingested.
+            await asyncio.sleep(0)
+
+        if getattr(self.s, "frames_held", None) is not None:
+            return False, None, changed
+
+        post_arrived = _post_state_arrived()
+        wire_bundle: str | None = None
+        wire_app: str | None = None
+        if post_arrived:
+            wire_bundle_raw = self.s.state.get("frontmost_bundle")
+            wire_app_raw = self.s.state.get("frontmost_app")
+            wire_bundle = wire_bundle_raw if isinstance(wire_bundle_raw, str) and wire_bundle_raw else None
+            wire_app = wire_app_raw if isinstance(wire_app_raw, str) and wire_app_raw else None
+            if wire_bundle is None and wire_app is None:
                 return False, None, changed
-        if changed is None and confirmed_by_client:
+
+        if not confirmed_by_client:
+            if not post_arrived:
+                return False, None, changed
+            expected_name, expected_bundle = self._opened or ("", None)
+            app_ok = bool(wire_app and expected_name and wire_app.casefold() == expected_name.casefold())
+            bundle_ok = bool(
+                wire_bundle
+                and (
+                    (expected_bundle is not None and wire_bundle.casefold() == expected_bundle.casefold())
+                    or (
+                        expected_bundle is None
+                        and (pre_bundle is None or wire_bundle.casefold() != pre_bundle.casefold())
+                    )
+                )
+            )
+            if not (app_ok or bundle_ok):
+                return False, None, changed
+
+        if changed is None and confirmed_by_client and raw_frame is not None:
             latest = self.s.ring.newest()
             if (
                 latest is not None
                 and latest.seq > raw_frame.seq
-                and shows_after(latest, acknowledged_at, client_at)
+                and shows_after(latest, ack_t, client_at)
                 and (client_at is None or latest.meta.get("meta_received"))
             ):
                 changed = latest
-        return True, (wire_bundle, wire_app), changed
+
+        confirm_state_t = float(getattr(self.s, "state_t", 0.0) or 0.0)
+        confirm_state_seq = int(getattr(self.s, "state_seq", 0) or 0)
+        return (
+            True,
+            {
+                "bundle": wire_bundle,
+                "app": wire_app,
+                "confirm_state_t": confirm_state_t,
+                "confirm_state_seq": confirm_state_seq,
+                "pre_bundle": pre_bundle,
+            },
+            changed,
+        )
 
     def _has_large_screen_change(
         self,
@@ -7735,6 +7842,10 @@ class QwenDirectLiveAgent:
             verified_local_pixel_diff = False
             local_roi_mutated = False
             self._awaiting_action_effect = True
+            pre_open_state_t = float(getattr(self.s, "state_t", 0.0) or 0.0)
+            pre_open_state_seq = int(getattr(self.s, "state_seq", 0) or 0)
+            raw_pre_bundle = self.s.state.get("frontmost_bundle")
+            pre_open_bundle = raw_pre_bundle if isinstance(raw_pre_bundle, str) and raw_pre_bundle else None
             try:
                 began_ai = self._begin_ai_pointer_move(parsed.verb, parsed.args, raw_frame)
                 dispatch_t = self.s.clock.now()
@@ -7825,7 +7936,7 @@ class QwenDirectLiveAgent:
                         return "effect_unknown", "failed"
                     name, bundle = step.opened
                     self._opened = (name or parsed.args["text"], bundle)
-                    self._opened_windows_fg = None
+                    self._opened_windows_wire = None
 
                 def record_barrier() -> None:
                     if barrier is None:
@@ -8086,8 +8197,13 @@ class QwenDirectLiveAgent:
                         step.client_at,
                         changed,
                         obs_budget_s=open_obs_s,
+                        pre_state_t=pre_open_state_t,
+                        pre_state_seq=pre_open_state_seq,
+                        pre_bundle=pre_open_bundle,
                     )
                     if not ok:
+                        self._opened = None
+                        self._opened_windows_wire = None
                         return "effect_unknown", "failed"
                     self._opened_windows_wire = wire_fg
                     if changed is not None and self.heartbeat_s >= 1.0:
