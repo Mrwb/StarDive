@@ -33,7 +33,7 @@ param(
   [ValidatePattern('^[0-9a-fA-F]{64}$')] [string] $PythonSha256 = "9e35319bffedab8b36ad44d8f377cb4f1733bcec257a0b6d04d94f01486ddb38",
   # A full Python of the same major.minor that runs pip (CI: actions/setup-python).
   [string] $HostPython = "python",
-  [string] $Version = "0.0.26",
+  [string] $Version = "0.0.30",
   [string] $WixVersion = "5.0.2",
   [string] $CacheDir = "",
   [switch] $SkipMsi
@@ -190,7 +190,7 @@ $Locked = @("--require-hashes", "--only-binary", ":all:", "--index-url", "https:
 & $Pip @Common @Locked
 if ($LASTEXITCODE -ne 0) { throw "pip could not install the locked wheels into the build venv" }
 # The venv holds the same locked set: every dependency's own requirements are met.
-& $Pip -I -m pip check
+& $Pip -I -m pip check --no-cache-dir
 if ($LASTEXITCODE -ne 0) { throw "the locked wheels do not satisfy each other's requirements" }
 $Report = Join-Path $Out "pip-report.json"
 & $Pip @Common @Locked --target $SitePackages --report $Report

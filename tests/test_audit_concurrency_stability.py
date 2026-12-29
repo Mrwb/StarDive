@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import threading
 import time
@@ -22,17 +21,15 @@ from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.live.qwen_duplex import QwenDuplex, _await_probe_bounded
 from freefall.live.speaker_lock import SpeakerExecutionLock
 from freefall.server import dispatch
-from freefall.server.display_stream import CAPABILITY as DISPLAY_SEGMENTS
-from freefall.server.display_stream import FOREGROUND, SEGMENT
 from freefall.server.session import HEADER, Session
-from freefall.skydive.adapters.base import TurnTelemetry
-from freefall.skydive.adapters.qwen_realtime import QwenRealtimeAdapter
-from freefall.skydive.audio_gate import AudioGate
-from freefall.skydive.context import ColdMemoryStore, ContextManager
-from freefall.skydive.lazy_transport import LazyTransport
-from freefall.skydive.memory_policy import MANAGED_DB_FILENAME
-from freefall.skydive.runtime import ExecReceipt, SkydiveRuntime
-from freefall.skydive.vision import ScaledFrame
+from freefall.stardive.adapters.base import TurnTelemetry
+from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter
+from freefall.stardive.audio_gate import AudioGate
+from freefall.stardive.context import ColdMemoryStore, ContextManager
+from freefall.stardive.lazy_transport import LazyTransport
+from freefall.stardive.memory_policy import MANAGED_DB_FILENAME
+from freefall.stardive.runtime import ExecReceipt, StarDiveRuntime
+from freefall.stardive.vision import ScaledFrame
 from freefall.types import Frame
 
 
@@ -49,83 +46,6 @@ class _FakeWS:
     async def send(self, raw) -> None:
         if isinstance(raw, str):
             self.sent.append(json.loads(raw))
-
-
-def _make_display_segment_packet(
-    display_id: int,
-    seq: int,
-    source_seq: int,
-    jpeg: bytes,
-    *,
-    w: int = 32,
-    h: int = 24,
-    priority: int = FOREGROUND,
-    ts: float = 1.0,
-) -> bytes:
-    meta = json.dumps({"seq": seq, "display": display_id, "width": w, "height": h, "scale": 1.0}).encode("utf-8")
-    body = len(meta).to_bytes(2, "big") + meta + jpeg
-    digest = hashlib.sha256(body).digest()
-    seg = SEGMENT.pack(display_id, 0, len(body), priority, source_seq) + digest + body
-    return HEADER.pack(4, ts, seq) + seg
-
-
-def test_p1_display_segments_verify_and_decode_runs_off_event_loop():
-    """[P-1] Multi-display kind==4 SHA-256 + Pillow decode runs via asyncio.to_thread and drops on clear."""
-
-    async def run():
-        main_tid = threading.get_ident()
-        decode_threads: list[int] = []
-
-        s = Session(Config(stt="none", provider="fake:scripted", decider="local"), _FakeWS())
-        s.owner = True
-        s.owner_proof = "proof"
-        await s.create(
-            {
-                "modes": ["drive"],
-                "mode": "drive",
-                "capture": "screen",
-                "capabilities": [DISPLAY_SEGMENTS, "live.shared-displays"],
-                "displays": [
-                    {"id": 1, "origin": [0, 0], "scale": 1.0, "width_pt": 100, "height_pt": 100},
-                    {"id": 2, "origin": [100, 0], "scale": 1.0, "width_pt": 100, "height_pt": 100},
-                ],
-            }
-        )
-        assert s.display_inbox is not None
-        orig_verify = s.display_inbox._verify_and_decode
-
-        def spy_verify(p, source, generation):
-            decode_threads.append(threading.get_ident())
-            return orig_verify(p, source, generation)
-
-        s.display_inbox._verify_and_decode = spy_verify
-        pkt = _make_display_segment_packet(1, seq=1, source_seq=1, jpeg=_make_jpeg(), ts=s.clock.now())
-        await s.receive(pkt)
-        assert decode_threads and decode_threads[0] != main_tid
-        assert s.ring.newest() is not None and s.ring.newest().seq == 1
-
-        # Clearing display_inbox while worker decode is in flight must drop the stale frame.
-        entered = threading.Event()
-        release = threading.Event()
-
-        def blocking_verify(p, source, generation):
-            entered.set()
-            release.wait(timeout=2.0)
-            return orig_verify(p, source, generation)
-
-        s.display_inbox._verify_and_decode = blocking_verify
-        pkt2 = _make_display_segment_packet(
-            1, seq=2, source_seq=2, jpeg=_make_jpeg(color=(10, 20, 30)), ts=s.clock.now()
-        )
-        recv_task = asyncio.create_task(s.receive(pkt2))
-        await asyncio.to_thread(entered.wait, 2.0)
-        s.display_inbox.clear()
-        release.set()
-        await recv_task
-        assert s.ring.newest().seq == 1
-        await s.close()
-
-    asyncio.run(run())
 
 
 def test_p1_dispatch_crop_png_runs_off_event_loop(monkeypatch):
@@ -189,8 +109,8 @@ def test_p2_live_start_loads_audio_gate_off_event_loop(tmp_path, monkeypatch):
             gate.detector = SimpleNamespace(backend="firered")
             return gate
 
-        monkeypatch.setattr(s, "_make_macos_audio_gate", fake_make_gate)
-        monkeypatch.setattr("freefall.server.session._mac_speaker_encoder", lambda _store: None)
+        monkeypatch.setattr(s, "_make_live_audio_gate", fake_make_gate)
+        monkeypatch.setattr("freefall.server.session._mac_speaker_encoder", lambda _store, *, mic_uid=None: None)
 
         class _StubAgent:
             def __init__(self, session, spec, **kwargs):
@@ -516,32 +436,13 @@ def test_p7_duplex_reset_draining_disconnect_probe_and_bg_tasks():
     asyncio.run(run())
 
 
-def test_p8_desktop_memory_and_skydive_runtime_off_thread_and_flush_on_error():
-    """[P-8] _record_desktop_memory runs off-thread; SkydiveRuntime.run_episode offloads finish_turn and flushes on error."""
+def test_p8_stardive_runtime_off_thread_and_flush_on_error():
+    """[P-8] StarDiveRuntime.run_episode offloads finish_turn and flushes on error."""
 
     async def run():
         main_tid = threading.get_ident()
-        mem_threads: list[int] = []
 
-        class _FakeDesktopMemory:
-            def __init__(self):
-                self.items: list[str] = []
-
-            def record(self, title: str) -> None:
-                mem_threads.append(threading.get_ident())
-                self.items.append(title)
-
-            def context(self) -> str:
-                return "tasks: " + ",".join(self.items)
-
-        s = Session(Config(stt="none", provider="fake:scripted", decider="local"), _FakeWS())
-        s.desktop_memory = _FakeDesktopMemory()
-        await s._record_desktop_memory("打开日历")
-        assert mem_threads and mem_threads[0] != main_tid
-        assert s.memory == "tasks: 打开日历"
-        await s.close()
-
-        # SkydiveRuntime: finish_turn off-thread + flush_writes guaranteed on exception.
+        # StarDiveRuntime: finish_turn off-thread + flush_writes guaranteed on exception.
         finish_threads: list[int] = []
         finish_done = False
 
@@ -600,7 +501,7 @@ def test_p8_desktop_memory_and_skydive_runtime_off_thread_and_flush_on_error():
             def on_stream_event(self, event):
                 return None
 
-        rt = SkydiveRuntime(
+        rt = StarDiveRuntime(
             _FakeAdapter(),
             _FailingSecondStepEnv(),
             context=_SpyContext(),

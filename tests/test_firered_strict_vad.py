@@ -8,7 +8,7 @@ from freefall.audio import speaker_embedding as se
 from freefall.audio.silero import SileroDetector
 from freefall.config import Config
 from freefall.server.session import LiveStartError, Session
-from freefall.skydive.audio_gate import AudioGate
+from freefall.stardive.audio_gate import AudioGate
 
 
 class _FakeWS:
@@ -26,8 +26,8 @@ def test_firered_strict_no_degradation_forbids_silero_and_energy(tmp_path, monke
     only_silero = tmp_path / "only-silero"
     only_silero.mkdir()
     (only_silero / se.VAD).write_bytes(b"fake-silero")
-    monkeypatch.setenv("SKYDIVE_FIRERED_VAD_DIR", str(only_silero))
-    monkeypatch.setenv("SKYDIVE_SILERO_ONNX", str(only_silero / se.VAD))
+    monkeypatch.setenv("STARDIVE_FIRERED_VAD_DIR", str(only_silero))
+    monkeypatch.setenv("STARDIVE_SILERO_ONNX", str(only_silero / se.VAD))
     monkeypatch.setattr(se, "bundled_vad_dirs", lambda: [tmp_path / "no-bundled"])
     det = SileroDetector(require_firered=True)
     assert not det.available and det.backend == "unavailable" and "FireRed" in det.reason
@@ -46,17 +46,15 @@ def test_firered_strict_no_degradation_forbids_silero_and_energy(tmp_path, monke
         strict_gate.feed_packet(bytes(640), 0.02)
         strict_gate.feed_packet(bytes(640), 0.04)
 
-    # 4. Production Session._real_make_macos_audio_gate and _real_make_windows_audio_gate
-    # both fail closed with LiveStartError (zero degradation on both platforms).
+    # 4. Production Session._real_make_live_audio_gate fails closed with LiveStartError
+    # on both platforms (zero degradation).
     ws = _FakeWS()
     s = Session(Config(stt="none", provider="fake:scripted", decider="local", data_dir=str(tmp_path)), ws)
     s.owner = True
-    s.platform = "macos"
-    with pytest.raises(LiveStartError, match="FireRedVAD"):
-        s._real_make_macos_audio_gate(None)
-    s.platform = "windows"
-    with pytest.raises(LiveStartError, match="FireRedVAD"):
-        s._real_make_windows_audio_gate(None)
+    for plat in ("macos", "windows"):
+        s.platform = plat
+        with pytest.raises(LiveStartError, match="FireRedVAD"):
+            s._real_make_live_audio_gate(None)
 
 
 def test_bundled_vad_dirs_targets_models_firered_dir():
