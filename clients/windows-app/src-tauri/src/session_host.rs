@@ -4057,13 +4057,11 @@ fn execute_live(
                             let now = Instant::now();
                             if let Some(card) = &pending_confirm
                                 && now < card.deadline
-                                && (!card.wire_id.starts_with("local-")
-                                    || session.client.review_active(&card.wire_id))
+                                && (!card.wire_id.starts_with("local-") || session.client.review_active(&card.wire_id))
                                 && bridge.active.load(Ordering::Acquire)
-                                && let Some(approved) =
-                                    spoken_decision(tr, &card.wire_id, &card.summary, |seq, ok| {
-                                        bridge.take_decision_audio(seq, ok)
-                                    })
+                                && let Some(approved) = spoken_decision(tr, &card.wire_id, &card.summary, |seq, ok| {
+                                    bridge.take_decision_audio(seq, ok)
+                                })
                             {
                                 // Discard pre-settle approvals immediately (never buffer across ticks).
                                 if !approved || card.is_allow_ready(now) {
@@ -4135,11 +4133,8 @@ fn execute_live(
                                 report(crate::funnel::Stage::Command);
                             }
                             if act.interrupted == Some(true) && act.cancel_actions != Some(false) {
-                                let _ = app.emit_to(
-                                    "island",
-                                    "live",
-                                    json!({"stream": stream_id, "kind": "interrupted"}),
-                                );
+                                let _ =
+                                    app.emit_to("island", "live", json!({"stream": stream_id, "kind": "interrupted"}));
                             } else if act.who.as_deref() == Some("user") && act.manual_input != Some(true) {
                                 let _ = app.emit_to(
                                     "island",
@@ -7267,14 +7262,10 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
 
         // Interruptible backoff cancels immediately when stop triggers mid-sleep.
         let mut polls = 0usize;
-        let finished = sleep_for_live_reconnect(
-            Duration::from_millis(800),
-            Duration::from_millis(10),
-            || {
-                polls += 1;
-                polls >= 2
-            },
-        );
+        let finished = sleep_for_live_reconnect(Duration::from_millis(800), Duration::from_millis(10), || {
+            polls += 1;
+            polls >= 2
+        });
         assert!(!finished);
         assert_eq!(polls, 2);
         let slept = sleep_for_live_reconnect(Duration::from_millis(20), Duration::from_millis(10), || false);
