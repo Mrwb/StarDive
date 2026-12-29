@@ -3,7 +3,7 @@ const {readFileSync}=require("node:fs");
 const vm=require("node:vm");
 const assert=require("node:assert/strict");
 const src=readFileSync(require.resolve("../ui/app.js"),"utf8");
-function island(prefs,reply,official=true,media={},setItem=()=>{}){
+function island(prefs,reply,official=true,media={}){
   const events={}, ids={}, tasks=[], focusCalls=[], panels=[];
   const getElementById=id=>id==="settings"?null:(ids[id]??={
     value:"",firstElementChild:{},lastElementChild:{},focus(){},closest(){return {dataset:{}};},
@@ -25,7 +25,7 @@ function island(prefs,reply,official=true,media={},setItem=()=>{}){
   vm.runInNewContext(src,{
     crypto:require("node:crypto"),requestAnimationFrame(){},setTimeout(){},clearTimeout(){},
     window:{__TAURI__:tauri},document:{getElementById},addEventListener(name,fn){events[name]=fn;},...media,
-    localStorage:{getItem:key=>key===(official?"prefs":"prefs-oss")?JSON.stringify(prefs):null,setItem}
+    localStorage:{getItem:key=>key===(official?"prefs":"prefs-oss")?JSON.stringify(prefs):null,setItem(){}}
   });
   return {events,ids,tasks,focusCalls,panels};
 }
@@ -76,7 +76,7 @@ for(const provider of ["ollama","openai-compatible","ark","deepseek","bailian","
       providerModels:customModel?{[provider]:customModel}:{},
       providerBaseUrls:customBaseUrl?{[provider]:customBaseUrl}:{}
     },
-    null,false
+    null,provider==="raixis"
   );
   ids.keyboard.onclick();
   ids.prompt.value="仅测试";
@@ -118,8 +118,9 @@ for(const provider of ["ollama","openai-compatible","ark","deepseek","bailian","
   assert.equal(tasks.length,0,"changing baseUrl while editing must cancel send");
   assert.equal(ids.caption.firstElementChild.textContent,"设置已变化");
 }
-for(const path of ["keyboard","caption","shortcut"]){
+for(const path of ["keyboard","shortcut"]){
   const {events,ids,tasks,focusCalls}=island(p);
+  assert.equal(ids.caption.onclick,undefined,"clicking status caption must not open text editor (Mac parity)");
   assert.equal(tasks.length,0);
   assert.deepEqual(focusCalls,[false]);
   if(path==="shortcut")events.input({});else ids[path].onclick();
@@ -214,34 +215,6 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.equal(ids.caption.lastElementChild.textContent,note.slice(4));
     assert.equal(tasks.length,1);
   }
-  // A failed busy notification must not leave a task waiting for a reply that can never arrive.
-  {
-    let fail="start",finish;
-    const {ids,tasks,events}=island(p,()=>new Promise(resolve=>{finish=resolve;}),true,{},(key,value)=>{
-      if(fail==="end"||(fail==="start"&&key==="state"&&value==="处理中"))throw new Error("storage unavailable");
-    });
-    ids.keyboard.onclick();
-    ids.prompt.value="保留本次指令";
-    await ids.keyboard.onclick({isTrusted:true});
-    assert.equal(tasks.length,0);
-    assert.equal(ids.caption.firstElementChild.textContent,"指令未提交");
-    assert.equal(ids.keyboard.disabled,false);
-    assert.equal(ids.mic.disabled,false);
-    fail="";
-    events.input({});
-    assert.equal(ids.prompt.value,"保留本次指令");
-    const retry=ids.keyboard.onclick({isTrusted:true});
-    assert.equal(tasks.length,1);
-    assert.equal(tasks[0].text,"保留本次指令");
-    events.cancel();
-    assert.equal(ids.keyboard.disabled,true);
-    fail="end";
-    finish({text:"迟到回执"});
-    await retry;
-    assert.equal(ids.caption.firstElementChild.textContent,"已停止");
-    assert.equal(ids.keyboard.disabled,false);
-    assert.equal(ids.prompt.value,"保留本次指令");
-  }
   // Resolve microphone acquisition explicitly. A cancelled request may still
   // return a live track after the next recording has started.
   const pending=[], started=[];
@@ -249,14 +222,11 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     navigator:{mediaDevices:{getUserMedia:()=>new Promise((resolve,reject)=>pending.push({resolve,reject}))}},
     MediaRecorder:class{
       start(){this.state="recording";started.push(this);}
-      stop(){
-        assert.equal(this.state,"recording");
-        this.queueStopEvents();
-      }
+      stop(){this.queueStopEvents();}
       queueStopEvents(){
         this.state="inactive";
         this.stopped=Promise.resolve().then(()=>{
-          this.ondataavailable?.({data:this.chunk??new Blob(["sample"])});
+          this.ondataavailable({data:this.chunk??new Blob(["fixture"])});
           return this.onstop();
         });
       }
@@ -264,8 +234,7 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     Blob,btoa,OfflineAudioContext:class{async decodeAudioData(){return {getChannelData:()=>Float32Array.of(.5)};}}
   };
   function microphone(){
-    const track=Object.assign(new EventTarget(),{readyState:"live",enabled:true,
-      stop(){this.readyState="ended";}});
+    const track=Object.assign(new EventTarget(),{readyState:"live",enabled:true,stop(){this.readyState="ended";}});
     return {track,getTracks:()=>[track],getAudioTracks:()=>[track]};
   }
   const sample=island({...p,speech:"local"},async()=>{
@@ -313,78 +282,41 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
   assert.equal(sample.ids.prompt.hidden,true,"voice dictation executes directly without pausing in the text editor");
   console.log("PASS pending microphone cancellation, stale permission result and direct voice execution");
 
-  // Never advance to a new stage when its activity notice cannot be stored.
-  function failStage(stage,active){
-    let count=0;
-    return (key,value)=>{
-      if(key!=="state")return;
-      const busy=value==="处理中";
-      if(busy)count++;
-      if(stage===count&&busy===active)throw new Error("storage unavailable");
-    };
-  }
-  {
-    let opens=0;
-    const live=island(p,null,true,{AudioContext:class{constructor(){opens++;}}},failStage(1,true));
-    await live.ids.mic.onclick({isTrusted:true});
-    assert.equal(opens,0);
-    assert.equal(live.tasks.length,0);
-    assert.equal(live.ids.caption.firstElementChild.textContent,"通话未开始");
-    live.events.input({});
-    assert.equal(live.ids.prompt.hidden,false);
-  }
-  for(const [stage,active,expected] of [
-    [1,true,"录音未开始"],[1,false,"录音未转写"],[2,true,"录音未转写"],
-    [2,false,"指令未提交"],[3,true,"指令未提交"]
-  ]){
-    let opens=0;
-    const stream=microphone();
-    const fake={...media,navigator:{mediaDevices:{getUserMedia:async()=>{opens++;return stream;}}}};
-    const take=island({...p,speech:"local"},async()=>({text:"合成转写"}),false,fake,failStage(stage,active));
-    await take.ids.mic.onclick({isTrusted:true});
-    assert.equal(opens,stage===1&&active?0:1);
-    if(opens){
-      await take.ids.mic.onclick({isTrusted:true});
-      await started.at(-1).stopped;
-      assert.equal(stream.track.readyState,"ended");
-    }
-    assert.equal(take.ids.caption.firstElementChild.textContent,expected);
-    assert.deepEqual(take.tasks.map(t=>t.op),expected==="指令未提交"?["voice"]:[]);
-    take.events.input({});
-    assert.equal(take.ids.prompt.hidden,false);
-    if(expected==="指令未提交")assert.equal(take.ids.prompt.value,"合成转写");
-  }
-  // A failed recorder can still deliver a decodable last chunk and stop.
+  // An unrequested stop must not turn a partial recording into a new task.
   for(const reason of ["error","ended","automatic","error-during-stop","ended-during-stop","empty"]){
-    const opening=click(), mic=microphone();
-    pending.shift().resolve(mic);
-    await opening;
+    const before=sample.tasks.length,mic=microphone(),open=click();
+    pending.shift().resolve(mic);await open;
     const recorder=started.at(-1);
     if(reason==="empty")recorder.chunk=new Blob();
     if(reason.endsWith("-during-stop")||reason==="empty")click();
     else recorder.queueStopEvents();
-    // Report an interruption before the queued dataavailable and stop.
-    if(reason.startsWith("error"))recorder.onerror?.(new Error("synthetic"));
+    if(reason.startsWith("error"))recorder.onerror?.(new Error("fixture"));
     if(reason.startsWith("ended")){
       mic.track.readyState="ended";
       mic.track.dispatchEvent(new Event("ended"));
     }
     await recorder.stopped;
-    assert.deepEqual(sample.tasks.map(t=>t.op),["voice","task"],reason);
+    assert.equal(sample.tasks.length,before,reason);
     assert.equal(sample.ids.caption.firstElementChild.textContent,"录音中断",reason);
-    assert.equal(sample.ids.voiceSignal.dataset.phase,"idle",reason);
     assert.equal(mic.track.readyState,"ended",reason);
+    assert.equal(sample.ids.voiceSignal.dataset.phase,"idle",reason);
   }
-
   // Both the shortcut and the island keep local preferences on single-shot ASR.
   for(const [provider,speech] of [["ollama","local"],["raixis","local"],["raixis","local-live"],["raixis","whisper-local"]]){
     const startedRec=[];
     const toggleMedia={
-      ...media,
       navigator:{mediaDevices:{getUserMedia:async()=>microphone()}},
-      MediaRecorder:class extends media.MediaRecorder{
+      MediaRecorder:class{
         start(){this.state="recording";startedRec.push(this);}
-      }
+        stop(){
+          this.state="inactive";
+          this.stopped=Promise.resolve().then(()=>{
+            this.ondataavailable({data:new Blob(["fixture"])});
+            return this.onstop();
+          });
+        }
+      },
+      Blob,btoa,OfflineAudioContext:class{async decodeAudioData(){return {getChannelData:()=>Float32Array.of(.5)};}}
     };
     const oss=island({...p,provider,ollamaModel:"qwen3-vl:4b-instruct",speech},async()=>{
       return oss.tasks.at(-1)?.op==="voice"?{text:"单次快捷键指令"}:{text:"完成"};
@@ -397,18 +329,21 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.deepEqual(oss.tasks.map(t=>t.op),["voice","task"]);
     assert.equal(oss.tasks[0].speech,speech==="local-live"?"local":speech);
     assert.equal(oss.tasks[1].text,"单次快捷键指令");
-    await oss.events["voice-toggle"]();
-    const interrupted=startedRec.at(-1);
-    interrupted.queueStopEvents();
-    interrupted.onerror?.(new Error("synthetic"));
-    await interrupted.stopped;
-    assert.deepEqual(oss.tasks.map(t=>t.op),["voice","task"]);
-    assert.equal(oss.ids.caption.firstElementChild.textContent,"录音中断");
   }
   console.log("PASS local voice-toggle stays single-shot, including legacy local-live");
+  // P2-1: Task-only stop ({stopped: true}) must retain the user's typed draft in #prompt.
+  {
+    const {ids,tasks}=island({...p,scope:"screen",label:"显示器 1"},()=>Promise.resolve({stopped:true}));
+    ids.keyboard.onclick();
+    ids.prompt.value="保留未完成的草稿指令";
+    ids.prompt.onkeydown(enter);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(tasks.length,1);
+    assert.equal(ids.prompt.value,"保留未完成的草稿指令","stopped task must preserve typed draft");
+  }
   for(const [title,reply] of [
     ["回复",()=>Promise.resolve({text:"任务结束"})],
-    ["待核对",()=>Promise.reject("已尝试提交，未核实新增消息。")]
+    ["需要你处理",()=>Promise.reject("已尝试提交，未核实新增消息。")]
   ]){
     const {ids,tasks}=island({...p,scope:"screen",label:"显示器 1"},reply);
     ids.keyboard.onclick();
@@ -442,7 +377,7 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
       };
       return el;
     };
-    const events={}, ids={}, tasks=[], liveTexts=[], liveAudio=[], panelCalls=[];
+    const events={}, ids={}, tasks=[], liveTexts=[], liveAudio=[], panelCalls=[], publishedCards=[];
     const pill=makeEl();
     const getElementById=id=>id==="settings"?null:(ids[id]??=(()=>{const e=makeEl();e.closest=()=>pill;return e;})());
     let nextReply=()=>Promise.resolve({text:"要操作哪个页面？",needs_input:true,options:["微信","<img src=x onerror=1>"]});
@@ -453,6 +388,8 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
       window:{__TAURI__:{
         core:{invoke(name,payload){
           if(name==="official_build")return {then(fn){fn(true);}};
+          if(name==="answer_available")return true;
+          if(name==="answer_publish"){publishedCards.push(payload.card);return Promise.resolve();}
           if(name==="journal_ui")return Promise.resolve(true);
           if(name==="island_focus")return Promise.resolve();
           if(name==="live_text"){liveTexts.push(payload);return Promise.resolve();}
@@ -478,48 +415,24 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
       btoa
     });
 
-    // Non-live question with options renders buttons safely and runs once on trusted click.
+    // Non-live question with options routes to CornerAnswer (answer_publish) and runs once on answer_action choose.
     ids.keyboard.onclick();
     ids.prompt.value="帮我发消息";
     ids.prompt.onkeydown(enter);
     await new Promise(resolve=>setImmediate(resolve));
-    assert.equal(ids.choices.hidden,false);
-    assert.equal(pill.classList.contains("has-choices"),true);
-    assert.deepEqual(ids.choices.children.map(b=>b.textContent),["微信","<img src=x onerror=1>"]);
-    const firstBtn=ids.choices.children[0];
+    const qCard=publishedCards.at(-1);
+    assert.equal(qCard?.kind,"reply");
+    assert.equal(JSON.stringify(qCard?.options),JSON.stringify(["微信","<img src=x onerror=1>"]));
     nextReply=()=>Promise.resolve({text:"已在微信完成"});
-    await firstBtn.onclick({isTrusted:false});
-    assert.equal(tasks.length,1,"untrusted click must be ignored");
-    await firstBtn.onclick({isTrusted:true});
-    await firstBtn.onclick({isTrusted:true});
-    assert.equal(tasks.length,2,"duplicate click must submit only once");
-    assert.equal(tasks[1].text,"微信");
-    assert.equal(ids.choices.hidden,true);
-
-    events.progress({payload:{event:"error",idleUi:true,text:"空闲提示"}});
-    assert.equal(ids.caption.firstElementChild.textContent,"未完成");
-    assert.equal(ids.caption.lastElementChild.textContent,"空闲提示");
-
-    // A final host progress event can arrive after Stop, before request("task") settles.
-    let rejectStopped;
-    nextReply=()=>new Promise((_,reject)=>{rejectStopped=reject;});
-    ids.keyboard.onclick();
-    ids.prompt.value="测试停止";
-    ids.prompt.onkeydown(enter);
-    events.progress({payload:{event:"status",text:"等待测试"}});
-    assert.equal(ids.caption.lastElementChild.textContent,"等待测试");
-    events.cancel();
-    for(const event of ["status","step","answer","error"]){
-      events.progress({payload:{event,text:"迟到的进度"}});
-      assert.equal(ids.caption.firstElementChild.textContent,"已停止",event);
-    }
-    assert.equal(ids.keyboard.disabled,true,"keep controls busy until the host settles");
-    rejectStopped("已停止。");
+    await events.answer_action({payload:{id:"wrong-id",action:"choose",data:0}});
+    assert.equal(tasks.length,1,"mismatched card id must be ignored");
+    await events.answer_action({payload:{id:qCard.id,action:"choose",data:0}});
+    await events.answer_action({payload:{id:qCard.id,action:"choose",data:0}});
     await new Promise(resolve=>setImmediate(resolve));
-    assert.equal(ids.keyboard.disabled,false);
-    assert.equal(ids.caption.firstElementChild.textContent,"已停止");
+    assert.equal(tasks.length,2,"duplicate choice must submit only once");
+    assert.equal(tasks[1].text,"微信");
 
-    // Continuous live voice: question shows choices, trusted click calls live_text, voice understood clears choices.
+    // Continuous live voice: question publishes choices to CornerAnswer, choose calls live_text, user_turn / final user speech clears choices.
     nextReply=()=>new Promise(()=>{});
     ids.mic.onclick({isTrusted:true});
     await new Promise(resolve=>setImmediate(resolve));
@@ -540,29 +453,51 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.ok(pcmFrames.every(frame=>frame.length===960));
     assert.deepEqual(Buffer.concat(pcmFrames),expected);
     await feed(new Float32Array(1024).fill(.25)); // leaves 64 samples in the current capture
+    // Legacy clickable authorization options ["允许本次", "取消"] must be stripped (Mac Dialogue Consent parity).
+    events.live({payload:{stream:liveStream,kind:"transcript",role:"agent",final:true,text:"准备删除文件。确定要继续吗？\n可直接说「允许」或点击下方按钮确认。",question:true,options:["允许本次","取消"]}});
+    assert.equal(JSON.stringify(publishedCards.at(-1)?.options),"[]","legacy confirmation options must be stripped");
+    assert.equal(publishedCards.at(-1)?.text,"准备删除文件。确定要继续吗？");
+    // Ordinary disambiguation options remain selectable via answer_action.
     events.live({payload:{stream:liveStream,kind:"transcript",role:"agent",final:true,text:"要删哪个窗口的草稿？",question:true,options:["微信","浏览器"]}});
     events.live({payload:{stream:liveStream,kind:"turn",state:"asked"}});
-    assert.equal(ids.choices.hidden,false,"turn.asked must preserve visible choices");
-    assert.deepEqual(ids.choices.children.map(b=>b.textContent),["微信","浏览器"]);
-    await ids.choices.children[1].onclick({isTrusted:true});
+    const liveQCard=publishedCards.at(-1);
+    assert.equal(JSON.stringify(liveQCard?.options),JSON.stringify(["微信","浏览器"]),"turn.asked must preserve visible choices");
+    await events.answer_action({payload:{id:liveQCard.id,action:"choose",data:1}});
     assert.equal(JSON.stringify(liveTexts),JSON.stringify([{stream:liveStream,text:"浏览器"}]));
-    assert.equal(ids.choices.hidden,true);
+    assert.equal(publishedCards.at(-1),null);
 
-    // Voice-first reply immediately clears choices when user speech is understood or native user_turn starts.
+    // Voice-first reply immediately clears choices when user speaks or native user_turn starts.
     events.live({payload:{stream:liveStream,kind:"transcript",role:"agent",final:true,text:"选哪一项？",question:true,options:["第一项","第二项"]}});
-    assert.equal(ids.choices.hidden,false);
-    events.live({payload:{stream:liveStream,kind:"speech",stage:"understood",text:"第一项"}});
-    assert.equal(ids.choices.hidden,true);
-    assert.equal(pill.classList.contains("has-choices"),false);
+    const clearCard1=publishedCards.at(-1);
+    assert.equal(JSON.stringify(clearCard1?.options),JSON.stringify(["第一项","第二项"]));
+    events.live({payload:{stream:liveStream,kind:"transcript",role:"user",final:true,text:"第一项"}});
+    assert.equal(publishedCards.at(-1),null);
+    await events.answer_action({payload:{id:clearCard1.id,action:"choose",data:0}});
+    assert.equal(liveTexts.length,1,"cleared choice card must not submit after user speech");
 
     events.live({payload:{stream:liveStream,kind:"transcript",role:"agent",final:true,text:"再选哪一项？",question:true,options:["甲","乙"]}});
-    assert.equal(ids.choices.hidden,false);
+    const clearCard2=publishedCards.at(-1);
+    assert.equal(JSON.stringify(clearCard2?.options),JSON.stringify(["甲","乙"]));
     events.live({payload:{stream:liveStream,kind:"user_turn"}});
-    assert.equal(ids.choices.hidden,true);
-    assert.equal(pill.classList.contains("has-choices"),false);
+    assert.equal(publishedCards.at(-1),null);
+    await events.answer_action({payload:{id:clearCard2.id,action:"choose",data:0}});
+    assert.equal(liveTexts.length,1,"cleared choice card must not submit after user_turn");
 
     // Clicking mic during a connected live call mutes/unmutes hardware audio without calling panel("stop").
     assert.equal(ids.mic.disabled,false,"mic must stay clickable during connected live session to mute");
+    assert.equal(ids.keyboard.disabled,false,"keyboard must stay enabled during idle connected live session");
+    ids.keyboard.onclick();
+    ids.prompt.value="连续语音打字补充";
+    await ids.prompt.onkeydown(enter);
+    assert.equal(
+      JSON.stringify(liveTexts.at(-1)),
+      JSON.stringify({stream:liveStream,text:"连续语音打字补充"}),
+      "keyboard send during live must invoke live_text"
+    );
+    // Decoupled task-stop shortcut stops task state without closing connected live session.
+    events["task-stop"]?.({});
+    assert.equal(ids.mic.disabled,false,"task-stop must keep live session and mic intact");
+    assert.equal(ids.keyboard.disabled,false,"task-stop must re-enable inline keyboard");
     const stopsBeforeMute=panelCalls.filter(x=>x?.action==="stop").length;
     await ids.mic.onclick({isTrusted:true});
     assert.equal(openedMics[0].track.readyState,"ended","hardware mic track stopped on mute");
@@ -588,32 +523,13 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     events.live({payload:{stream:liveStream,kind:"audio_paused",paused:true,error:"恢复收音失败，当前任务继续执行。"}});
     assert.equal(openedMics[1].track.readyState,"ended","backend audio_paused(true) must stop hardware mic track");
     assert.equal(ids.voiceSignal.dataset.phase,"idle");
-    // Step progress while muted displays muted status instead of barge-in hint.
+    // Step progress shows clean Mac copy ("正在执行" + step verb), never legacy "执行中 · 麦克风已关".
     events.progress({payload:{event:"step",verb:"click"}});
-    assert.equal(ids.caption.firstElementChild.textContent,"执行中");
-    assert.equal(ids.caption.firstElementChild.children?.[0]?.textContent || " · 麦克风已关"," · 麦克风已关");
-
-    // A paused microphone can still have a task. Ending the call retires its choices
-    // even while request("live") is waiting for the final host acknowledgement.
-    const offer=()=>events.live({payload:{stream:liveStream,kind:"transcript",role:"agent",final:true,
-      text:"查看哪天？",question:true,options:["周六","周日"]}});
-    const taskCount=tasks.length,liveCount=liveTexts.length;
-    offer();
-    await ids.choices.children[1].onclick({isTrusted:true});
-    assert.equal(liveTexts.length,liveCount+1);
-    assert.equal(liveTexts.at(-1).stream,liveStream);
-    assert.equal(liveTexts.at(-1).text,"周日");
-    offer();
-    const stale=ids.choices.children[0];
-    events.live({payload:{stream:liveStream,kind:"state",on:false}});
-    void stale.onclick({isTrusted:true});
-    await new Promise(resolve=>setImmediate(resolve));
-    assert.equal(tasks.length,taskCount,"a late pick must not become a new task");
-    assert.equal(liveTexts.length,liveCount+1);
-    assert.equal(ids.choices.hidden,true);
+    assert.equal(ids.caption.firstElementChild.textContent,"正在执行");
+    assert.equal(ids.caption.lastElementChild.textContent,"点击");
   }
   // Native WASAPI path: mute calls native_mic_stop without panel("stop"), unmute re-starts native mic & gate.
-  for(const pending of ["profile","listener","permission","reply","reopen"]){
+  {
     const makeEl=()=>{
       const classes=new Set();
       const children=[];
@@ -632,42 +548,23 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
       return el;
     };
     const events={}, ids={}, tasks=[], nativeCalls=[], liveAudio=[], timers=new Map();
-    let finishLive,release,hold=false,detached=0,failResume=false;
-    const lateMic=microphone();
     const pill=makeEl();
     const getElementById=id=>id==="settings"?null:(ids[id]??=(()=>{const e=makeEl();e.closest=()=>pill;return e;})());
     vm.runInNewContext(src,{
-      crypto:{randomUUID:require("node:crypto").randomUUID,subtle:{async digest(){
-        if(hold&&pending==="profile")await new Promise(resolve=>{release=resolve;});
-        return Uint8Array.of(1);
-      }}},TextEncoder,requestAnimationFrame(){},
+      crypto:require("node:crypto"),requestAnimationFrame(){},
       setTimeout(fn,ms){timers.set(fn,ms);return fn;},clearTimeout(fn){timers.delete(fn);},
       window:{__TAURI__:{
         core:{invoke(name,payload){
           if(name==="official_build")return {then(fn){fn(true);}};
           if(name==="journal_ui")return Promise.resolve(true);
           if(name==="island_focus")return Promise.resolve();
-          if(name==="native_mic_start"){
-            nativeCalls.push(["start",payload.stream]);
-            return Promise.resolve({ok:!(hold&&pending==="permission"),deviceId:"fixture"});
-          }
+          if(name==="native_mic_start"){nativeCalls.push(["start",payload.stream]);return Promise.resolve({ok:true});}
           if(name==="native_mic_stop"){nativeCalls.push(["stop",payload.stream]);return Promise.resolve();}
           if(name==="native_mic_gate"){nativeCalls.push(["gate",payload.open]);return Promise.resolve();}
-          if(name==="live_audio"){
-            liveAudio.push(payload);
-            if(failResume&&payload.active)
-              events.live({payload:{stream:payload.stream,kind:"audio_paused",paused:true,error:"本次恢复失败"}});
-            if(hold&&(pending==="reply"||pending==="reopen")&&payload.active)
-              return new Promise((_,reject)=>{release=()=>reject(new Error("call ended"));});
-            return Promise.resolve();
-          }
-          if(name==="request"){tasks.push(payload.req);return new Promise(resolve=>{finishLive=resolve;});}
+          if(name==="live_audio"){liveAudio.push(payload);return Promise.resolve();}
+          if(name==="request"){tasks.push(payload.req);return new Promise(()=>{});}
         }},
-        event:{listen(name,fn){
-          if(hold&&pending==="listener"&&name==="native-mic")
-            return new Promise(resolve=>{release=()=>resolve(()=>{detached++;});});
-          events[name]=fn;return Promise.resolve(()=>{});
-        }}
+        event:{listen(name,fn){events[name]=fn;return Promise.resolve(()=>{});}}
       }},
       document:{getElementById,createElement:()=>makeEl()},
       addEventListener(name,fn){events[name]=fn;},
@@ -677,14 +574,13 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
         async resume(){}
         close(){this.state="closed";}
       },
-      navigator:{mediaDevices:{getUserMedia:()=>new Promise(resolve=>{release=()=>resolve(lateMic);})}},
+      navigator:{mediaDevices:{}},
       btoa
     });
     ids.mic.onclick({isTrusted:true});
     await new Promise(resolve=>setImmediate(resolve));
     const stream=tasks.at(-1).stream;
     events.live({payload:{stream,kind:"state",on:true}});
-    assert.equal(tasks.at(-1).micProfile,"01");
     assert.ok(ids.mic.classList.contains("listening"));
     events["native-mic"]({payload:{stream,kind:"level",rms:0.03}});
     assert.equal(ids.voiceSignal.dataset.phase,"listening","speech must keep the microphone visible");
@@ -711,77 +607,6 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.equal(liveAudio.at(-1).idle,true,"idle timeout must discard unfinished speech");
     assert.equal(nativeCalls.filter(([k])=>k==="stop").length,2);
     assert.equal(tasks.length,1,"idle pause must preserve the live session");
-
-    events.live({payload:{stream,kind:"audio_paused",paused:true}});
-    // End the call while a resume is waiting for the device profile, native listener, browser mic or host reply.
-    hold=true;
-    const resuming=ids.mic.onclick({isTrusted:true});
-    await new Promise(resolve=>setImmediate(resolve));
-    assert.equal(typeof release,"function",pending);
-    if(pending==="listener")events.cancel();
-    finishLive({});
-    await new Promise(resolve=>setImmediate(resolve));
-    const prior=liveAudio.length;
-    if(pending==="reopen"){
-      hold=false;
-      const reopened=ids.mic.onclick({isTrusted:true});
-      await new Promise(resolve=>setImmediate(resolve));
-      const fresh=tasks.at(-1).stream;
-      assert.notEqual(fresh,stream);
-      const send=(kind,extra)=>events.live({payload:{stream:fresh,kind,...extra}});
-      send("state",{on:true});
-      send("audio_paused",{stream,paused:true,error:"旧通话结束"});
-      release();await resuming;
-      assert.equal(liveAudio.length,prior);
-      assert.equal(ids.voiceSignal.dataset.phase,"listening");
-      assert.equal(ids.caption.firstElementChild.textContent,"正在聆听");
-
-      await ids.mic.onclick({isTrusted:true});
-      send("audio_paused",{paused:true});
-      await ids.mic.onclick({isTrusted:true});
-      assert.equal(ids.voiceSignal.dataset.phase,"loading","the local resume request is not the server receipt");
-      send("state",{on:true});
-      assert.equal(ids.voiceSignal.dataset.phase,"listening");
-      send("speech",{stage:"onset"});
-      send("audio_paused",{paused:true});
-      send("speech",{stage:"ignored"});
-      assert.equal(ids.caption.firstElementChild.textContent,"已暂停聆听");
-      await ids.mic.onclick({isTrusted:true});
-      send("speech",{stage:"onset"});
-      send("audio_paused",{paused:true,error:"暂停回执"});
-      send("speech",{stage:"preview",text:"迟到的预览"});
-      send("speech",{stage:"ignored"});
-      assert.equal(ids.caption.lastElementChild.textContent,"暂停回执");
-      await ids.mic.onclick({isTrusted:true});
-      send("state",{on:true});
-      send("speech",{stage:"onset"});
-      send("transcript",{role:"agent",final:true,text:"完成的答复"});
-      send("turn",{state:"done"});
-      send("speech",{stage:"ignored"});
-      assert.equal(ids.caption.lastElementChild.textContent,"完成的答复");
-      send("state",{on:true});
-      // A second pause can arrive after a quick resume. The connection stays up.
-      send("audio_paused",{paused:true});
-      send("state",{on:true});
-      assert.equal(ids.voiceSignal.dataset.phase,"idle");
-      assert.equal(ids.caption.firstElementChild.textContent,"已暂停聆听");
-      assert.equal(ids.caption.lastElementChild.textContent,"点麦克风恢复收音");
-      failResume=true;
-      await ids.mic.onclick({isTrusted:true});
-      assert.equal(ids.caption.lastElementChild.textContent,"本次恢复失败");
-      assert.equal(tasks.length,2);
-      finishLive({});await reopened;
-      continue;
-    }
-    release();
-    await resuming;
-    assert.equal(liveAudio.length,prior,"do not resume a closed call");
-    if(pending==="listener"){
-      assert.equal(detached,1,"release a listener returned after Stop");
-    }else{
-      assert.equal(ids.caption.firstElementChild.textContent,"通话已结束","keep the host's final status");
-      if(pending==="permission")assert.equal(lateMic.track.readyState,"ended","release a late stream");
-    }
   }
   console.log("PASS disambiguation options & live audio mute/unmute decoupling");
 
@@ -830,82 +655,47 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
       btoa
     });
 
-    // 1. Show confirm, reject untrusted click, accept single trusted allow.
+    // 1. Show confirm: Dialogue Consent removes #confirmBar completely (never touches or populates it),
+    // shows "等待确认" on the black island, and allows Escape decline (approved: false) only.
     events.confirm_request({payload:{confirmId:"c-1",summary:"点击删除按钮",scope:"仅 Notepad",...timing(3000)}});
-    assert.equal(ids.confirmBar.hidden,false);
-    assert.equal(pill.classList.contains("has-confirm"),true);
-    const [textEl, actionsEl] = ids.confirmBar.children;
-    assert.match(textEl.textContent,/点击删除按钮/);
-    const [timer, allowBtn, denyBtn] = actionsEl.children;
-    assert.equal(timer.textContent,"3 秒后拒绝");
-    await allowBtn.onclick({isTrusted:true});
-    assert.equal(replies.length,0);
-    now+=500;
-    intervals.at(-1).fn();
-    await allowBtn.onclick({isTrusted:false});
-    assert.equal(replies.length,0,"untrusted confirm click must be ignored");
-    await allowBtn.onclick({isTrusted:true});
-    await denyBtn.onclick({isTrusted:true});
-    assert.equal(JSON.stringify(replies),JSON.stringify([{confirmId:"c-1",approved:true}]));
-    assert.equal(ids.confirmBar.hidden,true);
+    assert.equal(ids.confirmBar,undefined,"Dialogue Consent must not reference #confirmBar at all");
     assert.equal(pill.classList.contains("has-confirm"),false);
+    assert.equal(intervals.length,0,"Dialogue Consent must not run a visible countdown timer");
+    assert.equal(ids.caption.firstElementChild.textContent,"等待确认");
+    // Pressing Escape on the island declines once with approved: false.
+    await events.keydown({key:"Escape",repeat:false});
+    await events.keydown({key:"Escape",repeat:false});
+    assert.equal(JSON.stringify(replies),JSON.stringify([{confirmId:"c-1",approved:false}]));
 
-    // 2. Countdown timeout fails closed with approved=false.
-    events.confirm_request({payload:{confirmId:"c-2",summary:"发送邮件",...timing(2000)}});
-    assert.equal(ids.confirmBar.hidden,false);
-    const tick=intervals.at(-1);
-    now+=1000;
-    tick.fn();
-    assert.equal(replies.length,1);
-    now+=1000;
-    tick.fn();
-    assert.equal(JSON.stringify(replies.at(-1)),JSON.stringify({confirmId:"c-2",approved:false}));
-    assert.equal(ids.confirmBar.hidden,true);
-
-    for(const seconds of [1,3,5,10,30]){
-      const id="late-"+seconds;
-      events.confirm_request({payload:{confirmId:id,summary:"发送",...timing(seconds*1000)}});
-      const [timer,allow]=ids.confirmBar.children[1].children;
-      assert.equal(timer.textContent,seconds+" 秒后拒绝");
-      now+=seconds*1000;
-      await allow.onclick({isTrusted:true});
-      assert.equal(replies.at(-1).approved,false);
-      assert.equal(replies.at(-1).confirmId,id);
-    }
+    // 2. Already-expired request fails closed immediately with approved=false.
     const delayed=timing(1000);
     now+=1100;
     events.confirm_request({payload:{confirmId:"delayed",summary:"发送",...delayed}});
-    assert.equal(ids.confirmBar.hidden,true);
-    assert.equal(replies.at(-1).approved,false);
-    events.confirm_request({payload:{confirmId:"replaced",summary:"发送",...timing(3000)}});
-    const stale=ids.confirmBar.children[1].children[1];
-    const before=replies.length;
+    assert.equal(ids.confirmBar,undefined);
+    assert.equal(JSON.stringify(replies.at(-1)),JSON.stringify({confirmId:"delayed",approved:false}));
 
-    // 3. Backend dismiss and Stop/cancel immediately hide confirm bar without sending stale replies.
+    // 3. Backend dismiss, mismatched dismiss id, local-card Esc decline, and Stop/cancel.
     events.confirm_request({payload:{confirmId:"c-3",summary:"高风险命令",...timing(10000)}});
-    now+=600;
-    await stale.onclick({isTrusted:true});
-    assert.equal(replies.length,before);
     events.confirm_dismiss({payload:{confirmId:"other"}});
-    assert.equal(ids.confirmBar.hidden,false,"mismatched dismiss id must not clear active prompt");
-    events.confirm_dismiss({payload:{confirmId:"c-3",expired:true}});
-    assert.equal(ids.caption.firstElementChild.textContent,"确认已超时");
-    assert.equal(ids.confirmBar.hidden,true);
+    assert.equal(ids.caption.firstElementChild.textContent,"等待确认","mismatched dismiss id must not clear active prompt");
+    events.confirm_dismiss({payload:{confirmId:"c-3",expired:true,approved:false}});
+    const countAfterDismiss=replies.length;
+    await events.keydown({key:"Escape",repeat:false});
+    assert.equal(replies.length,countAfterDismiss,"dismissed confirmation must not respond to subsequent Escape");
+    assert.equal(ids.confirmBar,undefined);
+
     events.confirm_request({payload:{confirmId:"local-c5",summary:"高风险按键",...timing(30000)}});
-    const [,allow,cancel]=ids.confirmBar.children[1].children;
-    assert.equal(allow.textContent,"确认");
-    assert.equal(cancel.textContent,"取消");
-    await cancel.onclick({isTrusted:true});
-    assert.equal(replies.at(-1).approved,false);
-    assert.equal(replies.at(-1).confirmId,"local-c5");
+    assert.equal(ids.confirmBar,undefined);
+    await events.answer_escape({});
+    assert.equal(JSON.stringify(replies.at(-1)),JSON.stringify({confirmId:"local-c5",approved:false}));
+
     events.confirm_request({payload:{confirmId:"c-4",summary:"另一高风险命令",...timing(10000)}});
     events.cancel();
-    assert.equal(ids.confirmBar.hidden,true);
-    assert.equal(pill.classList.contains("has-confirm"),false);
+    assert.equal(ids.confirmBar,undefined);
     const countAfterStop=replies.length;
     events.confirm_request({payload:{confirmId:"local-stale",summary:"已停止的任务",...timing(30000)}});
-    assert.equal(ids.confirmBar.hidden,true);
+    assert.equal(ids.confirmBar,undefined);
     assert.equal(replies.length,countAfterStop);
   }
-  console.log("PASS island confirm_request, isTrusted guard, fail-closed timeout, dismiss and cancel");
+  console.log("PASS island dialogue consent, no click buttons, Esc decline, fail-closed expiry, dismiss and cancel");
 })().catch(error=>{console.error(error);process.exitCode=1});

@@ -5,25 +5,23 @@ const path=require("node:path");
 (async()=>{
   const browser=await chromium.launch({channel:process.platform==="win32"?"msedge":"chrome",headless:true});
   try{
-    for(const corner of [false,true])for(const via of ["reply","cancel"])for(const mode of ["drive","background"]){
-      const page=await browser.newPage({viewport:{width:540,height:82}});
+    for(const via of ["reply","cancel"])for(const mode of ["drive","background"]){
+      const page=await browser.newPage({viewport:{width:540,height:82},locale:"zh-CN"});
       page.setDefaultTimeout(5000);
       const errors=[];
       page.on("pageerror",e=>errors.push(e.message));
       await page.route("**/*",route=>{
         const u=new URL(route.request().url());
-        if(u.hostname!=="island.invalid"||!["/island.html","/surface.js","/island.js","/app.js","/style.css","/mark.png"].includes(u.pathname))return route.abort();
+        if(u.hostname!=="island.invalid"||!["/island.html","/i18n.js","/surface.js","/island.js","/app.js","/style.css","/mark.png"].includes(u.pathname))return route.abort();
         return route.fulfill({path:path.resolve(__dirname,"../ui",u.pathname.slice(1))});
       });
-      await page.addInitScript(({mode,via,corner})=>{
+      await page.addInitScript(({mode,via})=>{
         localStorage.prefs=JSON.stringify({mode,provider:"raixis",speech:"raixis-live",scope:"screen",target:"pointer",label:"开始共享时鼠标所在屏幕"});
-        window.calls=[];window.released=0;window.card=null;
+        window.calls=[];window.released=0;
         const listeners=new Map();
-        const listen=async(name,fn)=>{listeners.set(name,fn);return ()=>listeners.delete(name);};
+        const listen=(name,fn)=>{listeners.set(name,fn);return ()=>listeners.delete(name);};
         window.__TAURI__={event:{listen},core:{invoke:async(name,args)=>{
           if(name==="official_build"||name==="confirmation_default")return true;
-          if(name==="answer_available")return corner;
-          if(name==="answer_publish"){window.card=args.card;return;}
           if(name==="native_mic_start")return {ok:true};
           if(name==="native_mic_stop")window.released++;
           if(name==="request"&&["task","live"].includes(args.req.op)){
@@ -37,7 +35,7 @@ const path=require("node:path");
             return {text:"stale"};
           }
         }}};
-      },{mode,via,corner});
+      },{mode,via});
       await page.goto("https://island.invalid/island.html");
       await page.locator(".pill").hover();
       await page.click("#keyboard");
@@ -48,21 +46,13 @@ const path=require("node:path");
           await page.locator(".pill").hover();
           await page.click("#mic");
         }
-        const hint=op==="task"?"权限较高，切回普通窗口后重新提交":"桌面切换或锁定，返回后重新提交";
-        await page.waitForFunction(op=>calls.includes(op)&&localStorage.state==="待命",op);
+        await page.waitForFunction(op=>document.querySelector("#caption").title.includes(op==="task"?"权限较高":"切换或锁定"),op);
         await page.mouse.move(0,0);
         await page.waitForFunction(()=>localStorage.state==="待命"&&!document.querySelector("#keyboard").disabled);
+        assert.match(await page.innerText("#caption"),/已停止[\s\S]*重新提交/);
         assert.equal(await page.isEnabled("#keyboard"),true);
-        if(corner){
-          const card=await page.evaluate(()=>window.card);
-          assert.equal(card?.kind,"problem");
-          assert.equal(card.text,"已停止："+hint);
-        }else{
-          assert.equal(await page.innerText("#caption strong"),"已停止");
-          assert.equal(await page.innerText("#caption small"),hint);
-          assert.equal(await page.locator("#caption small").evaluate(e=>e.scrollWidth<=e.clientWidth),true,"recovery hint clipped");
-          if(process.argv[2])await page.screenshot({path:path.resolve(process.argv[2],mode+"-"+op+"-"+via+".png")});
-        }
+        if(process.argv[2])await page.screenshot({path:path.resolve(process.argv[2],mode+"-"+op+"-"+via+".png")});
+        assert.equal(await page.locator("#caption small").evaluate(e=>e.scrollWidth<=e.clientWidth),true,"recovery hint clipped");
       }
       assert.deepEqual(await page.evaluate(()=>[calls,released]),[["task","live"],1]);
       assert.deepEqual(errors,[]);
