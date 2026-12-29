@@ -1087,9 +1087,12 @@ class QwenDirectLiveAgent:
         cfg = getattr(session, "cfg", None)
         cfg_steps = getattr(cfg, "live_max_steps", LIVE_DEFAULT_MAX_STEPS)
         self._explicit_max_steps = max_steps is not None
-        self.max_steps = max(1, int(max_steps)) if max_steps is not None else max(1, int(cfg_steps))
+        raw_steps = int(max_steps) if max_steps is not None else int(cfg_steps)
+        self.max_steps = max(0, raw_steps)
         if max_observe_steps is not None:
             self.max_observe_steps = max(0, int(max_observe_steps))
+        elif self.max_steps <= 0:
+            self.max_observe_steps = 0
         elif self._explicit_max_steps and self.max_steps <= 4:
             # Tiny explicit step limits (e.g. unit-test harnesses with max_steps=1..4) stay strict.
             self.max_observe_steps = 0
@@ -4544,11 +4547,11 @@ class QwenDirectLiveAgent:
                         outcome = "max_steps"
                         pause_reason = "token_budget"
                         break
-                    if action_steps >= self.max_steps:
+                    if self.max_steps > 0 and action_steps >= self.max_steps:
                         outcome = "max_steps"
                         pause_reason = "max_steps"
                         break
-                    if index >= self.max_steps + self.max_observe_steps:
+                    if self.max_steps > 0 and index >= self.max_steps + self.max_observe_steps:
                         outcome = "max_steps"
                         pause_reason = "observe_budget"
                         break
@@ -5215,8 +5218,13 @@ class QwenDirectLiveAgent:
                         _log.debug("stage_timing_emit_failed step=%s", step_id, exc_info=True)
 
                 step_has_verify_budget = (
-                    (index + 1) < (self.max_steps + self.max_observe_steps)
-                    and (observe_steps < self.max_observe_steps or (action_steps + 1) < self.max_steps)
+                    (
+                        self.max_steps <= 0
+                        or (
+                            (index + 1) < (self.max_steps + self.max_observe_steps)
+                            and (observe_steps < self.max_observe_steps or (action_steps + 1) < self.max_steps)
+                        )
+                    )
                     and (self.max_turn_seconds <= 0 or (time.monotonic() - turn_t0) < self.max_turn_seconds)
                     and (self.max_turn_tokens <= 0 or turn_tokens < self.max_turn_tokens)
                     and progress.stall_score < 3.5
@@ -6515,10 +6523,12 @@ class QwenDirectLiveAgent:
                             control = "done"
                         terminal = True
                     elif not terminal and (bool(text_input) or bool(voice_goal) or bool(local_transcript) or index > 0):
-                        if (
-                            self._empty_step_retries < 1
-                            and action_steps + 1 < self.max_steps
-                            and index + 1 < self.max_steps + self.max_observe_steps
+                        if self._empty_step_retries < 1 and (
+                            self.max_steps <= 0
+                            or (
+                                action_steps + 1 < self.max_steps
+                                and index + 1 < self.max_steps + self.max_observe_steps
+                            )
                         ):
                             self._empty_step_retries += 1
                             executed.append("no_command_retry")
@@ -6637,7 +6647,7 @@ class QwenDirectLiveAgent:
                     had_failure=False,
                     is_pure_observe=is_pure_observe,
                 )
-                if verdict.is_observe_only and observe_steps < self.max_observe_steps:
+                if verdict.is_observe_only and (self.max_steps <= 0 or observe_steps < self.max_observe_steps):
                     observe_steps += 1
                     self.stats["observe_steps"] += 1
                 else:
