@@ -606,6 +606,7 @@ enum HostCmd {
         text: String,
     },
     MemorySync {
+        provider: String,
         text: String,
         enabled: Option<bool>,
         clear: Option<bool>,
@@ -906,8 +907,13 @@ impl SessionHost {
     /// When memory is turned off or cleared, passes `text = ""` (and `clear = Some(true)`
     /// for explicit clear) to trigger cascade clearing of short-term history,
     /// `VoiceContext`, and the StarDive 4-table cold/hot store.
-    pub fn sync_memory(&self, text: String, enabled: Option<bool>, clear: Option<bool>) {
-        let _ = self.send_cmd(HostCmd::MemorySync { text, enabled, clear });
+    pub fn sync_memory(&self, provider: &str, text: String, enabled: bool, clear: bool) {
+        let _ = self.send_cmd(HostCmd::MemorySync {
+            provider: provider.to_owned(),
+            text: if enabled && !clear { text } else { String::new() },
+            enabled: Some(enabled),
+            clear: clear.then_some(true),
+        });
     }
 
     /// Close the active persistent WS session (e.g. after logout, API key update, or hotfix).
@@ -1217,11 +1223,14 @@ fn execute_idle_ui_turn(
                     }
                 }
                 Ok(HostCmd::MemorySync {
+                    provider,
                     text: m,
                     enabled,
                     clear,
                 }) => {
-                    handle_active_memory_sync(&mut session.client, &m, enabled, clear);
+                    if memory_sync_matches(&provider, Some(&session.provider), clear) {
+                        handle_active_memory_sync(&mut session.client, &m, enabled, clear);
+                    }
                 }
                 Ok(HostCmd::UiAction { action, .. }) => {
                     if let Err(err) = session.client.send_ui_action(&action) {
@@ -1468,8 +1477,16 @@ fn run_session_worker(
                     };
                 }
             }
-            Ok(HostCmd::MemorySync { text, enabled, clear }) => {
-                handle_memory_sync(&mut session, &text, enabled, clear);
+            Ok(HostCmd::MemorySync {
+                provider,
+                text,
+                enabled,
+                clear,
+            }) => {
+                let resident = session.as_ref().map(|s| s.provider.as_str());
+                if memory_sync_matches(&provider, resident, clear) {
+                    handle_memory_sync(&mut session, &text, enabled, clear);
+                }
             }
             Ok(HostCmd::UiAction { app, action }) => {
                 let connected = session
@@ -1780,6 +1797,12 @@ fn closed_history_action(line: &str) -> &'static str {
         "point" | "mark" | "circle" | "rect" | "arrow" | "line" => "屏幕标注",
         _ => "执行操作",
     }
+}
+
+// Settings may change providers while an earlier session stays connected.
+// Explicit clear retains its existing global delivery and pending-clear marker.
+fn memory_sync_matches(provider: &str, resident: Option<&str>, clear: Option<bool>) -> bool {
+    clear == Some(true) || resident == Some(provider)
 }
 
 fn handle_memory_sync(session: &mut Option<PersistentSession>, text: &str, enabled: Option<bool>, clear: Option<bool>) {
@@ -2522,11 +2545,14 @@ fn execute_task(
                     }
                 }
                 Ok(HostCmd::MemorySync {
+                    provider,
                     text: m,
                     enabled,
                     clear,
                 }) => {
-                    handle_active_memory_sync(&mut session.client, &m, enabled, clear);
+                    if memory_sync_matches(&provider, Some(&session.provider), clear) {
+                        handle_active_memory_sync(&mut session.client, &m, enabled, clear);
+                    }
                 }
                 Ok(HostCmd::UiAction { action, .. }) => {
                     let _ = session.client.send_ui_action(&action);
@@ -3181,11 +3207,14 @@ fn execute_live(
                     }
                 }
                 Ok(HostCmd::MemorySync {
+                    provider,
                     text: m,
                     enabled,
                     clear,
                 }) => {
-                    handle_active_memory_sync(&mut session.client, &m, enabled, clear);
+                    if memory_sync_matches(&provider, Some(&session.provider), clear) {
+                        handle_active_memory_sync(&mut session.client, &m, enabled, clear);
+                    }
                 }
                 Ok(HostCmd::UiAction { action, .. }) => {
                     let _ = session.client.send_ui_action(&action);
@@ -4959,6 +4988,17 @@ fn friendly_problem(message: &str, provider: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_sync_follows_the_resident_provider_except_for_explicit_clear() {
+        let resident = Some("ollama");
+        assert!(memory_sync_matches("ollama", resident, None));
+        assert!(!memory_sync_matches("chatgpt", resident, None));
+        assert!(!memory_sync_matches("chatgpt", Some("ollama"), Some(false)));
+        assert!(!memory_sync_matches("ollama", None, None));
+        assert!(memory_sync_matches("chatgpt", resident, Some(true)));
+        assert!(memory_sync_matches("chatgpt", None, Some(true)));
+    }
 
     #[test]
     fn strip_legacy_confirmation_removes_allow_cancel_choices_and_hint() {
