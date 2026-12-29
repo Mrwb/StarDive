@@ -44,7 +44,8 @@ import Testing
     #expect(guide.tips.count == 2)
     #expect(guide.tips[0].text.contains(Shortcut.defaultVoiceToggle.display))
     #expect(guide.tips[1].text.contains(tr("确认", "confirm")))
-    #expect(guide.tips[1].text.contains(tr("跳过", "skips")))
+    #expect(guide.tips[1].text.contains(tr("右上角卡片", "card at the top right")))
+    #expect(guide.tips[1].text.contains(tr("操作和对象", "action and target")))
 }
 
 @Test func unifiedQuickGuideDeduplicatesSharedWarningsAndAdaptsClearedShortcuts() {
@@ -172,6 +173,7 @@ func quickGuideKeepsUnavailableBindingsOnlyInTheShortcutList(_ failed: String) {
     let restored = QuickGuide.build(input)
     #expect(restored.tips[0].text.contains(Shortcut.defaultOpen.display))
     #expect(restored.tips[0].spokenText.contains(QuickGuide.spoken(.defaultOpen)))
+    #expect(restored.tips[1].text.contains(tr("跳过", "skips")))
     #expect(restored.tips[1].text.contains(tr("手动完成", "manually")))
     #expect(restored.tips[1].spokenText == restored.tips[1].text)
 
