@@ -24,7 +24,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from .. import raixis_auth
-from ..act.keys import parse_combo
+from ..act.keys import ALIASES as _KEY_ALIASES, KEY_CODES as _KEY_CODES
 from ..agent_trace import emit_agent_trace, format_dim
 from ..audio import local_speech
 from ..audio.utterance import is_stop
@@ -161,7 +161,7 @@ from .qwen_duplex import QwenDuplex
 from .qwen_native_vad import NativeVoiceTurn, QwenNativeVadDuplex
 from .speaker_lock import SpeakerExecutionLock
 from . import spoken_decision
-from .agent import offers_open, windows_desktop_open
+from .agent import live_platform, offers_open, windows_desktop_open
 from .base import resample_pcm16
 from .seed_context import shared_frame_bounds
 
@@ -492,43 +492,90 @@ def _is_confirm_cancel_phrase(text: str) -> bool:
     )
 
 
-def _failure_reply_message(rcpt: str) -> str:
+def _failure_reply_message(rcpt: str, *, platform: str | None = None) -> str:
     code = (rcpt or "").strip()
-    if code == "local_ax_guard_timeout":
+    base = code.partition(":")[0].strip()
+    is_windows = (platform or "").strip().lower() in {"windows", "win32", "win"}
+    if base == "local_ax_guard_timeout":
         return "敏感操作等待辅助功能核验超时，未执行操作。"
-    if code == "local_ax_guard_cancelled":
+    if base == "local_ax_guard_cancelled":
         return "未通过本地安全确认，已取消操作。"
-    if code in ("readonly_mode", "skipped:readonly_mode"):
+    if code in ("readonly_mode", "skipped:readonly_mode") or base == "readonly_mode":
         return "当前处于只读模式，未执行键鼠操作。"
-    if code == "confirm_target_changed":
+    if base == "confirm_target_changed":
         return "等待确认期间目标窗口或控件已变化，未执行操作，请确认当前画面后再试。"
-    if code == "stale_context":
+    if base == "stale_context":
         return "画面已因中断过期，已停止当前动作。"
-    if code in ("stale_target", "stale_view", "not_dispatched") or code.startswith("skipped_roi_mutated"):
+    if base in ("stale_target", "stale_view", "not_dispatched") or code.startswith("skipped_roi_mutated"):
         return "操作前目标画面发生变化，未执行该动作，已停止。"
-    if code == "no_ack":
+    if base == "no_ack":
         return "未收到客户端执行回执，无法核实动作是否生效，为防误操作已停止。"
-    if code == "open_unavailable":
+    if base == "open_unavailable":
         return "当前模式或共享范围不支持直接打开该应用，已停止。"
-    if code in ("off_target_window", "off_target_app", "no_target_app"):
+    if base == "ambiguous_app":
+        return "找到多个名称相近的应用，无法唯一定位目标，未执行打开操作。请说更完整的应用名称后再试。"
+    if base == "unsupported_app":
+        return "当前模式或目标名称不支持直接打开该应用，未执行操作。"
+    if base == "background_focus":
+        return "后台模式不允许聚焦会抢占前台的元素，未执行操作。请改用前台模式重试。"
+    if base == "user_modifier_held":
+        return "检测到物理修饰键（如 Shift / Ctrl / Alt / Win / Cmd）处于按住状态，为防误触组合键未执行操作。请松开按键后重试。"
+    if base in ("off_target_window", "off_target_app", "no_target_app"):
         return "目标窗口不在当前共享或前台范围内，未执行操作，已停止。"
-    if code in ("focus_unverified", "type_target_mismatch"):
+    if base in ("focus_unverified", "type_target_mismatch"):
         return "无法核实当前输入焦点，为防误输入已停止。"
-    if code == "frame_held":
+    if base == "frame_held":
         return "画面共享已暂停（如密码保护或权限受限），未执行操作。"
-    if code == "no_frame":
+    if base == "no_frame":
         return "未收到新画面，这一步没有执行。请在画面恢复后重试。"
-    if code == "post_permission_denied" or "no permission to post events" in code or "accessibility" in code.lower():
+    if base == "post_permission_denied" or "no permission to post events" in code or "accessibility" in code.lower():
+        if is_windows:
+            return "目标窗口可能以管理员权限运行或处于系统保护界面（UIPI / UAC），当前权限无法发送键鼠操作。请关闭管理员权限或切回普通窗口后重试。"
         return "缺少 macOS 辅助功能权限，无法发送键鼠操作。请在「系统设置 → 隐私与安全性 → 辅助功能」中授权后重试。"
-    if code == "bad_command" or code.startswith("bad_command:"):
+    if base == "bad_command":
         return "生成的控制指令格式不被客户端接受，已停止执行。"
-    if code == "mode_unavailable":
+    if base == "mode_unavailable":
         return "当前执行模式不可用或已停止，未执行操作。"
-    if code == "element_disabled":
+    if base == "element_disabled":
         return "目标控件当前处于禁用状态，未执行操作。"
-    if code == "copy_failed":
+    if base == "copy_failed":
         return "区域截图写入剪贴板失败，请重试。"
     return "无法核实上一步是否生效，为防重复执行已停止。"
+
+
+def _normalize_dsl_key(name: str, *, platform: str | None = None) -> str | None:
+    """Normalize a DSL key name by explicit client `platform`, never host `sys.platform`."""
+    k = name.strip().lower()
+    if not k:
+        return None
+    if len(k) == 1 and k in _KEY_CODES:
+        return k
+    is_windows = (platform or "").strip().lower() in {"windows", "win32", "win"}
+    if is_windows:
+        if k == "delete":
+            return "forwarddelete"
+        if k in ("backspace", "bksp"):
+            return "backspace"
+    canon = _KEY_ALIASES.get(k, k)
+    return canon if canon in _KEY_CODES else None
+
+
+def _parse_dsl_combo(combo: str, *, platform: str | None = None) -> list[str] | None:
+    text = combo.strip()
+    if text == "+":
+        return None
+    parts = [p for p in text.replace(" ", "").split("+")]
+    if parts and parts[-1] == "" and text.endswith("++"):
+        parts = parts[:-2] + ["+"]
+    keys: list[str] = []
+    for part in parts:
+        if not part:
+            return None
+        norm = _normalize_dsl_key(part, platform=platform)
+        if norm is None:
+            return None
+        keys.append(norm)
+    return keys or None
 
 
 _KEY_NORM = {
@@ -548,6 +595,7 @@ def dsl_to_stardive_line(
     *,
     origin_x: int = 0,
     origin_y: int = 0,
+    platform: str | None = None,
 ) -> str | None:
     """Translate a normalized 0-1000 StarDive DSL command into a line command."""
     v = cmd.verb
@@ -583,7 +631,7 @@ def dsl_to_stardive_line(
         compact = "".join(raw.split())
         if compact.lower() in ("+", "plus"):
             return 'type "+"'
-        parsed_keys = parse_combo(compact)
+        parsed_keys = _parse_dsl_combo(compact, platform=platform)
         if parsed_keys:
             if parsed_keys == ["+"]:
                 return 'type "+"'
@@ -1197,7 +1245,7 @@ class QwenDirectLiveAgent:
         if resolved_scope is None and str(resolved_db) != ":memory:":
             resolved_scope = self._compute_scope_key(resolved_db)
         self._opened: tuple[str, str | None] | None = None
-        self._opened_windows_fg: Any = None
+        self._opened_windows_wire: tuple[str | None, str | None] | None = None
         self._custom_system_prompt = system_prompt
         self._memory_revoked = False
         self._closed = False
@@ -2670,7 +2718,7 @@ class QwenDirectLiveAgent:
         self._takeover_paused = False
         self._last_takeover_scope = ""
         self._opened = None
-        self._opened_windows_fg = None
+        self._opened_windows_wire = None
         self._clicked_field = None
         self._inspect_next_turn = None
         self._last_vfs_hint = ""
@@ -3082,7 +3130,7 @@ class QwenDirectLiveAgent:
             self.stats["readonly_blocks"] += 1
             self.stats["last_error"] = "readonly_mode"
             await self._emit_reply(
-                _failure_reply_message("readonly_mode"),
+                _failure_reply_message("readonly_mode", platform=live_platform(self.s)),
                 text_input=text_input,
             )
             return True
@@ -3194,7 +3242,8 @@ class QwenDirectLiveAgent:
         elif step.sent and not getattr(step, "not_executed", False) and not acknowledged:
             self.stats["last_error"] = step.error or "effect_unknown"
             await self._emit_action_failure(
-                _failure_reply_message(step.error or "effect_unknown"), text_input=text_input
+                _failure_reply_message(step.error or "effect_unknown", platform=live_platform(self.s)),
+                text_input=text_input,
             )
         elif not step.sent or getattr(step, "not_executed", False):
             # Denied by SafetyGate or explicitly zero-delivery vetoed by client FinalReviewGate:
@@ -3206,15 +3255,22 @@ class QwenDirectLiveAgent:
                 "stale_context",
                 "no_frame",
                 "frame_held",
+                "post_permission_denied",
+                "user_modifier_held",
+                "ambiguous_app",
+                "unsupported_app",
+                "background_focus",
+                "open_unavailable",
+                "copy_failed",
             ):
-                denied_msg = _failure_reply_message(step.error)
+                denied_msg = _failure_reply_message(step.error, platform=live_platform(self.s))
             elif any(isinstance(r, str) and "denied" in r.lower() for r in results) or step.error in (
                 "denied",
                 "readonly_mode",
                 "skipped:readonly_mode",
             ):
                 denied_msg = (
-                    _failure_reply_message("readonly_mode")
+                    _failure_reply_message("readonly_mode", platform=live_platform(self.s))
                     if step.error in ("readonly_mode", "skipped:readonly_mode")
                     else "该操作已被安全规则拦截，未执行。"
                 )
@@ -3341,7 +3397,7 @@ class QwenDirectLiveAgent:
         # A brand-new user text request supersedes any prior turn's opened-app binding
         # BEFORE fast-lane runs, preventing spurious cloud WS dials on `open <App>`.
         self._opened = None
-        self._opened_windows_fg = None
+        self._opened_windows_wire = None
         pending = self._pending_confirm
         declining = pending is not None and _is_confirm_cancel_phrase(cleaned)
         confirm_reply = declining or (
@@ -4499,7 +4555,10 @@ class QwenDirectLiveAgent:
                                 err=rcpt,
                                 dur_ms=round((time.monotonic() - step_t0_confirm) * 1000),
                             )
-                            await self._emit_action_failure(_failure_reply_message(rcpt), text_input=text_input)
+                            await self._emit_action_failure(
+                                _failure_reply_message(rcpt, platform=live_platform(self.s)),
+                                text_input=text_input,
+                            )
                             outcome = "failed"
                             early_confirm_done = True
                         else:
@@ -5909,7 +5968,10 @@ class QwenDirectLiveAgent:
                         elif control == "failed":
                             self._unconfirmed = f"{cmd.verb}->{rcpt}"
                             self.stats["last_error"] = rcpt
-                            await self._emit_action_failure(_failure_reply_message(rcpt), text_input=text_input)
+                            await self._emit_action_failure(
+                                _failure_reply_message(rcpt, platform=live_platform(self.s)),
+                                text_input=text_input,
+                            )
                             replied_this_step = True
 
                 try:
@@ -6952,11 +7014,22 @@ class QwenDirectLiveAgent:
         if not self._opened or self.s.mode == "background":
             # Background keeps focus elsewhere. The client binds the opened app.
             return True
-        if self._opened_windows_fg is not None:
-            from ..server import windows_click
-
-            return windows_click.foreground_key(windows_click.foreground()) == self._opened_windows_fg
         name, bundle = self._opened
+        if self._opened_windows_wire is not None:
+            wire_bundle, wire_app = self._opened_windows_wire
+            cur_bundle = self.s.state.get("frontmost_bundle")
+            cur_app = self.s.state.get("frontmost_app")
+            if wire_bundle:
+                return cur_bundle == wire_bundle
+            if wire_app:
+                return isinstance(cur_app, str) and cur_app.casefold() == wire_app.casefold()
+            # Client confirmed foreground via ax.query before any client.state arrived:
+            # remain valid until a conflicting wire foreground report arrives.
+            if isinstance(cur_app, str) and cur_app:
+                return cur_app.casefold() == name.casefold()
+            if isinstance(cur_bundle, str) and cur_bundle and bundle:
+                return cur_bundle == bundle
+            return True
         if bundle:
             return self.s.state.get("frontmost_bundle") == bundle
         front = self.s.state.get("frontmost_app")
@@ -6970,10 +7043,8 @@ class QwenDirectLiveAgent:
         client_at: float | None,
         changed: Frame | None,
         obs_budget_s: float | None = None,
-    ) -> tuple[bool, Any, Frame | None]:
-        """Confirm Windows native `open` landed in front without leaking app names on wire."""
-        from ..server import windows_click
-
+    ) -> tuple[bool, tuple[str | None, str | None] | None, Frame | None]:
+        """Confirm Windows native `open` landed in front via session wire RPC/state only."""
         budget = self.heartbeat_s if obs_budget_s is None else obs_budget_s
         confirmed_by_client = False
         if "ax.query" in getattr(self.s, "capabilities", ()):
@@ -6997,9 +7068,20 @@ class QwenDirectLiveAgent:
                     await asyncio.sleep(min(0.05, remaining))
                     continue
                 return False, None, changed
-        fg_key = windows_click.foreground_key(windows_click.foreground())
-        if fg_key is None:
-            return False, None, changed
+        wire_bundle_raw = self.s.state.get("frontmost_bundle")
+        wire_app_raw = self.s.state.get("frontmost_app")
+        wire_bundle = wire_bundle_raw if isinstance(wire_bundle_raw, str) and wire_bundle_raw else None
+        wire_app = wire_app_raw if isinstance(wire_app_raw, str) and wire_app_raw else None
+        if not confirmed_by_client:
+            expected_name, expected_bundle = self._opened or ("", None)
+            if expected_bundle:
+                if wire_bundle != expected_bundle:
+                    return False, None, changed
+            elif wire_app:
+                if wire_app.casefold() != expected_name.casefold():
+                    return False, None, changed
+            elif not wire_bundle:
+                return False, None, changed
         if changed is None and confirmed_by_client:
             latest = self.s.ring.newest()
             if (
@@ -7009,7 +7091,7 @@ class QwenDirectLiveAgent:
                 and (client_at is None or latest.meta.get("meta_received"))
             ):
                 changed = latest
-        return True, fg_key, changed
+        return True, (wire_bundle, wire_app), changed
 
     def _has_large_screen_change(
         self,
@@ -7549,7 +7631,7 @@ class QwenDirectLiveAgent:
             return ("ok", "continue") if drawn else ("draw_failed", "failed")
 
         # The native mapping applies desktop origin and scale exactly once.
-        line = dsl_to_stardive_line(cmd, raw_frame.width, raw_frame.height)
+        line = dsl_to_stardive_line(cmd, raw_frame.width, raw_frame.height, platform=live_platform(self.s))
         if not line:
             if cmd.verb == "key":
                 return "unsupported_key", "observe"
@@ -7997,7 +8079,7 @@ class QwenDirectLiveAgent:
                     else self.heartbeat_s
                 )
                 if parsed.verb == "open" and step.open_cmd_id is not None and windows_desktop_open(self.s):
-                    ok, fg_key, changed = await self._verify_windows_open(
+                    ok, wire_fg, changed = await self._verify_windows_open(
                         step.open_cmd_id,
                         raw_frame,
                         acknowledged_at,
@@ -8007,7 +8089,7 @@ class QwenDirectLiveAgent:
                     )
                     if not ok:
                         return "effect_unknown", "failed"
-                    self._opened_windows_fg = fg_key
+                    self._opened_windows_wire = wire_fg
                     if changed is not None and self.heartbeat_s >= 1.0:
                         # Let newly opened Windows UWP/WinUI windows finish their short fade-in
                         # before Step 2 clicks, avoiding an avoidable pre-send stale_target.

@@ -570,21 +570,6 @@ async def _prepare_raixis_planner(cfg):
         pass
 
 
-def _frame_surface_region(session, frame):
-    if frame is None or not frame.width or not frame.height:
-        return None
-    region = frame.meta.get("region")
-    if region:
-        return region
-    displays = getattr(session, "displays", {}) or {}
-    display = displays.get(frame.meta.get("display", getattr(session, "display", 0)), {})
-    return [
-        *display.get("origin", [0, 0]),
-        display.get("width_pt", frame.width),
-        display.get("height_pt", frame.height),
-    ]
-
-
 class Session:
     def __init__(self, cfg, ws=None, task_ids=None):
         self.ws = ws
@@ -604,7 +589,6 @@ class Session:
         self.inspect_serial = 0
         self.legacy_roi_outstanding = False
         self._pending_meta_frames: dict[int, tuple[float, int, bytes, int, int, float]] = {}
-        self.click_history = None
         self._validated_jpeg: tuple[bytes, int, int] | None = None
         # task_ids: the brain's counter, shared by every session (Hub), so an
         # id is never reused after a reconnect (public #1039).
@@ -1147,33 +1131,6 @@ class Session:
         active_live = self.live or getattr(self, "_qwen_text_agent", None)
         if hasattr(active_live, "record_frame_meta"):
             active_live.record_frame_meta(f)
-        if (
-            self.desktop is not None
-            and self.platform == "windows"
-            and self.owner
-            and not self.local
-            and self.mode == "drive"
-            and (
-                getattr(active_live, "spec", None) == RAIXIS_STARDIVE
-                or isinstance(self.live, ArkConversation)
-                or (isinstance(self.live, SeedRealtimeAgent) and getattr(self.live, "hosted", None) is not None)
-            )
-            and self.cfg.provider.startswith("raixis:")
-            and f is self.ring.newest()
-            and getattr(self, "mapping_floor", None) is not None
-            and self.frame_hold(f) is None
-        ):
-            from .windows_click import ClickHistory
-
-            region = _frame_surface_region(self, f)
-            if region is not None:
-                if self.click_history is None:
-                    self.click_history = ClickHistory()
-                self.click_history.record(f, region)
-            else:
-                self.click_history = None
-        else:
-            self.click_history = None
 
     def _commit_fullscreen_frame(
         self,
@@ -2687,8 +2644,6 @@ class Session:
         self._qwen_text_scope = None
         if agent is not None:
             self._stardive_text_epoch = max(self._stardive_text_epoch, int(getattr(agent, "_interrupt_seq", 0)))
-            if self.live is None:
-                self.click_history = None
             self._track_retiring_live(agent)
             await agent.stop_stream(self._live_writes)
 
@@ -3657,12 +3612,6 @@ class Session:
         from ..live import LiveAgent, ProviderGrounder, Resolver, fallbacks, make_backend
         from ..live.base import MissingLiveKey
 
-        # Reject pre-migration launches before any hosted provider can be selected.
-        if "STARDIVE_WINDOWS_ASR" in os.environ and os.environ.get("STARDIVE_LIVE") == "1":
-            reason = "本机转写不支持连续语音，请更新客户端并重新选择语音模式。"
-            await self.emit("live.state", on=False, error=reason)
-            raise LiveStartError(reason)
-
         # Finish the mode change, including the previous off acknowledgement,
         # before counting a new attempt. Release the lock before connecting.
         resuming_paused = False
@@ -4231,7 +4180,6 @@ class Session:
                     # Turning off the mic does not reset the client's epoch floor. A
                     # subsequent typed turn must also supersede late live packets.
                     self._stardive_text_epoch = max(self._stardive_text_epoch, agent._interrupt_seq + 1)
-                self.click_history = None
                 starts = self.live_starts
                 detached = None
                 if agent is None and not keep_task and self._detached_voice_job is not None:
@@ -4441,11 +4389,8 @@ class Session:
                     or self.local
                     or not step.valid(
                         self,
-                        windows_click=windows_step and lines[0].startswith("click "),
                         typing=windows_step and lines[0].startswith("type "),
                         windows_open=windows_step and lines[0].startswith("open "),
-                        windows_drive_input=windows_step
-                        and lines[0].startswith(("type ", "press ", "hotkey ", "scroll ")),
                     )
                 ):
                     if not self.local and len(lines) == 1:

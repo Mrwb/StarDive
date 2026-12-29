@@ -154,8 +154,8 @@ def _desktop_profile(cfg: Config, overrides: dict, app_spec: str | None) -> None
     app = os.environ.get("FREEFALL_EXIT_WITH_APP") == "1"
     spec = app_spec if app and app_spec else cfg.provider
     vendor = split_spec(spec)[0]
-    if vendor == "deepseek" and app and os.environ.get("STARDIVE_DESKTOP_UI") == "1":
-        # The Windows task dialog authorizes only this visual planner.
+    if vendor == "deepseek" and app:
+        # Desktop app launches authorize only the disclosed visual planner.
         cfg.provider = spec
         cfg.provider_note = ""
         cfg.confirmations = True

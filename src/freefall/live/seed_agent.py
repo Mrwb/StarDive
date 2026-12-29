@@ -10,7 +10,7 @@ from collections import deque
 from contextlib import suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from . import spoken_decision
 from .. import __version__, draw
@@ -298,11 +298,12 @@ class SeedAction:
             # No input from the previous app, including calls already in the queue.
             self.agent._forget()
             if self.agent._mode == "drive":
-                self.agent._opening = (opened_app or cmd.args["text"], opened_bundle)
-                if windows_desktop_open(self.agent.s):
-                    from ..server import windows_click
-
-                    self.agent._opening_windows_fg = windows_click.foreground_key(windows_click.foreground())
+                wire_bundle = opened_bundle
+                if wire_bundle is None and windows_desktop_open(self.agent.s):
+                    candidate = self.agent.s.state.get("frontmost_bundle")
+                    if isinstance(candidate, str) and candidate:
+                        wire_bundle = candidate
+                self.agent._opening = (opened_app or cmd.args["text"], wire_bundle)
             return
         if cmd.verb in {"click", "double"}:
             # An ACK says the click was dispatched, not where the caret landed.
@@ -451,7 +452,6 @@ class SeedRealtimeAgent(LiveAgent):
         self._history: deque[Frame] = deque(maxlen=24)
         self._duplicate_frames = 0
         self._opening: tuple[str, str | None] | None = None
-        self._opening_windows_fg: Any = None
         self._recent_tools: deque[dict] = deque(maxlen=24)
         self._click: Click | None = None
         self._last_posted_client_t: float | None = None
@@ -1116,7 +1116,6 @@ class SeedRealtimeAgent(LiveAgent):
         self._record("views_reset", count=len(self._views), had_click=self._click is not None)
         self._encoder = ViewEncoder()
         self._opening = None
-        self._opening_windows_fg = None
         self._click = None
         self.refs.clear()
         self._views.clear()
@@ -1761,18 +1760,15 @@ class SeedRealtimeAgent(LiveAgent):
         if self._opening is not None:
             app, bundle = self._opening
             front = self.s.state.get("frontmost_app")
-            if self._opening_windows_fg is not None:
-                from ..server import windows_click
-
-                matched = windows_click.foreground_key(windows_click.foreground()) == self._opening_windows_fg
-            elif bundle:
+            if bundle:
                 matched = self.s.state.get("frontmost_bundle") == bundle
+            elif isinstance(front, str) and front:
+                matched = front.casefold() == app.casefold().removesuffix(".app")
             else:
-                matched = isinstance(front, str) and front.casefold() == app.casefold().removesuffix(".app")
+                matched = windows_desktop_open(self.s) and bool(self.s.state.get("frontmost_bundle"))
             if not matched:
                 return None, "app_not_in_front"
             self._opening = None
-            self._opening_windows_fg = None
         if isinstance(cmd, Command):
             if cmd.verb in _POINTER:
                 if action.pixel_target:

@@ -315,7 +315,7 @@ def test_windows_planner_timeout_is_bounded_and_retryable_before_output(monkeypa
     from freefall.providers.ark import ArkProvider
     from freefall.providers.base import ProviderError, StreamTiming, blip_delay
 
-    monkeypatch.setenv("STARDIVE_DESKTOP_UI", "1")
+    monkeypatch.delenv("STARDIVE_DESKTOP_UI", raising=False)
     seen_timeouts = []
 
     class FakeClient:
@@ -344,7 +344,7 @@ def test_windows_planner_timeout_is_bounded_and_retryable_before_output(monkeypa
         return exc.value
 
     err = asyncio.run(call_real_sse())
-    assert seen_timeouts == [_http.WINDOWS_PLANNER_TIMEOUT]
+    assert seen_timeouts == [_http.PLANNER_TIMEOUT]
     assert "internal-upstream-diagnostic-marker" not in str(err)
     assert "internal-upstream-diagnostic-marker" not in repr(err.__cause__)
     assert blip_delay(err) is not None
