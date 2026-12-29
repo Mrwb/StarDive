@@ -368,7 +368,7 @@ def test_late_reply_is_not_an_instruction_after_context_changes(session, monkeyp
             await s.call("set_mode", mode="background")
             assert not s.live
         elif during == "share":
-            s.target_app = "Different window"
+            s.display = 2
         elif during == "other_task":
             s.job = asyncio.create_task(asyncio.sleep(0))
             await s.job
@@ -889,16 +889,10 @@ def test_windows_live_native_open_needs_exact_receipt(session, monkeypatch, rece
         s = session
         s.cfg.provider = RAIXIS_SEED
         s.platform, s.mode, s.modes, s.owner = "windows", "drive", {"drive"}, True
-        records, lines, reads = [], [], []
-        s.capabilities = set(s.capabilities) | {"ax.query"}
+        lines, reads, sent = [], [], []
+        s.owner_proof = "verified"
+        s.capabilities.update({"ax.query", "input.open_app"})
 
-        def desktop_send(event, **data):
-            records.append((event, data))
-            if event == "ack" and receipt == "verified":
-                # The client supplies a new shared frame after the launch receipt.
-                asyncio.get_running_loop().call_soon(s.media, frame(seq=18, color="blue"))
-
-        s.desktop = SimpleNamespace(send=desktop_send, surface=lambda *_: None)
         live = s.live = ark.ArkConversation(s, RAIXIS_SEED, verified_logged_in=True)
         original = s.ws.send
 
@@ -912,8 +906,11 @@ def test_windows_live_native_open_needs_exact_receipt(session, monkeypatch, rece
                 return await original(raw)
             for cmd in msg["data"]["cmds"]:
                 lines.append(cmd["line"])
+                sent.append(cmd["cmd_id"])
                 observed = {"via": "windows-app", "open": "app", "opened_app": "微信" if receipt == "other" else "飞书"}
                 s.resolve(cmd["cmd_id"], {"ok": True, "observed": None if receipt == "missing" else observed})
+                if receipt == "verified":
+                    asyncio.get_running_loop().call_soon(s.media, frame(seq=18, color="blue"))
 
         async def submit():
             await s.start("打开飞书", provider=live.backend.name)
@@ -925,32 +922,28 @@ def test_windows_live_native_open_needs_exact_receipt(session, monkeypatch, rece
             live.turn = asyncio.create_task(submit())
             await asyncio.wait_for(live.turn, 4)
             assert lines == ['open "飞书"']
-            done = [m for e, m in records if e == "live" and m.get("state") == "done"]
-            assert len(done) == int(receipt == "verified")
-            assert reads == ([m["cmd_id"] for e, m in records if e == "ack"] if receipt == "verified" else [])
+            assert reads == (sent if receipt == "verified" else [])
             assert bool(events(s, "error")) == (receipt != "verified")
         finally:
-            s.desktop = None
             await s.close()
 
     asyncio.run(run())
 
 
 @pytest.mark.parametrize(
-    "request_text,mode,private,owner,expected",
+    "request_text,mode,owner,expected",
     [
-        ("打开计算器", "drive", False, True, "open"),
-        ("向下滚动", "drive", False, True, "scroll"),
-        ("打开飞书，查看未读消息", "drive", False, True, "planner"),
-        ("打开飞书", "background", False, True, "planner"),
-        ("打开飞书", "drive", True, True, "planner"),
-        ("打开飞书", "drive", False, False, "planner"),
-        ("open https://example.com", "drive", False, True, "planner"),
-        ('type "secret"', "drive", False, True, "planner"),
-        ("press enter", "drive", False, True, "planner"),
+        ("打开计算器", "drive", True, "open"),
+        ("向下滚动", "drive", True, "scroll"),
+        ("打开飞书，查看未读消息", "drive", True, "planner"),
+        ("打开飞书", "background", True, "planner"),
+        ("打开飞书", "drive", False, "planner"),
+        ("open https://example.com", "drive", True, "planner"),
+        ('type "secret"', "drive", True, "planner"),
+        ("press enter", "drive", True, "planner"),
     ],
 )
-def test_windows_live_route(session, monkeypatch, request_text, mode, private, owner, expected):
+def test_windows_live_route(session, monkeypatch, request_text, mode, owner, expected):
     from freefall.config import RAIXIS_SEED
 
     class Planner(Exception):
@@ -964,8 +957,8 @@ def test_windows_live_route(session, monkeypatch, request_text, mode, private, o
         s.cfg.provider = RAIXIS_SEED
         s.platform, s.mode, s.modes, s.owner = "windows", mode, {mode}, owner
         s.desktop = SimpleNamespace()
-        if private:
-            s.target_app, s.capture_mode = "Sample", "app"
+        s.owner_proof = "verified"
+        s.capabilities.add("input.open_app")
         live = s.live = ark.ArkConversation(s, RAIXIS_SEED, verified_logged_in=True)
         monkeypatch.setattr(s, "_require_key_async", planning)
         monkeypatch.setattr(s, "start_instant", lambda text, intent, *args, **kwargs: intent.kind)
@@ -1001,33 +994,34 @@ def test_windows_preview_rechecks_the_utterance_scope(session, change, expected)
         live = s.live
         calls = []
 
-        def stage(event, **data):
-            if event == "speech_stage" and data["stage"] == "preview":
+        def stage(name, text=""):
+            del text
+            if name == "preview":
                 calls.append("preview")
 
         async def filtered(pcm):
             calls.append("filter")
             if change == "filtered":
-                s.target_app = "Other"
+                s.display = 2
             return pcm
 
         async def draft(pcm, rate):
             calls.append("local")
             if change == "decoded":
-                s.target_app = "Other"
+                s.display = 2
             return "本机草稿"
 
-        s.desktop = SimpleNamespace(send=stage)
+        live._stage = stage
         live.microphone = SimpleNamespace()
         live._preview_audio = filtered
         live.captioner = SimpleNamespace(transcribe=draft)
         try:
             microphone(s, WORD)
             if change == "before_queue":
-                s.target_app = "Other"
+                s.display = 2
             microphone(s, SILENCE[: 960 * 2 * 8])
             if change == "queued":
-                s.target_app = "Other"
+                s.display = 2
             if change == "discard":
                 live._discard_audio(gap=True)
             if live._preview is not None:
@@ -1035,7 +1029,6 @@ def test_windows_preview_rechecks_the_utterance_scope(session, change, expected)
             assert calls == expected
             assert not events(s, "live.transcript") and not events(s, "computer.commands")
         finally:
-            s.desktop = None
             await s.close()
 
     asyncio.run(run())
@@ -1059,7 +1052,7 @@ def test_windows_current_preview_can_arrive_during_recognition(session, monkeypa
             return ""
 
         monkeypatch.setattr(ark, "recognize", recognize)
-        s.desktop = SimpleNamespace(send=lambda event, **data: stages.append(data.get("stage")))
+        live._stage = lambda name, text="": stages.append(name)
         live.microphone = SimpleNamespace(process=lambda pcm: pcm)
         live.captioner = SimpleNamespace(transcribe=draft)
         try:
@@ -1072,7 +1065,6 @@ def test_windows_current_preview_can_arrive_during_recognition(session, monkeypa
             assert stages[-1] == "ignored"
         finally:
             finish.set()
-            s.desktop = None
             await s.close()
 
     asyncio.run(run())
@@ -1080,9 +1072,7 @@ def test_windows_current_preview_can_arrive_during_recognition(session, monkeypa
 
 def test_windows_skips_a_queued_draft_after_the_next_phrase_starts(session, monkeypatch):
     from freefall import raixis_auth
-    from freefall.audio import local_speech
     from freefall.config import RAIXIS_SEED
-    from freefall.server import windows_ui
 
     s = session
     filtered, final, drafts = [], [], []
@@ -1100,26 +1090,23 @@ def test_windows_skips_a_queued_draft_after_the_next_phrase_starts(session, monk
         return "本机草稿"
 
     def packets(sample, count):
-        payload = base64.b64encode(sample * 1024).decode("ascii")
+        chunk = sample * 1024
         for _ in range(count):
-            windows_ui._receive({"pcm": payload})
+            s.live.feed_audio(chunk)
 
     monkeypatch.setenv("STARDIVE_LIVE", "1")
-    monkeypatch.setenv("STARDIVE_FILTER_MIC", "1")
-    monkeypatch.setenv("STARDIVE_SPEAKER", "off")
-    monkeypatch.setattr(windows_ui, "_session", s)
-    monkeypatch.setattr(windows_ui, "take_microphone", lambda: SimpleNamespace(process=process))
     monkeypatch.setattr(raixis_auth, "is_logged_in", lambda: True)
-    monkeypatch.setattr(local_speech, "preload", lambda _: None)
-    monkeypatch.setattr(local_speech.LocalTranscription, "transcribe", staticmethod(caption))
     monkeypatch.setattr(ark, "recognize", recognize)
     s.owner = True
     s.cfg.provider = s.cfg.live_provider = s.cfg.stt = RAIXIS_SEED
-    s.desktop = SimpleNamespace(send=lambda *a, **kw: None)
 
     async def run():
         try:
             await s.live_start()
+            s.live.microphone = SimpleNamespace(process=process)
+            s.live.vad.pre_blocks = 13
+            s.live.vad.min_db = -58.0
+            s.live.captioner = SimpleNamespace(transcribe=caption)
             # Both utterances have arrived before the preview task gets a turn.
             for sample in (b"\x00\x20", b"\x00\x30"):
                 packets(sample, 10)
@@ -1130,7 +1117,6 @@ def test_windows_skips_a_queued_draft_after_the_next_phrase_starts(session, monk
             assert filtered == final and not drafts
             assert not events(s, "live.transcript") and not events(s, "computer.commands")
         finally:
-            s.desktop = None
             await s.close()
 
     asyncio.run(run())
@@ -1143,7 +1129,7 @@ def test_windows_preview_cannot_act_or_overwrite_final(session, monkeypatch, mat
         await s.live_start(ARK_SEED)
         live = s.live
         stages = []
-        s.desktop = SimpleNamespace(send=lambda event, **m: stages.append(m.get("stage")))
+        live._stage = lambda name, text="": stages.append(name)
         waiting, release = asyncio.Event(), asyncio.Event()
         calls = []
 
@@ -1175,7 +1161,6 @@ def test_windows_preview_cannot_act_or_overwrite_final(session, monkeypatch, mat
             assert stages[-1] == "ignored" and "preview" not in stages
             assert not events(s, "live.transcript") and not events(s, "computer.commands")
         finally:
-            s.desktop = None
             await s.close()
 
     asyncio.run(run())
@@ -1335,7 +1320,7 @@ def test_voice_proposal_needs_current_card_and_client_reply(session, monkeypatch
                 await hear("允许本次")
                 assert not proposals()
                 await s.emit("say", text="等待确认")
-                for words, expected in [("允许本次。", "允许本次"), ("Allow once.", "allow once")]:
+                for words, expected in [("允许本次。", "允许本次"), ("Allow once.", "allow once"), ("确定。", "确定")]:
                     await hear(words)
                     assert proposals()
                     assert proposals()[-1] == dict(
@@ -1353,5 +1338,45 @@ def test_voice_proposal_needs_current_card_and_client_reply(session, monkeypatch
                 assert not proposals()
             assert s.job is job and bool(events(s, "computer.commands")) == (not withdraw)
             await s.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "status,expected",
+    [
+        (402, "积分不足"),
+        (401, "登录已过期"),
+        (403, "语音权限"),
+    ],
+)
+@pytest.mark.parametrize("with_mic_filter", [False, True])
+def test_ark_live_stops_listening_with_chinese_reason_on_401_402_403(
+    session, monkeypatch, status, expected, with_mic_filter
+):
+    from freefall.providers.base import ProviderError
+
+    async def run():
+        s = session
+
+        async def fail_recognize(*_args, **_kwargs):
+            raise ProviderError(f"Raixis HTTP {status}", status=status, vendor="raixis")
+
+        monkeypatch.setattr(ark, "recognize", fail_recognize)
+        await s.live_start(ARK_SEED)
+        agent = s.live
+        assert agent is not None
+        if with_mic_filter:
+            agent.microphone = SimpleNamespace(process=lambda pcm: pcm)
+        microphone(s)
+        async with asyncio.timeout(2):
+            while s.live is not None:
+                await asyncio.sleep(0.01)
+        errs = events(s, "error")
+        states = events(s, "live.state")
+        assert errs and expected in errs[-1]["message"]
+        assert states and states[-1]["on"] is False
+        assert expected in (states[-1].get("error") or "")
+        await s.close()
 
     asyncio.run(run())

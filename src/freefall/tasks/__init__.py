@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
+import stat
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -49,9 +51,35 @@ class TaskStore:
 
     def __init__(self, path: str | Path = ":memory:", session: str = "", next_id: Callable[[], int] | None = None):
         in_memory = str(path) == ":memory:"
+        self._db_path = None if in_memory else str(path)
         if not in_memory:
+            db_path = Path(path)
+            parent = db_path.parent
+            if parent.is_symlink():
+                raise PermissionError(f"TaskStore directory must not be a symlink: {parent}")
+            for candidate in (
+                db_path,
+                Path(f"{db_path}-wal"),
+                Path(f"{db_path}-shm"),
+                Path(f"{db_path}-journal"),
+            ):
+                if candidate.is_symlink():
+                    raise PermissionError(f"TaskStore database file must not be a symlink: {candidate}")
             # Private like the brain's control socket, which shares this folder.
-            Path(path).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if os.name == "posix":
+                uid = os.getuid()
+                pstat = os.lstat(parent)
+                if not stat.S_ISDIR(pstat.st_mode):
+                    raise PermissionError(f"TaskStore parent is not a directory: {parent}")
+                if pstat.st_uid != uid:
+                    raise PermissionError(f"TaskStore directory is not owned by current user: {parent}")
+                if (pstat.st_mode & 0o777) != 0o700:
+                    os.chmod(parent, 0o700)
+                if db_path.exists():
+                    dstat = os.lstat(db_path)
+                    if not stat.S_ISREG(dstat.st_mode) or dstat.st_uid != uid:
+                        raise PermissionError(f"TaskStore database must be an owner-regular file: {db_path}")
         self.db = sqlite3.connect(str(path))
         try:
             self.db.executescript(SCHEMA)
@@ -60,12 +88,39 @@ class TaskStore:
                 self.db.execute("CREATE INDEX notes_by_task ON notes(task_id)")
                 # Observe reads all open tasks and walks finished IDs backwards.
                 self.db.execute("CREATE INDEX tasks_by_status ON tasks(status)")
+            else:
+                self._harden_db_files()
         except BaseException:
             # Construction failed before the caller could register close().
             self.db.close()
             raise
         self.session = session
         self.next_id = next_id
+
+    def _harden_db_files(self) -> None:
+        """Probe sidecars on each write because journal mode can change after construction."""
+        if self._db_path is None or os.name != "posix":
+            return
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        uid = os.getuid()
+
+        def needs_chmod(st: os.stat_result) -> bool:
+            return stat.S_ISREG(st.st_mode) and st.st_uid == uid and stat.S_IMODE(st.st_mode) != 0o600
+
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            candidate = self._db_path + suffix
+            try:
+                if not needs_chmod(os.lstat(candidate)):
+                    continue
+                fd = os.open(candidate, flags)
+                try:
+                    # The path may have changed since lstat. Only trust the opened file for chmod.
+                    if needs_chmod(os.fstat(fd)):
+                        os.fchmod(fd, 0o600)
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
 
     def close(self) -> None:
         self.db.close()
@@ -81,7 +136,7 @@ class TaskStore:
         # committed).
         new_id = self.next_id() if self.next_id else None  # None: AUTOINCREMENT
         status = "queued"
-        with self.db:  # one transaction: both changes, or neither
+        with self.db:
             if activate or self.active() is None:
                 self._deactivate()
                 status = "active"
@@ -89,7 +144,8 @@ class TaskStore:
                 "INSERT INTO tasks (id, title, status, created, updated) VALUES (?,?,?,?,?)",
                 (new_id, title, status, now, now),
             )
-        self.log("task_add", title, cur.lastrowid)
+            self._insert_history("task_add", title, cur.lastrowid)
+        self._harden_db_files()
         return Task(cur.lastrowid, title, status)
 
     def _deactivate(self) -> None:
@@ -103,21 +159,23 @@ class TaskStore:
     def activate(self, task_id: int, *, revision: str | None = None) -> Task | None:
         if self.get(task_id) is None:
             return None
-        self._deactivate()
-        self.db.execute(
-            "UPDATE tasks SET status='active', title=COALESCE(?,title), updated=? WHERE id=?",
-            (revision, time.time(), task_id),
-        )
-        self.db.commit()
-        self.log("task_activate", "", task_id)
+        with self.db:
+            self._deactivate()
+            self.db.execute(
+                "UPDATE tasks SET status='active', title=COALESCE(?,title), updated=? WHERE id=?",
+                (revision, time.time(), task_id),
+            )
+            self._insert_history("task_activate", "", task_id)
+        self._harden_db_files()
         return self.get(task_id)
 
     def done(self, task_id: int) -> Task | None:
         if self.get(task_id) is None:
             return None
-        self.db.execute("UPDATE tasks SET status='done', updated=? WHERE id=?", (time.time(), task_id))
-        self.db.commit()
-        self.log("task_done", "", task_id)
+        with self.db:
+            self.db.execute("UPDATE tasks SET status='done', updated=? WHERE id=?", (time.time(), task_id))
+            self._insert_history("task_done", "", task_id)
+        self._harden_db_files()
         return self.get(task_id)
 
     def get(self, task_id: int) -> Task | None:
@@ -176,6 +234,7 @@ class TaskStore:
         """Save to the chosen task. An unassigned note stays unassigned."""
         self.db.execute("INSERT INTO notes (task_id, text, created) VALUES (?,?,?)", (task_id, text, time.time()))
         self.db.commit()
+        self._harden_db_files()
 
     def notes(self, task_id: int | None = None, limit: int = 10) -> list[str]:
         if task_id is None:
@@ -185,11 +244,15 @@ class TaskStore:
         return [r[0] for r in rows][::-1]
 
     def log(self, kind: str, text: str, task_id: int | None = None) -> None:
+        with self.db:
+            self._insert_history(kind, text, task_id)
+        self._harden_db_files()
+
+    def _insert_history(self, kind: str, text: str, task_id: int | None) -> None:
         self.db.execute(
             "INSERT INTO history (task_id, session, kind, text, created) VALUES (?,?,?,?,?)",
             (task_id, self.session, kind, text, time.time()),
         )
-        self.db.commit()
 
     def summary(self) -> str:
         rows = self.db.execute("SELECT id, title, status FROM tasks WHERE status!='done' ORDER BY id")

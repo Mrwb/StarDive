@@ -5,6 +5,7 @@ import base64
 import json
 import threading
 from io import BytesIO
+from pathlib import Path
 from unittest.mock import AsyncMock, Mock
 
 import brain_host
@@ -16,10 +17,12 @@ from freefall.capture import encode_jpeg
 from freefall.config import Config
 from freefall.elements import ElementTable
 from freefall.live import qwen_direct
+from freefall.live.qwen_duplex import Speech
 from freefall.server import session
 from freefall.server.dispatch import LiveStep, _approval_mismatch, _copy_view_changed
 from freefall.server.session import HEADER, Session
-from freefall.skydive.vision import REALTIME_MAX_IMAGE_BYTES, compute_tile_dimensions, scale_frame
+from freefall.stardive.adapters.qwen_realtime import QwenRealtimeAdapter
+from freefall.stardive.vision import REALTIME_MAX_IMAGE_BYTES, compute_tile_dimensions, scale_frame
 from freefall.types import Frame
 
 
@@ -40,6 +43,15 @@ def mac(tmp_path, monkeypatch):
 
 def packet(seq, size=(1088, 704)):
     return HEADER.pack(1, float(seq), seq) + encode_jpeg(Image.new("RGB", size, "blue"))
+
+
+def test_cruise_size_matches_swift_tile_grid():
+    cases = json.loads((Path(__file__).parent / "fixtures" / "tile_grid_parity.json").read_text(encoding="utf-8"))
+    assert len(cases) >= 25
+    for case in cases:
+        scale = case["scale"]
+        size = compute_tile_dimensions(int(case["widthPt"] * scale), int(case["heightPt"] * scale))
+        assert size[:2] == (case["width"], case["height"]), case
 
 
 def test_cruise_jpeg_passes_through_unchanged():
@@ -213,6 +225,66 @@ def test_live_step_skips_ax_wait_and_planner_setup(mac, monkeypatch, tmp_path):
         assert mac.brain(planning=True).instructions.lines == (text,)
 
 
+def test_command_receipt_precedes_the_waiter_resuming(mac, monkeypatch):
+    # A JPEG can be read after the result but before the waiting dispatcher runs.
+    now = 0.0
+    monkeypatch.setattr(mac.clock, "now", lambda: now)
+    mac.media(packet(1))
+    mac.ring.newest().meta.update(meta_received=True, windows=1, scale=2)
+    step = LiveStep(mac.ring.newest(), mac.mode)
+
+    async def reply(raw):
+        nonlocal now
+        msg = json.loads(raw)
+        if msg["type"] == "computer.commands":
+            (cmd,) = msg["data"]["cmds"]
+            now = 0.01
+            result = {"cmd_id": cmd["cmd_id"], "ok": True, "at": 1.5}
+            await mac.receive(json.dumps({"type": "computer.command.results", "data": {"results": [result]}}))
+            now = 0.02
+            mac.media(packet(2))
+            now = 0.03
+
+    mac.ws.send.side_effect = reply
+    asyncio.run(mac.live_act(["click 120 100"], step=step))
+    assert step.sent, step.error
+    assert step.client_at == 1.5
+    assert step.acknowledged_at == 0.01 < mac.ring.newest().t
+
+
+def test_activation_waits_for_late_capture_time(mac):
+    from types import SimpleNamespace
+
+    from freefall.server.dispatch import SessionBrain
+
+    async def run():
+        mac.media(packet(1))
+        frame = mac.ring.newest()
+        sink = SimpleNamespace(s=mac, last_input_seq=0, last_input_clock=(frame.t - 0.01, 0.5), open_receipt="open")
+        mac.capabilities.add("ax.query")
+        brain = SimpleNamespace(executor=sink, _stopping=lambda: False)
+        mac.request = AsyncMock(return_value={"open_state": "foreground"})
+        checking = asyncio.create_task(SessionBrain._activation_state(brain))
+        try:
+            await asyncio.sleep(0)
+            assert not mac.request.called
+            frame.meta.update(meta_received=True, captured=0.5)
+            mac.ring.notify()
+            await asyncio.sleep(0)
+            assert not mac.request.called
+            # The second frame has complete metadata, but no optional capture clock.
+            mac.media(packet(2))
+            mac.ring.newest().meta.update(meta_received=True)
+            mac.ring.notify()
+            assert await asyncio.wait_for(checking, 1) == "confirmed"
+            mac.request.assert_awaited_once()
+        finally:
+            checking.cancel()
+            await asyncio.gather(checking, return_exceptions=True)
+
+    asyncio.run(run())
+
+
 def test_live_step_without_owner_proof_keeps_risk_checks(mac):
     mac.owner = False
     mac.media(packet(1))
@@ -282,6 +354,34 @@ def test_socket_validation_never_decodes_full_pixels_on_loop(mac, monkeypatch):
     assert (mac.ring.newest().width, mac.ring.newest().height) == (1088, 704)
 
 
+@pytest.mark.parametrize("inline", [False, True])
+def test_frame_age_includes_jpeg_validation(mac, monkeypatch, inline):
+    decoded = threading.Event()
+    validate = session._jpeg_size
+
+    def measured(payload):
+        size = validate(payload)
+        decoded.set()
+        return size
+
+    monkeypatch.setattr(mac.clock, "now", lambda: 0.325 if decoded.is_set() else 0.0)
+    monkeypatch.setattr(session, "_jpeg_size", measured)
+    msg = packet(1)
+    if inline:
+        mac.media(msg)
+    else:
+        asyncio.run(mac.receive(msg))
+    first = mac.ring.newest()
+    assert decoded.is_set() and first.t == 0.0
+    assert first.meta["client_ts"] == 1.0
+
+    # An identical JPEG is a new observation with its own receipt time.
+    asyncio.run(mac.receive(HEADER.pack(1, 2.0, 2) + msg[HEADER.size :]))
+    latest = mac.ring.newest()
+    assert latest.t == 0.325 and latest.jpeg == first.jpeg and not latest.changed
+    assert mac.ring.last_changed_t == first.t
+
+
 @pytest.mark.parametrize("boundary", ["stop", "hold"])
 def test_pending_validation_cannot_resume_an_invalidated_view(mac, monkeypatch, boundary):
     async def run():
@@ -314,16 +414,21 @@ def test_pending_validation_cannot_resume_an_invalidated_view(mac, monkeypatch, 
     asyncio.run(run())
 
 
-@pytest.mark.parametrize("case", ["aligned", "legacy", "over_cap"])
-def test_live_scaling_offloads_only_misses(mac, monkeypatch, case):
-    from test_qwen_direct_session import _StubAdapter
-
+def _cruise_packet(case):
     msg = packet(0, (1280, 831) if case == "legacy" else (1088, 704))
     if case == "over_cap":
         # Valid JPEG comments push an otherwise aligned frame over the wire limit.
         comment = b"\xff\xfe" + (64002).to_bytes(2, "big") + b"x" * 64000
         offset = HEADER.size + 2
         msg = msg[:offset] + comment * 3 + msg[offset:]
+    return msg
+
+
+@pytest.mark.parametrize("case", ["aligned", "legacy", "over_cap"])
+def test_live_scaling_offloads_only_misses(mac, monkeypatch, case):
+    from test_qwen_direct_session import _StubAdapter
+
+    msg = _cruise_packet(case)
     workers = []
     loop_thread = threading.get_ident()
 
@@ -351,6 +456,118 @@ def test_live_scaling_offloads_only_misses(mac, monkeypatch, case):
         assert workers == []
     else:
         assert len(workers) == 1 and workers[0] != loop_thread
+
+
+def _preview_agent(mac, case):
+    mac.media(_cruise_packet(case))
+    agent = qwen_direct.QwenDirectLiveAgent(mac, adapter=QwenRealtimeAdapter("offline"), db_path=":memory:")
+    agent.duplex.transport.commit = AsyncMock()
+    agent.duplex.current = Speech(authority=(), key=(0, "1"), onset=0, busy=False)
+    return agent
+
+
+@pytest.mark.parametrize("case", ["aligned", "legacy", "over_cap"])
+def test_duplex_preview_reuses_jpeg_or_decodes_off_loop(mac, monkeypatch, case):
+    async def run():
+        agent = _preview_agent(mac, case)
+        duplex = agent.duplex
+        speech = duplex.current
+        frame = mac.ring.newest()
+        opened = []
+        image_open = Image.open
+
+        def record_open(*args, **kwargs):
+            opened.append(threading.get_ident())
+            return image_open(*args, **kwargs)
+
+        try:
+            monkeypatch.setattr(Image, "open", record_open)
+            duplex.preview(speech)
+            await speech.preview
+            duplex.transport.commit.assert_awaited_once()
+            sent = duplex.transport.commit.await_args.kwargs["frame"]
+            assert (sent.seq, sent.frame_ts, sent.tier) == (frame.seq, frame.t, "cruise")
+            assert (sent.width, sent.height) == (1088, 704)
+            assert len(sent.jpeg) <= REALTIME_MAX_IMAGE_BYTES
+            if case == "aligned":
+                assert sent.jpeg is frame.jpeg and not opened
+            else:
+                assert opened and threading.get_ident() not in opened
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("transition", ["cleared", "replaced", "epoch", "cancel", "finalized"])
+def test_duplex_preview_rechecks_speech_after_scaling(mac, monkeypatch, transition):
+    async def run():
+        agent = _preview_agent(mac, "legacy")
+        duplex = agent.duplex
+        speech = duplex.current
+        duplex.owner = speech
+        speech.eou.pcm_buf.extend(bytes(640))
+        run_vision = agent._run_vision
+
+        async def transition_before_return(*args, **kwargs):
+            result = await run_vision(*args, **kwargs)
+            if transition == "cleared":
+                duplex.current = None
+            elif transition == "epoch":
+                duplex.wire_epoch += 1
+            elif transition == "cancel":
+                agent._cancel_event.set()
+            else:
+                speech.eou.pcm_buf.extend(bytes(640))
+                speech.eou.commit()
+                duplex.current = None
+                if transition == "replaced":
+                    duplex.current = Speech(authority=(), key=(0, "2"), onset=1, busy=False)
+            return result
+
+        monkeypatch.setattr(agent, "_run_vision", transition_before_return)
+        try:
+            duplex.preview(speech)
+            await speech.preview
+            if transition == "finalized":
+                duplex.transport.commit.assert_awaited_once()
+                assert duplex.transport.commit.await_args.kwargs["audio_pcm"] == bytes(640)
+            else:
+                duplex.transport.commit.assert_not_awaited()
+                assert speech.preview is None
+                assert not agent.context.previewing
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("action", ["cancel_tools", "voice_stop", "revoke_memory"])
+def test_duplex_preview_commits_new_speech_after_prior_cancel(mac, action):
+    async def run():
+        agent = _preview_agent(mac, "aligned")
+        await agent.start()
+        try:
+            if action == "cancel_tools":
+                agent.cancel_tools()
+            elif action == "voice_stop":
+                agent._interrupt_for_voice(stop=True)
+            else:
+                agent.revoke_memory()
+            await asyncio.sleep(0)
+            duplex = agent.duplex
+            duplex.transport.commit = AsyncMock()
+            speech = Speech(agent._capture_authority(), (duplex.epoch, "100"), 10.0, False)
+            speech.eou.pcm_buf.extend(bytes(640))
+            duplex.current = duplex.owner = speech
+            duplex.wire_epoch += 1
+            duplex.preview(speech)
+            await speech.preview
+            duplex.transport.commit.assert_awaited_once()
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize(

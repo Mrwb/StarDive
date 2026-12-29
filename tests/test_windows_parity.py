@@ -25,6 +25,44 @@ def listing(key, title, *rows):
     return ElementTable(key, 1, 300, 200, elements)
 
 
+@pytest.mark.parametrize(
+    "change",
+    ["ready", "missing_cap", "missing_owner", "missing_proof", "background"],
+)
+def test_native_open_requires_verified_full_screen_drive(monkeypatch, change):
+    from freefall.commands import Command, quote
+
+    async def run():
+        s = session(monkeypatch)
+        s.owner = change != "missing_owner"
+        s.owner_proof = None if change == "missing_proof" else "verified"
+        if change != "missing_cap":
+            s.capabilities.add("input.open_app")
+        if change == "background":
+            s.mode = "background"
+        s.modes = {s.mode}
+        s.request = AsyncMock()
+        s._require_key_async = AsyncMock(side_effect=ValueError("planner"))
+        s.start_instant = Mock(return_value="instant")
+        b = s.brain(planning=True, model=FakeProvider())
+        assert any('open "Exact display name"' in hint for hint in b.hints) == (change == "ready")
+        if change == "ready":
+            assert await s.start("打开计算器", user=True) == "instant"
+            assert s.start_instant.call_args.args[1].kind == "open"
+            names = [r"C:\Tools\App.exe", "https://example.org", "App --flag"]
+        else:
+            names = ["计算器"]
+        for name in names:
+            with pytest.raises(ValueError, match="planner"):
+                await s.start("open " + name, user=True)
+            cmd = Command("open", {"text": name}, "open " + quote(name))
+            result = await b.executor.execute(cmd, s.ring.newest())
+            assert result.error == "unsupported_app"
+        s.request.assert_not_awaited()
+
+    asyncio.run(run())
+
+
 def test_explorer_verified_by_directory_and_row():
     parent, child, other = "a" * 16, "b" * 16, "c" * 16
     source = listing(parent, "Parent", (child, "测试"))
@@ -58,23 +96,22 @@ def session(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "error,reason",
+    "error",
     [
-        ("off_target_window: the target app is not in front", "key_not_sent"),
-        ("off_target_window: another window came to the front while typing", "typing_interrupted"),
-        ("off_target_window", "off_target_window"),
-        ("no acknowledgement", "no_ack"),
+        "off_target_window: the target app is not in front",
+        "off_target_window: another window came to the front while typing",
+        "off_target_window",
+        "no acknowledgement",
     ],
 )
-def test_keyboard_failure_stops_and_preserves_reason(monkeypatch, error, reason):
+def test_keyboard_failure_stops_and_preserves_error(monkeypatch, error):
     from freefall.brain.loop import Brain
     from freefall.clock import ActionTiming
     from freefall.commands import parse_line
-    from freefall.server import dispatch
 
     async def run():
         s = session(monkeypatch)
-        s.desktop, s.owner = Mock(), True
+        s.owner, s.owner_proof = True, "verified"
         s.emit = AsyncMock()
         b = s.brain(planning=True, model=FakeProvider())
         b._check_workflow = True
@@ -89,41 +126,13 @@ def test_keyboard_failure_stops_and_preserves_reason(monkeypatch, error, reason)
             timing.extra.update(error=error, verdict="allow")
 
         monkeypatch.setattr(Brain, "_dispatch", refused)
-        marks = Mock()
-        monkeypatch.setattr(dispatch, "timeline_mark", marks)
         cmd = parse_line("press tab")
-        await b._dispatch(cmd, ActionTiming(1, 1, cmd.raw), frame)
+        timing = ActionTiming(1, 1, cmd.raw)
+        await b._dispatch(cmd, timing, frame)
         assert b.killswitch.stopped
-        marks.assert_any_call("command_result", cmd_id=s.cmd_id, verb="press", reason=reason)
+        assert timing.extra["error"] == error
         assert calls == ["press"]
         s.tasks.close()
-
-    asyncio.run(run())
-
-
-def test_gateway_history_is_local_and_cleared_on_capture_change(monkeypatch):
-    import json
-
-    from freefall.server import windows_click
-    from freefall.server.session import ArkConversation
-
-    async def run():
-        s = session(monkeypatch)
-        s.desktop, s.owner = Mock(), True
-        s.live = Mock(spec=ArkConversation)
-        s.cfg.provider = "raixis:test"
-        monkeypatch.setattr(windows_click, "foreground", lambda: 1)
-        for seq in range(2, 23):
-            frame = s.ring.push(Frame(b"fixture", 320, 180, s.clock.now()))
-            data = dict(seq=seq, display=1, scale=1, mapping_floor=max(0, seq - 15))
-            await s.receive(json.dumps(dict(type="media.frame.meta", data=data)))
-            assert s.click_history.frames[-1][0] is frame
-        assert len(s.click_history.frames) == 21 and s.mapping_floor == 7
-        s.mode = "background"
-        s.ring.push(Frame(b"fixture", 320, 180, s.clock.now()))
-        data["seq"] = 23
-        await s.receive(json.dumps(dict(type="media.frame.meta", data=data)))
-        assert s.click_history is None
 
     asyncio.run(run())
 
@@ -137,8 +146,7 @@ def test_visual_open_only_after_explicit_no_input(error, route, monkeypatch):
 
     async def run():
         s = session(monkeypatch)
-        s.desktop = Mock()
-        s.owner = True
+        s.owner, s.owner_proof = True, "verified"
         s.live = Mock(spec=ArkConversation)
         s.live.job = asyncio.current_task()
         s.cfg.provider = "raixis:test"
@@ -178,8 +186,7 @@ def test_visual_open_only_after_explicit_no_input(error, route, monkeypatch):
 def test_instant_followup_is_private_and_respects_memory(success, monkeypatch):
     async def run():
         s = session(monkeypatch)
-        s.desktop, s.desktop_memory = Mock(), Mock()
-        s.desktop_memory.context.return_value = ""
+        s._client_memory_enabled = True
         s.emit = s.fresh = s.publish_tasks = s.label = AsyncMock()
         text = "打开飞书"
         task = s.tasks.add(text, activate=True)
@@ -198,12 +205,11 @@ def test_instant_followup_is_private_and_respects_memory(success, monkeypatch):
         await s.run_instant(task, intent)
         del s.brain
         assert len(s.history) == 1
-        s.desktop.save_context.assert_called_once_with(s)
         b = s.brain(planning=True, model=FakeProvider())
         prompt = "\n".join(b.private_hints)
         assert text in prompt and "private diagnostic" not in prompt
         assert ("focus_unverified" in prompt) == (not success)
-        s.desktop_memory = None
+        s._client_memory_enabled = False
         assert not s.history
 
     asyncio.run(run())
@@ -215,7 +221,7 @@ def test_foreground_prompt_uses_element_table_budget(count, monkeypatch):
 
     async def run():
         s = session(monkeypatch)
-        s.desktop, s.owner = Mock(), True
+        s.owner, s.owner_proof = True, "verified"
         s.capabilities = {"ax.query"}
         b = s.brain(planning=True, model=FakeProvider())
         b.task = "找到工具栏中的目标"
@@ -225,7 +231,7 @@ def test_foreground_prompt_uses_element_table_budget(count, monkeypatch):
             for i in range(count)
         ]
         s.request = AsyncMock(return_value=dict(frame=[320, 180], windows=[[0, 0, 320, 180]], elements=items))
-        hints = await b._frame_hints(frame)
+        hints = await b._foreground_controls(s, frame)
         prompt = build_context(
             task=b.task, frame=frame, turn=1, max_turns=1, held="", confirmed=[], feedback=[], hints=hints
         )

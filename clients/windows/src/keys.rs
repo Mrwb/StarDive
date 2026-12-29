@@ -151,7 +151,7 @@ pub fn virtual_key(key: &str) -> Result<Vk, String> {
         return Ok(Vk::Code(*vk));
     }
     if let Some(n) = k.strip_prefix('f').and_then(|n| n.parse::<u16>().ok())
-        && (1..=12).contains(&n)
+        && (1..=24).contains(&n)
     {
         return Ok(Vk::Code(0x70 + n - 1));
     }
@@ -267,8 +267,11 @@ pub struct TypingWatch<'a> {
     pub modifiers: &'a dyn Fn(&Held) -> Result<(), String>,
     /// The window in front now.
     pub front: &'a dyn Fn() -> isize,
-    /// Private mode: whether that window is the bound app's (always true otherwise).
+    /// Bound target mode: whether that window is the bound app's.
     pub on_target: &'a dyn Fn(isize) -> bool,
+    /// Whether foreground HWND changes mid-line abort typing (true only for bound-target mode;
+    /// false in full-screen single-screen Drive so IME popups/candidate windows never abort typing).
+    enforce_window_lock: bool,
     input_at_start: u64,
     window: Option<isize>,
 }
@@ -281,11 +284,22 @@ impl<'a> TypingWatch<'a> {
         front: &'a dyn Fn() -> isize,
         on_target: &'a dyn Fn(isize) -> bool,
     ) -> Self {
+        Self::with_window_lock(user_input, modifiers, front, on_target, true)
+    }
+
+    pub fn with_window_lock(
+        user_input: &'a dyn Fn() -> u64,
+        modifiers: &'a dyn Fn(&Held) -> Result<(), String>,
+        front: &'a dyn Fn() -> isize,
+        on_target: &'a dyn Fn(isize) -> bool,
+        enforce_window_lock: bool,
+    ) -> Self {
         TypingWatch {
             user_input,
             modifiers,
             front,
             on_target,
+            enforce_window_lock,
             input_at_start: user_input(),
             window: None,
         }
@@ -305,14 +319,16 @@ impl<'a> TypingWatch<'a> {
         (self.modifiers)(held)?;
         let now = (self.front)();
         if !(self.on_target)(now) {
-            return Err("off_target_window: the target app is no longer in front".into());
+            return Err("off_target_window: the foreground window is outside the shared screen".into());
         }
-        match self.window {
-            None => self.window = Some(now),
-            Some(w) if w != now => {
-                return Err("off_target_window: another window came to the front while typing".into());
+        if self.enforce_window_lock {
+            match self.window {
+                None => self.window = Some(now),
+                Some(w) if w != now => {
+                    return Err("off_target_window: another window came to the front while typing".into());
+                }
+                Some(_) => {}
             }
-            Some(_) => {}
         }
         Ok(())
     }
@@ -373,7 +389,7 @@ pub const EXTRA_INFO: usize = freefall_client_core::safety::EVENT_TAG as usize;
 /// ([`held_vks`]) and are left out.
 pub fn modifier_guard(is_down: &dyn Fn(u16) -> bool, agent_holds: &[u16]) -> Result<(), String> {
     if MODIFIER_VKS.iter().any(|vk| !agent_holds.contains(vk) && is_down(*vk)) {
-        return Err("bad_command: release Shift, Ctrl, Alt and Win before StarDive types".into());
+        return Err("user_modifier_held: release Shift, Ctrl, Alt and Win before StarDive types".into());
     }
     Ok(())
 }
@@ -389,9 +405,9 @@ pub fn held_vks(held: &Held) -> Vec<u16> {
         .collect()
 }
 
-/// Private mode in drive: every point the pointer moves to, presses or
-/// scrolls at must be on the bound app's own window (`on_target`, from
-/// WindowFromPoint), and keys go out only while that app is in front
+/// Single-screen Drive boundary check: every point the pointer moves to,
+/// presses or scrolls at must lie on the shared display (`on_target`), and
+/// keys go out only while the foreground window is on the shared display
 /// (`keys_on_target`). Checked for the whole batch before anything is sent.
 /// Releasing (key up, button up) is always allowed. `cursor` is where the
 /// pointer is now.
@@ -414,7 +430,7 @@ pub fn require_on_target(
                 return Err("off_target_window".into());
             }
             PlannedEvent::KeyDown { .. } | PlannedEvent::Unicode { .. } if !keys_on_target => {
-                return Err("off_target_window: the target app is not in front".into());
+                return Err("off_target_window: the foreground window is outside the shared screen".into());
             }
             _ => {}
         }
@@ -442,6 +458,22 @@ pub fn drive(
     sleep: &mut dyn FnMut(u64),
     pause: &mut dyn FnMut(u64, &Held) -> Result<(), String>,
 ) -> Result<(), String> {
+    drive_checked(events, screen, layout, held, send, sleep, pause, &|| Ok(()))
+}
+
+/// Check at every pacing boundary, including a drag's ordinary sleeps.
+/// Release records bypass this check. Native dispatch rechecks after hit testing.
+#[allow(clippy::too_many_arguments)]
+pub fn drive_checked(
+    events: &[PlannedEvent],
+    screen: VirtualScreen,
+    layout: &dyn Fn(char) -> Option<i16>,
+    held: &mut Held,
+    send: &mut dyn FnMut(&[Record]) -> usize,
+    sleep: &mut dyn FnMut(u64),
+    pause: &mut dyn FnMut(u64, &Held) -> Result<(), String>,
+    check: &dyn Fn() -> Result<(), String>,
+) -> Result<(), String> {
     let (paced, gaps) = pace_typing(events);
     let events = &paced[..];
     let per_event: Vec<Vec<Record>> = events
@@ -450,6 +482,14 @@ pub fn drive(
         .collect::<Result<_, _>>()?;
     let mut i = 0;
     while i < events.len() {
+        if let Err(err) = check() {
+            let release = release_records(held, screen, layout);
+            held.clear();
+            if !release.is_empty() {
+                send(&release);
+            }
+            return Err(err);
+        }
         if let PlannedEvent::Sleep { ms } = events[i] {
             if !gaps[i] {
                 sleep(ms);
@@ -491,6 +531,12 @@ pub fn drive(
             held.clear();
             if !release.is_empty() {
                 send(&release);
+            }
+            if sent == 0 {
+                return Err(
+                    "post_permission_denied: SendInput was blocked (UIPI or a secure desktop); held keys released"
+                        .into(),
+                );
             }
             return Err("input: SendInput was blocked part way (UIPI or a secure desktop); held keys released".into());
         }
@@ -545,11 +591,24 @@ fn records_each(events: &[PlannedEvent], screen: VirtualScreen, layout: &dyn Fn(
 
 /// Key-up and button-up records for what a cut-short prefix left down.
 fn ups_for(prefix: &[Record]) -> Vec<Record> {
-    let mut down: Vec<Record> = Vec::new();
+    let mut down = Vec::new();
+    track_accepted(&mut down, prefix);
+    down.reverse();
+    down
+}
+
+/// Exact ups for the accepted prefix, including a split Unicode pair.
+/// Never reconstruct these from the foreground layout after a stop.
+pub(crate) fn track_accepted(down: &mut Vec<Record>, prefix: &[Record]) {
     for r in prefix {
         match *r {
             Record::Key { vk, scan, flags } if flags & KEYEVENTF_KEYUP == 0 => {
-                down.push(Record::Key { vk, scan, flags })
+                down.retain(|d| !matches!(*d, Record::Key { vk:v, scan:s, .. } if v == vk && s == scan));
+                down.push(Record::Key {
+                    vk,
+                    scan,
+                    flags: flags | KEYEVENTF_KEYUP,
+                })
             }
             Record::Key { vk, scan, .. } => {
                 down.retain(|d| !matches!(*d, Record::Key { vk: v, scan: s, .. } if v == vk && s == scan))
@@ -557,6 +616,7 @@ fn ups_for(prefix: &[Record]) -> Vec<Record> {
             Record::Mouse { flags, .. } => {
                 for (dn, up) in [(0x0002, 0x0004), (0x0008, 0x0010), (0x0020, 0x0040)] {
                     if flags & dn != 0 {
+                        down.retain(|d| !matches!(*d, Record::Mouse { flags:f, .. } if f == up));
                         down.push(Record::Mouse {
                             dx: 0,
                             dy: 0,
@@ -572,17 +632,6 @@ fn ups_for(prefix: &[Record]) -> Vec<Record> {
             Record::Sleep { .. } => {}
         }
     }
-    down.into_iter()
-        .rev()
-        .map(|r| match r {
-            Record::Key { vk, scan, flags } => Record::Key {
-                vk,
-                scan,
-                flags: flags | KEYEVENTF_KEYUP,
-            },
-            other => other,
-        })
-        .collect()
 }
 
 /// A VkKeyScanExW result for `c` (low byte the virtual key, high byte the
@@ -705,8 +754,10 @@ mod tests {
         assert_eq!(virtual_key("a").unwrap(), Vk::Code(0x41));
         assert_eq!(virtual_key("7").unwrap(), Vk::Code(0x37));
         assert_eq!(virtual_key("F12").unwrap(), Vk::Code(0x7B));
+        assert_eq!(virtual_key("f13").unwrap(), Vk::Code(0x7C));
+        assert_eq!(virtual_key("F24").unwrap(), Vk::Code(0x87));
         assert_eq!(virtual_key(";").unwrap(), Vk::NeedsLayout(';'));
-        assert!(virtual_key("f13").is_err());
+        assert!(virtual_key("f25").is_err());
         assert!(virtual_key("hyper").is_err());
         assert!(is_extended("left") && !is_extended("a"));
         assert_eq!(virtual_key("ArrowLeft").unwrap(), Vk::Code(0x25));
@@ -921,7 +972,11 @@ mod tests {
     #[test]
     fn modifier_guard_refuses_while_the_user_holds_one() {
         assert!(modifier_guard(&|_| false, &[]).is_ok());
-        assert!(modifier_guard(&|vk| vk == 0xA2, &[]).is_err(), "left ctrl held");
+        let err = modifier_guard(&|vk| vk == 0xA2, &[]).unwrap_err();
+        assert!(
+            err.starts_with("user_modifier_held:"),
+            "expected user_modifier_held code, got {err}"
+        );
         assert!(modifier_guard(&|vk| vk == 0xA3, &[]).is_err(), "right ctrl held");
         assert!(modifier_guard(&|vk| vk == 0x5C, &[]).is_err(), "right win held");
         assert!(
@@ -1169,6 +1224,39 @@ mod tests {
     }
 
     #[test]
+    fn stop_during_drag_pause_does_not_move_to_the_drop_target() {
+        let mut held = Held::default();
+        let mut sent = Vec::new();
+        let token = freefall_client_core::final_gate::RunInterrupt::default();
+        let events = [
+            PlannedEvent::MouseMove { x: 10., y: 10. },
+            PlannedEvent::MouseDown { button: Button::Left },
+            PlannedEvent::Sleep { ms: 30 },
+            PlannedEvent::MouseMove { x: 700., y: 10. },
+            PlannedEvent::MouseUp { button: Button::Left },
+        ];
+        let result = drive_checked(
+            &events,
+            SCREEN,
+            &no_layout,
+            &mut held,
+            &mut |batch| {
+                sent.extend_from_slice(batch);
+                batch.len()
+            },
+            &mut |_| {
+                token.stop();
+            },
+            &mut |_, _| unreachable!(),
+            &|| token.check(),
+        );
+        assert!(result.is_err());
+        assert!(held.is_empty());
+        let expected = records(&[events[0].clone(), events[1].clone(), events[4].clone()], SCREEN).unwrap();
+        assert_eq!(sent, expected);
+    }
+
+    #[test]
     fn a_stop_mid_line_ends_typing_within_one_pause_and_releases_held_keys() {
         // #939 review: Esc twice, a takeover or the brain's stop must not
         // wait for the whole line.
@@ -1266,8 +1354,8 @@ mod tests {
         reset();
         let mut w = watch();
         assert!(w.check(&held).is_ok());
-        front.set(200); // Private mode: the user switched to another app
-        assert!(w.check(&held).unwrap_err().contains("no longer in front"));
+        front.set(200); // Single-screen mode: the user switched to a window on an unshared display
+        assert!(w.check(&held).unwrap_err().contains("outside the shared screen"));
 
         reset();
         let mut w = watch();
@@ -1546,5 +1634,26 @@ mod tests {
             assert_eq!(swap_buttons(other), other);
         }
         assert_eq!(swap_buttons(move_abs | 0x0002), move_abs | 0x0008);
+    }
+
+    #[test]
+    fn typing_watch_without_window_lock_allows_ime_popups_but_blocks_out_of_scope_focus() {
+        use std::cell::Cell;
+        let user_input = || 0u64;
+        let modifiers = |_: &Held| Ok(());
+        let front_hwnd = Cell::new(100isize);
+        let front = || front_hwnd.get();
+        // HWnds 100 (editor) and 200 (IME candidate popup) are in scope; 999 (own UI / unshared monitor) is not.
+        let on_target = |w: isize| w == 100 || w == 200;
+        let mut watch = TypingWatch::with_window_lock(&user_input, &modifiers, &front, &on_target, false);
+        let held = Held::default();
+        assert_eq!(watch.check(&held), Ok(()));
+        front_hwnd.set(200);
+        assert_eq!(watch.check(&held), Ok(()), "in-scope IME popup must not abort typing");
+        front_hwnd.set(999);
+        assert!(
+            watch.check(&held).is_err_and(|e| e.starts_with("off_target_window")),
+            "own-UI or unshared-monitor focus must still abort typing immediately"
+        );
     }
 }
