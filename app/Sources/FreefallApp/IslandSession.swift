@@ -449,7 +449,7 @@ final class IslandSession: ObservableObject {
         let ticket = UUID()
         state.submitText(request, feedbackTicket: ticket)
         if state.sentInputTicket == ticket { waitForReply(ticket: ticket) }
-        else if state.pendingText.last?.feedbackTicket == ticket || state.awaitingTargetRequest?.feedbackTicket == ticket {
+        else if state.pendingText.last?.feedbackTicket == ticket {
             queuedTextTicket = ticket
         } else if !state.draft.isEmpty && state.answer == nil { editing = true }
         refresh()
@@ -609,9 +609,8 @@ final class IslandSession: ObservableObject {
             set(.approval, .approval(decision))
             return
         }
-        let choosingTarget = queuedTextTicket != nil && queuedTextTicket == state.awaitingTargetRequest?.feedbackTicket
         let stillQueued = queuedTextTicket != nil && state.pendingText.contains { $0.feedbackTicket == queuedTextTicket }
-        if let queuedTextTicket, !choosingTarget, !stillQueued {
+        if let queuedTextTicket, !stillQueued {
             if queuedTextTicket == state.sentInputTicket { waitForReply(ticket: queuedTextTicket) }
             else { cancelWait() }
         }
@@ -640,8 +639,8 @@ final class IslandSession: ObservableObject {
             presented = true
             invitation = false
         }
-        // Picking an app and a previous frame timeout do not answer a new queued request.
-        if (freshAnswer && !choosingTarget) || freshSurface || newError || running ||
+        // A previous frame timeout does not answer a new queued request.
+        if freshAnswer || freshSurface || newError || running ||
             activity == .thinking || (state.arkCaptureIssue != nil && !stillQueued) {
             cancelWait()
         }
