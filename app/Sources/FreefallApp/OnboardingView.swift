@@ -27,7 +27,8 @@ struct OnboardingView: View {
          previewGrants: [Bool]? = nil, speechPreview: SpeechInstall? = nil, keyCheck: KeyCheckPhase = .idle,
          manualOpen: Bool? = nil, openedPanes: Set<String> = [], finish: @escaping () -> Void = {}) {
         self.state = state
-        _flow = State(initialValue: flow.step > .share ? .walked(to: .share) : flow)
+        let initial: OnboardingFlow = (flow.step == .permissions || flow.step == .voice) ? .walked(to: .share) : flow
+        _flow = State(initialValue: initial)
         _keyCheck = State(initialValue: keyCheck)
         _manualOpen = State(initialValue: manualOpen)
         _openedPanes = State(initialValue: openedPanes)
@@ -53,7 +54,7 @@ struct OnboardingView: View {
             perms.poll(state)
             mic.refresh()
             apps = SettingsView.appChoices(state.privateApp)
-            if state.edition.supportsChatGPTPlan && flow.step == .share && state.useChatGPTPlan { state.checkChatGPTPlan() }
+            if state.edition.supportsChatGPTPlan && flow.step != .agent && state.useChatGPTPlan { state.checkChatGPTPlan() }
             if grantedCount == 3 { state.reportActivationFunnel("permissions_granted") }
             remember(flow.step)
         }
@@ -64,6 +65,12 @@ struct OnboardingView: View {
         .onChange(of: perms.grants?.microphone) { _, _ in
             guard !isStatic else { return }
             mic.refresh()
+        }
+        .onChange(of: perms.grants) { _, newGrants in
+            guard !isStatic, let newGrants else { return }
+            if newGrants.accessibility && (state.voiceShortcutNote != nil || state.taskShortcutNote != nil) {
+                state.shortcutsChanged?()
+            }
         }
         .onChange(of: grantedCount) { _, count in
             guard !isStatic, count == 3 else { return }
@@ -94,17 +101,26 @@ struct OnboardingView: View {
 
     // MARK: - Moves
 
-    func move(_ change: (inout OnboardingFlow) -> Bool) {
+    @discardableResult
+    func move(_ change: (inout OnboardingFlow) -> Bool) -> OnboardingFlow {
         var f = flow
-        guard change(&f) else { return }
-        if f.finished { complete(); return }
+        guard change(&f) else { return flow }
+        if f.finished {
+            complete()
+            return f
+        }
         withAnimation(pageAnimation) { flow = f }
+        return f
     }
 
-    func primary() {
-        guard primaryEnabled else { return }
-        if flow.step == .share { state.acceptDisclosure() }
-        move { $0.next(facts) }
+    @discardableResult
+    func primary() -> OnboardingFlow {
+        guard primaryEnabled else { return flow }
+        if flow.step == .share {
+            state.dismissPermissionGuide()
+            state.acceptDisclosure(connectIfNeeded: false)
+        }
+        return move { $0.next(facts) }
     }
 
     func complete() {
@@ -118,9 +134,29 @@ struct OnboardingView: View {
 
     private var isOfficial: Bool { RaixisAccount.isRaixisOnly(edition: state.edition) }
 
+    var missingDesktopPermissions: [String] {
+        guard flow.step == .practice, state.provider != "Demo" else { return [] }
+        var missing: [String] = []
+        if !axGranted { missing.append(ControlPermission.displayName()) }
+        if !screenGranted { missing.append(tr("屏幕录制", "Screen Recording")) }
+        return missing
+    }
+
+    var backTitle: String {
+        flow.step == .practice && grantedCount < 3 && state.provider != "Demo"
+            ? tr("返回检查权限", "Back to permissions") : tr("返回", "Back")
+    }
+
     var primaryTitle: String {
-        if flow.step == .agent { return tr("继续", "Continue") }
-        return isOfficial ? tr("开始使用", "Start using StarDive") : tr("同意并完成", "Agree and finish")
+        switch flow.step {
+        case .agent:
+            return tr("继续", "Continue")
+        case .practice:
+            if !missingDesktopPermissions.isEmpty { return tr("稍后授权", "Set up later") }
+            return tr("开始使用", "Start using StarDive")
+        default:
+            return isOfficial ? tr("继续", "Continue") : tr("同意并继续", "Agree and continue")
+        }
     }
 
     var modelReady: Bool {
@@ -134,12 +170,23 @@ struct OnboardingView: View {
     }
 
     var primaryEnabled: Bool {
-        modelReady && (flow.step == .agent || state.captureMode != .app || state.sharedApp != nil)
+        modelReady
+            && (flow.step == .agent || state.captureMode != .app || state.sharedApp != nil)
+            && (flow.step != .practice || flow.canFinish(facts))
     }
 
     var primaryHint: String {
-        flow.step == .agent ? tr("选择共享范围和系统权限。", "Choose permissions and sharing.")
-            : tr("确认共享内容和接收方，完成设置。", "Accept the sharing scope and recipients and close setup.")
+        switch flow.step {
+        case .agent:
+            return tr("选择共享范围和系统权限。", "Choose permissions and sharing.")
+        case .practice:
+            if !missingDesktopPermissions.isEmpty {
+                return tr("关闭引导。使用前请到隐私设置补齐权限。", "Close setup. Grant the missing permissions in Privacy before use.")
+            }
+            return tr("完成设置并开始使用 StarDive。", "Finish setup and start using StarDive.")
+        default:
+            return tr("确认共享内容和接收方，进入使用指南。", "Accept the sharing scope and recipients to view the quick guide.")
+        }
     }
 
     // MARK: - Layout
@@ -157,12 +204,14 @@ struct OnboardingView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .obLabel(pageHeading)
                     .accessibilityAddTraits(.isHeader)
-                    .padding(.top, 28)
-                    .padding(.bottom, 20)
+                    .padding(.top, flow.step == .practice ? 16 : 28)
+                    .padding(.bottom, flow.step == .practice ? 12 : 20)
                 scrolling {
-                    VStack(alignment: .leading, spacing: 20) {
+                    VStack(alignment: .leading, spacing: flow.step == .practice ? 11 : 20) {
                         if flow.step == .agent {
                             agentStep
+                        } else if flow.step == .practice {
+                            QuickGuideContent(snapshot: QuickGuide.build(state.quickGuideInput))
                         } else if isOfficial {
                             permissionsStep
                             shareStep
@@ -172,7 +221,7 @@ struct OnboardingView: View {
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.bottom, 16)
+                    .padding(.bottom, flow.step == .practice ? 8 : 16)
                 }
                 .id(flow.step)
                 .transition(pageTransition)
@@ -197,29 +246,30 @@ struct OnboardingView: View {
 
     var progressLabel: String {
         let heading = currentTab.titleForSetup(edition: state.edition)
-        return tr("第 \(currentTab.number) 步，共 2 步，\(heading)", "\(flow.position): \(heading)")
+        return tr("第 \(currentTab.number) 步，共 \(OnboardingFlow.tabCount) 步，\(heading)", "\(flow.position): \(heading)")
     }
 
     var footer: some View {
         HStack(spacing: 12) {
             if flow.canGoBack {
                 Button { move { $0.back() } } label: {
-                    Label(tr("返回", "Back"), systemImage: "chevron.left").labelStyle(.titleAndIcon)
+                    Label(backTitle, systemImage: "chevron.left").labelStyle(.titleAndIcon)
                 }
                 .buttonStyle(SetupTextButton())
                 .keyboardShortcut(.cancelAction)
-                .obControl(tr("返回", "Back"), hint: tr("回到上一步，也可按 Esc。", "Goes to the previous step. Esc also goes back."))
+                .obControl(backTitle, hint: tr("回到上一步，也可按 Esc。", "Goes to the previous step. Esc also goes back."))
             }
             Spacer()
             if let note = footerNote {
-                Text(note).font(T.callout).foregroundStyle(P.ink2)
+                Text(note).font(T.callout).foregroundStyle(missingDesktopPermissions.isEmpty ? P.ink2 : P.hold)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            let promotePrimary = flow.step == .agent || grantedCount == 3
+            let promotePrimary = flow.step == .agent || flow.step == .practice || grantedCount == 3
             if promotePrimary {
-                Button(action: primary) {
+                Button { primary() } label: {
                     HStack(spacing: 8) {
                         Text(primaryTitle)
-                        Image(systemName: flow.step == .share ? "checkmark" : "arrow.right")
+                        Image(systemName: flow.step == .practice && missingDesktopPermissions.isEmpty ? "checkmark" : "arrow.right")
                             .font(.system(size: 12, weight: .semibold))
                     }
                 }
@@ -228,10 +278,10 @@ struct OnboardingView: View {
                 .disabled(!primaryEnabled)
                 .obControl(primaryTitle, hint: primaryHint + tr("也可以按回车键。", " Return also does this."))
             } else {
-                Button(action: primary) {
+                Button { primary() } label: {
                     HStack(spacing: 8) {
                         Text(primaryTitle)
-                        Image(systemName: "checkmark")
+                        Image(systemName: "arrow.right")
                             .font(.system(size: 12, weight: .semibold))
                     }
                 }
@@ -263,7 +313,23 @@ struct OnboardingView: View {
                 ? tr("请返回登录锐识账号", "Go back to sign in with Raixis")
                 : tr("请返回检查模型和密钥", "Go back to check your model and key")
         }
-        if !primaryEnabled { return tr("请先选择共享应用", "Choose an app to share") }
+        if state.captureMode == .app && state.sharedApp == nil {
+            return tr("请先选择共享应用", "Choose an app to share")
+        }
+        if flow.step == .practice {
+            if !flow.canFinish(facts) {
+                return tr("共享范围或模型已变化，请返回上一步重新确认", "Sharing scope or model changed—go back to review and confirm")
+            }
+            let missing = missingDesktopPermissions
+            if !missing.isEmpty {
+                let names = missing.joined(separator: SeedLanguage.chinese ? "、" : " and ")
+                return tr("使用前还需开启\(names)", "Before you start, allow \(names).")
+            }
+            if !micGranted && state.provider != "Demo" {
+                return tr("麦克风未开启，可先打字使用。", "Microphone off. You can type requests.")
+            }
+            return tr("随时可从菜单栏或小岛菜单重新查看", "Reopen anytime from the menu bar or island menu")
+        }
         if (state.usesDoubaoLive || state.hostedStarDive) && state.automaticIslandVoice && grantedCount == 3 {
             if let key = state.workingPrimaryVoiceShortcut {
                 return tr("按 \(key.display) 唤醒并开麦，直接说话。", "Press \(key.display) to wake and start talking.")

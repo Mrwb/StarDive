@@ -239,6 +239,10 @@ pub struct FrameMeta {
     pub diff_tiles: Option<Vec<[u32; 5]>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_tile_overflow: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop_region: Option<[f64; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspect_id: Option<std::num::NonZeroU32>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -555,17 +559,8 @@ pub struct TaskUpdated {
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "task_input_hint",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub needs_input: Option<bool>,
-}
-
-// Old clients ignored this hint. Do not lose the terminal event if a sender supplies a non-boolean.
-fn task_input_hint<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
-    Ok(Value::deserialize(d)?.as_bool())
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -608,6 +603,10 @@ pub struct LiveActivity {
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FrameRequest {
     pub max_edge: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<[u32; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspect_id: Option<std::num::NonZeroU32>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -742,7 +741,13 @@ impl BrainEvent {
             ev::SAY => BrainEvent::Say(data(&env)?),
             ev::ERROR => BrainEvent::Error(data(&env)?),
             ev::AX_QUERY => BrainEvent::AxQuery(data(&env)?),
-            ev::FRAME_REQUEST => BrainEvent::FrameRequest(data(&env)?),
+            ev::FRAME_REQUEST => {
+                let request: FrameRequest = data(&env)?;
+                if env.data.get("inspect_id").is_some() && (request.inspect_id.is_none() || request.region.is_none()) {
+                    return Err("frame.request: inspect_id requires region".into());
+                }
+                BrainEvent::FrameRequest(request)
+            }
             ev::TASK_UPDATED => BrainEvent::TaskUpdated(data(&env)?),
             ev::LIVE_STATE => BrainEvent::LiveState(data(&env)?),
             ev::LIVE_TRANSCRIPT => BrainEvent::LiveTranscript(data(&env)?),
@@ -770,29 +775,6 @@ pub fn encode(kind: &str, session: Option<&str>, ts: f64, id: u64, data: &impl S
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn task_updates_accept_only_boolean_input_hints() {
-        let decode = |extra: &str| {
-            let text =
-                format!(r#"{{"type":"task.updated","data":{{"task_id":2,"state":"done","title":"sample"{extra}}}}}"#);
-            let BrainEvent::TaskUpdated(task) = BrainEvent::parse(&text).unwrap() else {
-                panic!()
-            };
-            let encoded = serde_json::to_value(task).unwrap();
-            encoded.get("needs_input").and_then(Value::as_bool)
-        };
-        assert_eq!(decode(r#","needs_input":true"#), Some(true));
-        assert_eq!(decode(r#","needs_input":false"#), Some(false));
-        for extra in [
-            "",
-            r#","needs_input":"true""#,
-            r#","needs_input":1"#,
-            r#","needs_input":null"#,
-        ] {
-            assert_eq!(decode(extra), None);
-        }
-    }
 
     #[test]
     fn modes_use_wire_names() {
