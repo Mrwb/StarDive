@@ -6,6 +6,7 @@ from __future__ import annotations
 import array
 import asyncio
 import os
+import sys
 import wave
 from pathlib import Path
 from typing import AsyncIterator
@@ -38,9 +39,43 @@ def _mix_wav(data: bytes, channels: int, rate: int) -> bytes:
     return selected if heard_speech(selected, rate) else mixed
 
 
+class _WaveReader311(wave.Wave_read):
+    """Adapt only the format chunk on Python 3.11. Python 3.12 added native extensible PCM."""
+
+    def _read_fmt_chunk(self, chunk):
+        import struct
+        from io import BytesIO
+
+        # wave owns RIFF framing, padding, seeking and sample reads. Give its
+        # PCM parser the common 16-byte prefix only for a verified PCM subtype.
+        header = chunk.read(16)
+        if header[:2] == b"\xfe\xff":  # WAVE_FORMAT_EXTENSIBLE
+            header += chunk.read(24)
+            pcm = bytes.fromhex("01000000 0000 1000 8000 00aa00389b71")  # KSDATAFORMAT_SUBTYPE_PCM
+            if len(header) != 40 or header[24:] != pcm:
+                raise wave.Error("expected an extensible PCM WAV")
+            channels, rate, byte_rate, align, bits, extra, valid = struct.unpack_from("<HIIHHHH", header, 2)
+            if extra < 22 or 18 + extra > chunk.chunksize or bits != 16 or valid != 16:
+                raise wave.Error("expected a 16-bit extensible PCM WAV")
+            if align != channels * 2 or byte_rate != rate * align:
+                raise wave.Error("invalid extensible PCM frame size or byte rate")
+            header = b"\x01\x00" + header[2:16]
+        # This hook is internal to Python 3.11 and absent from the public wave stubs.
+        read_pcm_format = getattr(super(), "_read_fmt_chunk", None)
+        if not callable(read_pcm_format):
+            raise wave.Error("expected a PCM format reader")
+        read_pcm_format(BytesIO(header))
+
+
+def _open_wav(source) -> wave.Wave_read:
+    if sys.version_info < (3, 12):
+        return _WaveReader311(source)
+    return wave.open(source, "rb")
+
+
 def read_wav(path: str | Path, *, require_mono: bool = False) -> tuple[bytes, int]:
     """Return (mono PCM16LE bytes, sample_rate). Reject incomplete frames before transcription."""
-    with wave.open(str(path), "rb") as w:
+    with _open_wav(str(path)) as w:
         if w.getsampwidth() != 2:
             raise ValueError("only 16-bit PCM WAV is supported")
         rate = w.getframerate()
