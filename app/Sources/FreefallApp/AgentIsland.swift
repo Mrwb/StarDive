@@ -9,6 +9,7 @@ struct AgentIsland: View {
     @ObservedObject var state: AppState
     @FocusState private var typing: Bool
     @Environment(\.onboardingStatic) private var still
+    @ViewState private var panelDragActive = false
     init(session: IslandSession) {
         self.session = session
         self.state = session.state
@@ -63,7 +64,16 @@ struct AgentIsland: View {
         }
         .padding(.horizontal, 16).padding(.vertical, 10)
         .frame(width: session.size.width, height: session.size.height)
-        .background(P.midnight, in: shape)
+        .background {
+            shape
+                .fill(P.midnight)
+                .contentShape(shape)
+                .onTapGesture(count: 2) {
+                    guard session.hasCustomPosition, phase != .typing else { return }
+                    session.resetPosition?()
+                }
+        }
+        .gesture(panelDragGesture, including: (phase == .typing || phase == .hidden) ? .subviews : .all)
         .overlay(shape.strokeBorder(phase == .invitation ? P.signal.opacity(0.66) : Color.white.opacity(0.19),
                                     lineWidth: phase == .invitation ? 1.1 : 0.75)
             .allowsHitTesting(false))
@@ -90,6 +100,13 @@ struct AgentIsland: View {
         }
         .onChange(of: phase, initial: true) { _, new in
             if new == .typing { DispatchQueue.main.async { typing = true } }
+            if (new == .typing || new == .hidden) && panelDragActive {
+                panelDragActive = false
+                if new == .typing { session.dragEnd?() }
+            }
+        }
+        .onChange(of: session.isPanelDragging) { _, active in
+            if !active && panelDragActive { panelDragActive = false }
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel("StarDive Agent Island")
@@ -157,6 +174,7 @@ struct AgentIsland: View {
                     .lineLimit(1).minimumScaleFactor(0.85)
             }
         }
+        .allowsHitTesting(false)
     }
 
     private var placeholder: String {
@@ -284,6 +302,7 @@ struct AgentIsland: View {
                             .font(T.caption).foregroundStyle(P.ink2).lineLimit(1).minimumScaleFactor(0.85)
                     }
                 }
+                .allowsHitTesting(false)
                 Spacer(minLength: 0)
                 if state.live || paused {
                     typeButton
@@ -310,6 +329,7 @@ struct AgentIsland: View {
                             .font(T.callout).foregroundStyle(P.ink2).lineLimit(1).truncationMode(.middle)
                     }
                 }
+                .allowsHitTesting(false)
                 Spacer(minLength: 0)
             }
             let taskStop = Self.showsTaskStop(phase: phase, state: state)
@@ -500,6 +520,23 @@ struct AgentIsland: View {
         .accessibilityElement(children: .contain)
     }
 
+    private var panelDragGesture: some Gesture {
+        DragGesture(minimumDistance: 5)
+            .onChanged { _ in
+                guard phase != .typing, phase != .hidden else { return }
+                if !panelDragActive {
+                    panelDragActive = true
+                    session.dragBegin?()
+                }
+                session.dragMove?(NSEvent.mouseLocation)
+            }
+            .onEnded { _ in
+                guard panelDragActive else { return }
+                panelDragActive = false
+                session.dragEnd?()
+            }
+    }
+
     private var more: some View {
         SeedMenu(alignment: .trailing, minWidth: 236, maxWidth: 312,
                  verticalGap: 21, sections: { moreMenuSections }) {
@@ -594,6 +631,15 @@ struct AgentIsland: View {
                 state.showSettings(.general)
             },
         ]
+        if session.hasCustomPosition {
+            navItems.append(SeedMenuItem(
+                id: "reset-position",
+                title: tr("恢复默认位置", "Reset position"),
+                symbol: "arrow.counterclockwise"
+            ) {
+                session.resetPosition?()
+            })
+        }
         if !state.live && !state.canStop && phase != .hidden {
             navItems.append(SeedMenuItem(id: "dismiss", title: tr("收起小岛", "Dismiss island"), symbol: "xmark") {
                 session.send(.dismiss)
