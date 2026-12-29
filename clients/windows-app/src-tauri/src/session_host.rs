@@ -4704,6 +4704,18 @@ fn execute_live(
                     Ok(first_ev) => {
                         if should_reset_live_reconnect_attempts(user_muted, first_ev.as_ref()) {
                             reconnect_attempts = 0;
+                            if user_muted {
+                                let _ = app.emit_to(
+                                    "island",
+                                    "live",
+                                    json!({
+                                        "stream": stream_id,
+                                        "kind": "audio_paused",
+                                        "paused": true,
+                                        "taskActive": false,
+                                    }),
+                                );
+                            }
                         }
                         queued_event = first_ev;
                         crate::log_bridge_note("INFO", "live_ws_reconnected", Some("live"), None, None);
