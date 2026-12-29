@@ -761,6 +761,7 @@ struct SessionKey {
     pointer_visual: bool,
     drawing_on: bool,
     draw_visible: bool,
+    seed_direct: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -774,6 +775,7 @@ fn build_session_key(
     pointer_visual: bool,
     drawing_on: bool,
     draw_visible: bool,
+    seed_direct: bool,
 ) -> SessionKey {
     SessionKey {
         brain_pid,
@@ -785,7 +787,13 @@ fn build_session_key(
         pointer_visual,
         drawing_on,
         draw_visible,
+        seed_direct,
     }
+}
+
+/// macOS `configureLiveCapabilities`: `seedDirect = !usesRaixis || hostedStarDive`.
+fn seed_direct_for(provider: &str, qwen_realtime: bool) -> bool {
+    provider != "raixis" || qwen_realtime
 }
 
 fn prepare_reused_client<T: freefall_client_core::transport::Transport>(
@@ -2163,6 +2171,12 @@ fn run_session_worker(
                             .and_then(crate::decode_pcm)
                             .ok_or("录音格式无效。")?;
                         let service = resolve_service(&req, official)?;
+                        let qwen = raixis_profile
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.as_ref().map(|p| p.qwen_realtime))
+                            .unwrap_or(false);
+                        let seed_direct = seed_direct_for(&service.provider, qwen);
                         let (s, _) = ensure_connected_session(
                             &run,
                             &mut session,
@@ -2174,6 +2188,7 @@ fn run_session_worker(
                             &shutdown_flag,
                             &voice_player,
                             &voice_enabled,
+                            seed_direct,
                         )?;
                         transcribe_recording(&run, s, model, &pcm)
                     });
@@ -2841,6 +2856,7 @@ fn ensure_connected_session<'a>(
     shutdown_flag: &AtomicBool,
     voice_player: &Arc<NativeVoicePlayer>,
     voice_enabled: &Arc<AtomicBool>,
+    seed_direct: bool,
 ) -> Result<(&'a mut PersistentSession, ResolvedScope), String> {
     run.check()?;
     if shutdown_flag.load(Ordering::Acquire) {
@@ -2917,6 +2933,7 @@ fn ensure_connected_session<'a>(
         pointer_visual,
         drawing_on,
         draw_visible,
+        seed_direct,
     );
 
     let mut reusable = slot
@@ -2964,6 +2981,7 @@ fn ensure_connected_session<'a>(
         cfg.scope = scope.capture_scope(backends.capture.selected_display())?;
         confirmation::configure(&mut cfg, confirm_risky);
         cfg.advertise_live = true;
+        cfg.advertise_seed_direct = seed_direct;
         cfg.advertise_ui_surface = true;
         cfg.advertise_ui_pinned = true;
         cfg.pointer_visual = pointer_visual;
@@ -3110,6 +3128,7 @@ fn execute_task(
         None
     };
 
+    let seed_direct = seed_direct_for(&service.provider, profile.as_ref().is_some_and(|p| p.qwen_realtime));
     let (session, scope) = ensure_connected_session(
         run,
         slot,
@@ -3121,6 +3140,7 @@ fn execute_task(
         shutdown_flag,
         voice_player,
         voice_enabled,
+        seed_direct,
     )?;
 
     let _ = app.emit(
@@ -3652,6 +3672,7 @@ fn execute_live(
 
     let service = resolve_service(req, official)?;
     let mut scope = {
+        let seed_direct = seed_direct_for(&service.provider, profile.as_ref().is_some_and(|p| p.qwen_realtime));
         let (session, initial_scope) = ensure_connected_session(
             run,
             slot,
@@ -3663,6 +3684,7 @@ fn execute_live(
             shutdown_flag,
             voice_player,
             voice_enabled,
+            seed_direct,
         )?;
         if session.created.voice_local == Some(true) {
             return Err("本机服务已启用本地转写，无法开启连续语音。".into());
@@ -4650,6 +4672,8 @@ fn execute_live(
                 }
 
                 let attempt_res: Result<Option<BrainEvent>, String> = (|| {
+                    let seed_direct =
+                        seed_direct_for(&service.provider, profile.as_ref().is_some_and(|p| p.qwen_realtime));
                     let (re_session, new_scope) = ensure_connected_session(
                         run,
                         slot,
@@ -4661,6 +4685,7 @@ fn execute_live(
                         shutdown_flag,
                         voice_player,
                         voice_enabled,
+                        seed_direct,
                     )?;
                     scope = new_scope;
                     if re_session.created.voice_local == Some(true) {
@@ -7197,6 +7222,13 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
         let _ = fs::remove_dir_all(&temp);
     }
     #[test]
+    fn seed_direct_follows_the_macos_rule() {
+        assert!(seed_direct_for("ark", false));
+        assert!(seed_direct_for("raixis", true));
+        assert!(!seed_direct_for("raixis", false));
+    }
+
+    #[test]
     fn session_key_reuses_persistent_ws_across_text_and_live_runs_cleanly() {
         use freefall_client_core::fakes;
         use freefall_client_core::session::VoiceOutput;
@@ -7212,6 +7244,7 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             true,
             true,
             false,
+            false,
         );
         let live_key = build_session_key(
             4242,
@@ -7222,6 +7255,7 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
             "standard",
             true,
             true,
+            false,
             false,
         );
         assert_eq!(text_key, live_key);
