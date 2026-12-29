@@ -2,7 +2,6 @@
 //! Never execute a model-supplied path, command line, URL or shortcut.
 use super::{catalog, input, monitor, probe};
 use crate::catalog as app_catalog;
-use freefall_client_core::timing::mark;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, POINT};
@@ -149,39 +148,6 @@ fn activation_window(matches: &[(isize, u32)], pid: u32, before: &[isize]) -> Op
     if let [(h, _)] = matches { Some(*h) } else { None }
 }
 
-// Read-only snapshot after the deadline. Never promote or retry a window here.
-fn desktop_timeout(path: &str, display_spec: Option<&str>) {
-    let mut state = "open_no_matching_window";
-    for w in probe::raw_windows() {
-        if w.tool || !probe::image_path(w.pid).is_some_and(|v| desktop_image(path, &v)) {
-            continue;
-        }
-        if !w.visible || w.cloaked {
-            if state == "open_no_matching_window" {
-                state = "open_hidden";
-            }
-            continue;
-        }
-        let h = probe::hwnd(w.hwnd);
-        if !input::in_scope_for(h, display_spec) {
-            state = "open_scope_mismatch";
-            continue;
-        }
-        // SAFETY: read-only checks of a potentially stale window handle.
-        state = unsafe {
-            if IsIconic(h).as_bool() {
-                "open_still_minimized"
-            } else if GetForegroundWindow() == h {
-                "open_front_at_snapshot"
-            } else {
-                "open_not_foreground"
-            }
-        };
-        break;
-    }
-    mark(state);
-}
-
 fn named_main(w: &crate::winlist::RawWindow, name: &str, path: &str) -> bool {
     let h = probe::hwnd(w.hwnd);
     if w.tool || w.cloaked || w.bounds[2] <= w.bounds[0] || w.bounds[3] <= w.bounds[1] {
@@ -281,7 +247,6 @@ fn shell_button(name: &str, epoch: LaunchEpoch, display_spec: Option<&str>) -> R
             return Err("off_target_window".into());
         }
         check(epoch)?;
-        mark("open_shell_invoke");
         super::interrupt::check()?;
         pattern.Invoke().map_err(|_| "focus_unverified".to_string())?;
         Ok(true)
@@ -292,34 +257,24 @@ fn wake_from_shell(name: &str, epoch: LaunchEpoch, display_spec: Option<&str>) -
     let invoked = shell_button(name, epoch, display_spec)?;
     check(epoch)?;
     if !invoked && std::env::var("STARDIVE_GATEWAY_MIC").as_deref() == Ok("1") {
-        mark("open_needs_location");
         return Err("open_needs_location".into());
     }
     Ok(invoked)
 }
 
 fn request_focus(h: HWND) {
-    mark("open_focus_requested");
     // SAFETY: callers verified the matching HWND and checked the motion epoch.
     unsafe {
         if IsIconic(h).as_bool() {
             if super::interrupt::check().is_err() {
                 return;
             }
-            mark(if ShowWindowAsync(h, SW_RESTORE).as_bool() {
-                "open_restore_queued"
-            } else {
-                "open_restore_failed"
-            });
+            let _ = ShowWindowAsync(h, SW_RESTORE);
         }
         if super::interrupt::check().is_err() {
             return;
         }
-        mark(if SetForegroundWindow(h).as_bool() {
-            "open_focus_accepted"
-        } else {
-            "open_focus_denied"
-        });
+        let _ = SetForegroundWindow(h);
     }
 }
 
@@ -355,6 +310,24 @@ impl Activation {
     }
 }
 
+fn apply_transient_focus_policy(
+    kind: freefall_client_core::transient_focus::FocusOwnerKind,
+    base_wait: Duration,
+    deadline: &mut Instant,
+    extended_for_helper: &mut bool,
+) -> Result<(), &'static str> {
+    use freefall_client_core::transient_focus::{FocusOwnerKind, benign_helper_extension};
+    match kind {
+        FocusOwnerKind::SecurityPrompt => Err("focus_unverified"),
+        FocusOwnerKind::BenignHelper if !*extended_for_helper && !base_wait.is_zero() => {
+            *extended_for_helper = true;
+            *deadline += benign_helper_extension(base_wait);
+            Ok(())
+        }
+        FocusOwnerKind::BenignHelper | FocusOwnerKind::Application => Ok(()),
+    }
+}
+
 pub(super) fn activate(name: &str, desktop: bool, display_spec: Option<&str>) -> Result<Option<Activation>, String> {
     if !desktop || display_spec.is_none() {
         return Err("off_target_window".into());
@@ -365,7 +338,6 @@ pub(super) fn activate(name: &str, desktop: bool, display_spec: Option<&str>) ->
         motion,
         cursor: current_cursor_pos(),
     };
-    mark("open_lookup");
     let app = find(name)?;
     check(epoch)?;
     let mut activated = None;
@@ -378,14 +350,11 @@ pub(super) fn activate(name: &str, desktop: bool, display_spec: Option<&str>) ->
             let mut hits = windows.iter().filter(|w| w.visible);
             let mut hidden = windows.iter().filter(|w| !w.visible && named_main(w, name, path));
             if let Some(w) = hits.next() {
-                mark("open_existing");
                 let h = probe::hwnd(w.hwnd);
                 if hits.next().is_some() {
-                    mark("open_ambiguous");
                     return Err("ambiguous_app".into());
                 }
                 if !foreground_matches(h, &app, None, display_spec) {
-                    mark("open_candidate_rejected");
                     return Err("off_target_window".into());
                 }
                 check(epoch)?;
@@ -397,7 +366,6 @@ pub(super) fn activate(name: &str, desktop: bool, display_spec: Option<&str>) ->
             } else if let Some(w) = hidden.next() {
                 let h = probe::hwnd(w.hwnd);
                 if hidden.next().is_some() {
-                    mark("open_ambiguous");
                     return Err("ambiguous_app".into());
                 }
                 let start = probe::start_time(w.pid).ok_or("off_target_window")?;
@@ -406,18 +374,14 @@ pub(super) fn activate(name: &str, desktop: bool, display_spec: Option<&str>) ->
                     || !probe::image_path(w.pid).is_some_and(|v| desktop_image(path, &v))
                     || !named_main(w, name, path)
                 {
-                    mark("open_candidate_rejected");
                     return Err("off_target_window".into());
                 }
                 check(epoch)?;
-                mark("open_hidden_main");
                 // SAFETY: unique catalog-matched main window on the selected monitor.
                 super::interrupt::check()?;
                 if !unsafe { ShowWindowAsync(h, if w.iconic { SW_RESTORE } else { SW_SHOW }) }.as_bool() {
-                    mark("open_restore_failed");
                     return Err("focus_unverified".into());
                 }
-                mark("open_restore_queued");
                 restored = Some((w.pid, start));
             } else if !crate::catalog::is_default_browser_query(name)
                 && !is_default_browser_path(path)
@@ -426,9 +390,7 @@ pub(super) fn activate(name: &str, desktop: bool, display_spec: Option<&str>) ->
                     .any(|w| !w.visible && input::on_selected_display_for(probe::hwnd(w.hwnd), None, display_spec))
                 && wake_from_shell(name, epoch, display_spec)?
             {
-                mark("open_shell_checked");
             } else {
-                mark("open_no_visible_candidate");
                 if !Path::new(path).is_file() {
                     return Err("open_not_found".into());
                 }
@@ -462,11 +424,9 @@ pub(super) fn activate(name: &str, desktop: bool, display_spec: Option<&str>) ->
                     .stderr(std::process::Stdio::null());
                 super::interrupt::check()?;
                 let _child = super::spawn_breakaway(&mut cmd, 0).map_err(|_| "open_failed")?;
-                mark("open_spawned");
             }
         }
         App::Packaged(id) => {
-            mark("open_packaged");
             before = probe::raw_windows().into_iter().map(|w| w.hwnd).collect();
             // SAFETY: activate only the catalog-provided package ID, without arguments.
             unsafe {
@@ -483,7 +443,9 @@ pub(super) fn activate(name: &str, desktop: bool, display_spec: Option<&str>) ->
             }
         }
     }
-    let until = Instant::now() + Duration::from_secs(if activated.is_some() { 6 } else { 3 });
+    let base_wait = Duration::from_secs(if activated.is_some() { 6 } else { 3 });
+    let mut until = Instant::now() + base_wait;
+    let mut extended_for_helper = false;
     let mut next_probe = Instant::now() + Duration::from_millis(300);
     let mut ambiguous = false;
     loop {
@@ -494,7 +456,6 @@ pub(super) fn activate(name: &str, desktop: bool, display_spec: Option<&str>) ->
             && restored.is_none_or(|(pid, start)| probe::pid_of(front) == pid && probe::start_time(pid) == Some(start))
             && unsafe { !IsIconic(front).as_bool() && GetForegroundWindow() == front }
         {
-            freefall_client_core::timing::mark("open_verified");
             check(epoch)?;
             let owner = probe::owner_of(front).0;
             return Ok(probe::start_time(owner).map(|start| Activation {
@@ -506,6 +467,16 @@ pub(super) fn activate(name: &str, desktop: bool, display_spec: Option<&str>) ->
                 display_spec: display_spec.map(str::to_owned),
             }));
         }
+        // 1:1 with macOS PR #699 Executor.waitFrontmost + TransientFocusPolicy:
+        // fail closed immediately on security prompts; grant one bounded extension
+        // (min(base_wait, 250ms)) when an IME / text-input helper briefly holds focus.
+        apply_transient_focus_policy(
+            super::desktop_guard::foreground_owner_kind(),
+            base_wait,
+            &mut until,
+            &mut extended_for_helper,
+        )
+        .map_err(str::to_owned)?;
         // A tray restore or launcher can produce a new HWND without taking focus.
         // Re-enumerate, never start a second instance or repeat an activation.
         if let App::Desktop(path) = &app
@@ -524,7 +495,6 @@ pub(super) fn activate(name: &str, desktop: bool, display_spec: Option<&str>) ->
                 {
                     check(epoch)?;
                     requested = true;
-                    mark("open_reacquired");
                     request_focus(h);
                 }
             }
@@ -552,14 +522,7 @@ pub(super) fn activate(name: &str, desktop: bool, display_spec: Option<&str>) ->
             }
         }
         if Instant::now() >= until {
-            mark("open_timeout");
-            if let App::Desktop(path) = &app
-                && std::env::var("STARDIVE_TIMELINE").as_deref() == Ok("1")
-            {
-                desktop_timeout(path, display_spec);
-            }
             if ambiguous {
-                mark("open_ambiguous");
                 return Err("ambiguous_app".into());
             }
             return Err("focus_unverified".into());
@@ -603,7 +566,7 @@ mod tests {
             probe::pid_of(front) == pid
         );
         status.unwrap();
-        assert!(visible && foreground_matches(front, &app, None));
+        assert!(visible && foreground_matches(front, &app, None, env_display.as_deref()));
         assert_eq!(probe::pid_of(front), pid);
         assert_eq!(probe::start_time(pid), Some(binding));
     }
@@ -681,6 +644,44 @@ mod tests {
             assert!(!benign_shortcut_args(bad), "should reject: {bad}");
         }
     }
+    #[test]
+    fn transient_focus_policy_aborts_on_security_prompt_and_extends_once_for_benign_helper() {
+        use freefall_client_core::transient_focus::FocusOwnerKind;
+        let base_wait = Duration::from_secs(3);
+        let start = Instant::now();
+        let mut deadline = start + base_wait;
+        let mut extended = false;
+
+        // Ordinary app leaves deadline untouched.
+        assert_eq!(
+            apply_transient_focus_policy(FocusOwnerKind::Application, base_wait, &mut deadline, &mut extended),
+            Ok(())
+        );
+        assert_eq!(deadline, start + base_wait);
+        assert!(!extended);
+
+        // Benign helper extends once by min(base_wait, 250ms).
+        assert_eq!(
+            apply_transient_focus_policy(FocusOwnerKind::BenignHelper, base_wait, &mut deadline, &mut extended),
+            Ok(())
+        );
+        assert_eq!(deadline, start + base_wait + Duration::from_millis(250));
+        assert!(extended);
+
+        // Repeated helper samples never extend a second time.
+        assert_eq!(
+            apply_transient_focus_policy(FocusOwnerKind::BenignHelper, base_wait, &mut deadline, &mut extended),
+            Ok(())
+        );
+        assert_eq!(deadline, start + base_wait + Duration::from_millis(250));
+
+        // Security prompt aborts immediately.
+        assert_eq!(
+            apply_transient_focus_policy(FocusOwnerKind::SecurityPrompt, base_wait, &mut deadline, &mut extended),
+            Err("focus_unverified")
+        );
+    }
+
     #[test]
     #[ignore = "read-only catalog check on a Windows desktop"]
     fn catalog_only() {
