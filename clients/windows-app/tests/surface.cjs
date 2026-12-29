@@ -255,7 +255,11 @@ for (const stopped of [false, true]){
     addEventListener: doc.addEventListener, removeEventListener: doc.removeEventListener,
     __TAURI__: {
       event: { listen(name, fn){ handlers[name] = fn; return () => { delete handlers[name]; }; } },
-      core: { invoke(name, data){ assert.equal(name, "pinned_layout"); layouts.push(data.visible); } },
+      core: { invoke(name, data){
+        if (name === "official_build") return true;
+        assert.equal(name, "pinned_layout");
+        layouts.push(data.visible);
+      } },
     },
   });
   for (const file of ["surface.js", "pinned.js"]){
