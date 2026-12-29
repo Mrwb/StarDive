@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use crate::ax_guard::AxReadOutcome;
 use crate::plan::PlannedEvent;
-use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding, WindowInfo};
+use crate::privacy::{AxNode, CapturePlan, ProcessProbe, TargetBinding};
 use crate::protocol::{AxElement, DisplayInfo, InkDraw, Mode};
 use crate::tile_diff::TileDiffSummary;
 
@@ -63,9 +63,6 @@ pub struct Frame {
     pub jpeg: Vec<u8>,
     pub width: u32,
     pub height: u32,
-    /// The process the pixels came from: Some(binding) for a Private-mode
-    /// frame built only from that process's windows, None for full screen.
-    pub owner: Option<TargetBinding>,
 }
 
 pub trait Capture {
@@ -84,15 +81,9 @@ pub trait Capture {
     fn displays(&self) -> Vec<DisplayInfo>;
     /// `[x, y, w, h]` of a display in global points.
     fn display_bounds(&self, display: u32) -> Option<[f64; 4]>;
-    /// Top-level windows with their owning process (for Private mode).
-    fn windows(&self) -> Vec<WindowInfo>;
-    /// Windows for capture planning and rechecking in a bound input session.
-    fn bound_capture_windows(&self) -> Vec<WindowInfo> {
-        self.windows()
-    }
-    /// Capture what `plan` allows: its region, masked to `plan.keep` when set.
-    /// Windows: Windows.Graphics.Capture (per window in Private mode).
-    /// Linux: X11 per-window capture, or the ScreenCast portal on Wayland.
+    /// Capture the shared display (`plan.region`).
+    /// Windows: Windows.Graphics.Capture (single monitor).
+    /// Linux: X11 root window or Wayland ScreenCast monitor portal.
     fn grab(&mut self, display: u32, plan: &CapturePlan) -> Result<Frame, String>;
     /// Non-blocking check for whether the OS capture stream has a newer frame
     /// ready since the last `grab`. Backends that support change-gated capture
@@ -200,31 +191,7 @@ pub enum ElementSource {
     Object(String, String, &'static [&'static str]),
 }
 
-/// A local one-shot reference. Implementations never return the draft or
-/// fall back to keystrokes, even when verification fails after a write.
-pub trait BoundText {
-    fn caret(&self) -> [u32; 4];
-    fn valid(&self) -> bool;
-    /// Return the instant of the actual write, before the synchronous readback.
-    fn insert(self: Box<Self>, text: &str) -> Result<Instant, String>;
-}
-
 pub trait Accessibility {
-    fn supports_bound_type(&self) -> bool {
-        false
-    }
-
-    /// Bind only the focused edit at the global click point. No edit at the
-    /// point is distinct from a known edit whose safety cannot be established.
-    fn bind_text(
-        &mut self,
-        _target: TargetBinding,
-        _mapping: crate::plan::Mapping,
-        _point: [f64; 2],
-    ) -> Result<Option<Box<dyn BoundText>>, String> {
-        Ok(None)
-    }
-
     /// Resolve a row against the most recent tree, including candidates
     /// beyond the numbered table. An ambiguous row is never actionable.
     fn element_source(&self, _element: &AxElement) -> ElementSource {
@@ -267,10 +234,26 @@ pub trait Accessibility {
     fn review_point(&mut self, _x: f64, _y: f64, _target: Option<TargetBinding>) -> AxReadOutcome {
         AxReadOutcome::Empty
     }
+    /// Gate 4 local-only single-point accessibility read with an explicit bounded
+    /// timeout budget in milliseconds (defaults to [`Self::review_point`]).
+    fn review_point_with_budget(
+        &mut self,
+        x: f64,
+        y: f64,
+        target: Option<TargetBinding>,
+        _budget_ms: u64,
+    ) -> AxReadOutcome {
+        self.review_point(x, y, target)
+    }
     /// Gate 4 local-only 50 ms focused-element accessibility read (never sent
     /// to the model).
     fn review_focused(&mut self, _target: Option<TargetBinding>) -> AxReadOutcome {
         AxReadOutcome::Empty
+    }
+    /// Gate 4 local-only focused-element accessibility read with an explicit
+    /// bounded timeout budget in milliseconds (defaults to [`Self::review_focused`]).
+    fn review_focused_with_budget(&mut self, target: Option<TargetBinding>, _budget_ms: u64) -> AxReadOutcome {
+        self.review_focused(target)
     }
 }
 
@@ -281,46 +264,6 @@ pub struct Inspection {
 }
 
 pub trait Input {
-    fn supports_private_click(&self) -> bool {
-        false
-    }
-
-    /// Record the physical window for this private frame before the grab.
-    fn observe_private_frame(&mut self, _target: TargetBinding, _region: [f64; 4], _seq: u32) {}
-
-    fn reset_private_frames(&mut self) {}
-
-    /// Keep the bound field on its native window. No fallback to screen input.
-    fn post_native_background(
-        &mut self,
-        _events: &[PlannedEvent],
-        _target: TargetBinding,
-    ) -> Result<&'static str, String> {
-        Err("focus_unverified".into())
-    }
-
-    /// Verify the original receiver through the latest shared frame and post once.
-    fn guarded_click(
-        &mut self,
-        _events: &[PlannedEvent],
-        _target: TargetBinding,
-        _source: u32,
-        _latest: u32,
-    ) -> Result<&'static str, String> {
-        Err("stale_target".into())
-    }
-
-    fn supports_guarded_keys(&self) -> bool {
-        false
-    }
-
-    /// Record the exact keyboard receiver for the next private frame. Never persist across targets.
-    fn observe_receiver(&mut self, _target: TargetBinding, _region: [f64; 4]) {}
-
-    fn guarded_arrow(&mut self, _events: &[PlannedEvent], _target: TargetBinding) -> Result<&'static str, String> {
-        Err("stale_target".into())
-    }
-
     /// Can activate an installed display name and recheck its foreground window.
     fn supports_open_app(&self) -> bool {
         false
@@ -338,7 +281,6 @@ pub trait Input {
     }
 
     /// Resolve a screen point to a single process for a background batch.
-    /// Backends without this capability require an explicit private binding.
     fn screen_background(&self) -> bool {
         false
     }
@@ -376,6 +318,12 @@ pub trait Input {
     /// input dispatch, clearing it so it cannot be reused by a later command.
     fn take_posted_at(&mut self) -> Option<Instant> {
         None
+    }
+    /// Take whether the last foreground Drive `type` command was verified by
+    /// a content-free single-element UIA value readback (`#721`), clearing the
+    /// flag so it can never be reused by a later command.
+    fn take_drive_type_verified(&mut self) -> bool {
+        false
     }
 }
 

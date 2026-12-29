@@ -7,6 +7,7 @@ mod desktop_enum;
 mod funnel;
 mod island;
 mod journal;
+mod live_mic;
 mod session_host;
 mod session_lock;
 mod storage;
@@ -688,6 +689,11 @@ fn panel_inner(app: AppHandle, action: &str) -> Result<(), String> {
             show(&app, "main");
             let _ = app.emit_to("main", "open-update", ());
         }
+        "setup-complete" => {
+            let island = app.get_webview_window("island").ok_or("找不到小岛")?;
+            island::show_no_activate(&island)?;
+            app.emit_to("island", "setup-complete", ()).map_err(|e| e.to_string())?;
+        }
         "input" => {
             show(&app, "island");
             let _ = app.emit_to("island", "input", ());
@@ -888,12 +894,18 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
     if op == "apps" {
         return desktop_enum::apps_json();
     }
+    if !official_build() && matches!(op, "login" | "logout" | "whoami" | "recharge" | "funnel") {
+        return Err("开源自编译版仅支持自有密钥或本地模型，不提供锐识账号服务。".into());
+    }
     if op == "voice" {
         if app.state::<Running>().0.lock().is_ok_and(|l| l.is_some()) {
             return Err("请先停止当前任务".into());
         }
         let host = app.state::<session_host::SessionHost>();
         if req["speech"] == "raixis" {
+            if !official_build() {
+                return Err("开源自编译版不提供锐识云端语音，请使用本机转写或本机 Whisper。".into());
+            }
             let val = execute(app.clone(), json!({"op": "whoami"}), None)?;
             let profile = session_host::RaixisProfile::from_bridge_value(&val);
             host.update_raixis_profile(Some(profile));
@@ -904,7 +916,8 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
         if app.state::<Running>().0.lock().is_ok_and(|l| l.is_some()) {
             return Err("请先停止当前任务".into());
         }
-        if req["provider"].as_str().unwrap_or("raixis") == "raixis"
+        if official_build()
+            && req["provider"].as_str().unwrap_or("raixis") == "raixis"
             && app
                 .state::<session_host::SessionHost>()
                 .cached_raixis_profile()
@@ -927,6 +940,9 @@ fn execute(app: AppHandle, mut req: Value, reservation: Option<&session_host::Re
         return res;
     }
     if op == "live" {
+        if !official_build() {
+            return Err("开源自编译版不提供锐识连续语音，请使用本机单次语音或打字。".into());
+        }
         if app.state::<Running>().0.lock().is_ok_and(|l| l.is_some()) {
             return Err("请先停止当前任务".into());
         }
@@ -1232,16 +1248,31 @@ fn decode_pcm(input: &str) -> Option<Vec<u8>> {
 }
 
 #[tauri::command]
-async fn live_audio(app: AppHandle, window: WebviewWindow, stream: String, active: bool) -> Result<(), String> {
+async fn live_audio(
+    app: AppHandle,
+    window: WebviewWindow,
+    stream: String,
+    active: bool,
+    idle: Option<bool>,
+) -> Result<(), String> {
     if window.label() != "island" || stream.len() != 36 {
         return Err("拒绝请求".into());
     }
     tauri::async_runtime::spawn_blocking(move || {
         let host = app.state::<session_host::SessionHost>();
-        host.set_live_audio(stream, active)
+        host.set_live_audio(stream, active, idle.unwrap_or(false))
     })
     .await
     .map_err(|_| "实时语音控制失败".to_string())?
+}
+
+#[tauri::command]
+fn live_playback(app: AppHandle, window: WebviewWindow, stream: String, enabled: bool) -> Result<(), String> {
+    if window.label() != "island" || stream.len() != 36 {
+        return Err("拒绝请求".into());
+    }
+    app.state::<session_host::SessionHost>()
+        .set_live_playback(&stream, enabled)
 }
 
 #[tauri::command]
@@ -1744,6 +1775,7 @@ fn main() {
             install_update,
             live_pcm,
             live_audio,
+            live_playback,
             live_text,
             native_mic_devices,
             native_mic_start,

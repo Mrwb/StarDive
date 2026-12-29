@@ -428,7 +428,15 @@ impl PrioritizedSender {
         Ok(())
     }
 
-    /// Clear any pending queued media frames (e.g. after barge-in or mute) without
+    /// Muting the microphone must preserve queued screenshots and their paired
+    /// metadata while a task waits for verification.
+    pub fn clear_pending_audio(&self) {
+        if let Ok(mut guard) = self.shared.state.lock() {
+            guard.audio.clear();
+        }
+    }
+
+    /// Clear any pending queued media frames (e.g. after barge-in) without
     /// touching control frames.
     pub fn clear_pending_media(&self) {
         if let Ok(mut guard) = self.shared.state.lock() {
@@ -852,6 +860,23 @@ mod tests {
     use crate::protocol::SESSION_PATH;
 
     #[test]
+    fn mute_keeps_control_and_pending_frame_with_its_metadata() {
+        let sender = PrioritizedSender {
+            shared: Arc::new(Shared::new(BackpressureConfig::default())),
+        };
+        sender.send_video_binary(vec![1]).unwrap();
+        sender.send_audio_binary(vec![2]).unwrap();
+        sender.send_control_text("control".into()).unwrap();
+        sender.clear_pending_audio();
+        sender.send_frame_meta("meta".into()).unwrap();
+        let state = sender.shared.state.lock().unwrap();
+        assert!(state.audio.is_empty());
+        assert_eq!(state.control.len(), 1);
+        assert_eq!(state.video.len(), 1);
+        assert_eq!(state.video[0].meta.as_deref(), Some("meta"));
+    }
+
+    #[test]
     fn emergency_revokes_queued_approval_audio_and_video_behind_a_blocked_send() {
         struct Blocked(Sender<String>, Receiver<()>);
         impl Transport for Blocked {
@@ -1033,7 +1058,7 @@ mod tests {
         use crate::protocol::ev;
         let payload = |kind: &str| serde_json::json!({"type":kind,"data":{}}).to_string();
         for kind in [
-            ev::AX_ELEMENTS,
+            ev::AX_RESULT,
             ev::INPUT_TEXT_APPEND,
             ev::CONFIRM_REPLY,
             ev::INPUT_NACK,

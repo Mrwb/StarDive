@@ -80,7 +80,6 @@ enum OnboardingRender {
             s.agentAccounts = Dictionary(uniqueKeysWithValues: AgentCLI.allCases.map { ($0, AgentAccount.checking) })
         },
         Shot(name: "1-share", step: .share),
-        Shot(name: "1-share-private", step: .share) { s in s.captureMode = .app; s.privateApp = "Safari" },
         Shot(name: "2-permissions", step: .permissions),
         Shot(name: "2-permissions-none", step: .permissions, grants: [false, false, false]),
         Shot(name: "2-permissions-repair", step: .permissions, grants: [false, false, true]) {
@@ -120,8 +119,7 @@ enum OnboardingRender {
         s.chatgptSignIn = .missing
         s.agentAccounts = accounts([])
         s.speechModel = ""
-        s.captureMode = .screen
-        s.privateApp = ""
+        s.sharedDisplayID = nil
         s.mode = .drive
         s.voiceOn = false
         s.voiceEngine = .system
@@ -191,10 +189,14 @@ enum OnboardingRender {
             official.quietSessions = true
             official.keyIsSaved = { _ in false }
             official.raixisStatus = .signedIn(.init(email: "lin@example.com", displayName: "林小满", credits: 1280))
-            official.acceptDisclosure()
+            official.acceptDisclosure(connectIfNeeded: false)
             for scheme in [ColorScheme.light, .dark] {
                 writePNG(OnboardingView(state: official, flow: .walked(to: .practice), previewGrants: [true, true, true]),
                          name: "3-guide-official", scheme: scheme)
+                writePNG(OnboardingView(state: official, flow: .walked(to: .practice), previewGrants: [false, false, true]),
+                         name: "3-guide-permissions", scheme: scheme)
+                writePNG(OnboardingView(state: official, flow: .walked(to: .practice), previewGrants: [true, true, false]),
+                         name: "3-guide-typing", scheme: scheme)
                 writePNG(QuickGuideWindowView(state: official, dismiss: {}, openShortcuts: {}),
                          name: "quick-guide-window", scheme: scheme)
             }
