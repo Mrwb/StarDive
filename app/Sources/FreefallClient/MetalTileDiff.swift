@@ -671,6 +671,7 @@ public final class MetalTileDiffer {
         var missingFineOnChangedTile = false
         var minGx = Int.max, minGy = Int.max, maxGx = -1, maxGy = -1
 
+        var tileRedactions: [TilePixelRect] = []
         pendingMaskedBGRA.withUnsafeMutableBufferPointer { curOut in
             let dst = curOut.baseAddress!
             baselineMaskedBGRA.withUnsafeBufferPointer { prevIn in
@@ -681,8 +682,10 @@ public final class MetalTileDiffer {
                     for gx in 0..<Self.cols {
                         let x0 = (gx * width) / Self.cols
                         let x1 = max(x0 + 1, ((gx + 1) * width) / Self.cols)
-                        let mask = hasMask ? Self.maskForTile(x0: x0, y0: y0, x1: x1, y1: y1,
-                                                               redacted: redacted, allowed: allowList) : .visible
+                        let mask = hasMask
+                            ? Self.maskForTile(x0: x0, y0: y0, x1: x1, y1: y1, redacted: redacted,
+                                               allowed: allowList, matching: &tileRedactions)
+                            : .visible
                         var sr = 0, sg = 0, sb = 0
                         var finePixels = 0
                         var peakDelta = 0
@@ -695,7 +698,7 @@ public final class MetalTileDiffer {
                                 let dstOff = outRow + px * 4
                                 var pixel = SIMD4<UInt8>.zero
                                 if mask == .visible || (mask == .partial && !Self.isMasked(
-                                    x: Int32(px), y: py32, redacted: redacted, allowed: allowList
+                                    x: Int32(px), y: py32, redacted: tileRedactions, allowed: allowList
                                 )) {
                                     pixel = UnsafeRawPointer(row).loadUnaligned(fromByteOffset: px * 4, as: SIMD4<UInt8>.self)
                                     pixel.w = 255
@@ -817,20 +820,26 @@ public final class MetalTileDiffer {
 
     // A tile is visible only if a single allowed rectangle covers all of it
     // (or there is no window mask) and no redaction touches any of its pixels.
+    // For partial tiles, only rectangles intersecting this tile can mask a pixel in it.
     // Keep the per-pixel test for every ambiguous edge or overlap.
     private static func maskForTile(x0: Int, y0: Int, x1: Int, y1: Int,
-                                    redacted: [TilePixelRect], allowed: [TilePixelRect]) -> TileMask {
+                                    redacted: [TilePixelRect], allowed: [TilePixelRect],
+                                    matching: inout [TilePixelRect]) -> TileMask {
         func covers(_ rect: TilePixelRect) -> Bool {
             Int(rect.x0) <= x0 && Int(rect.x1) >= x1 && Int(rect.y0) <= y0 && Int(rect.y1) >= y1
         }
         func intersects(_ rect: TilePixelRect) -> Bool {
             Int(rect.x0) < x1 && Int(rect.x1) > x0 && Int(rect.y0) < y1 && Int(rect.y1) > y0
         }
+        matching.removeAll(keepingCapacity: true)
+        for rect in redacted where intersects(rect) {
+            if covers(rect) { return .hidden }
+            matching.append(rect)
+        }
         if !allowed.isEmpty && !allowed.contains(where: covers) {
             return allowed.contains(where: intersects) ? .partial : .hidden
         }
-        if redacted.contains(where: covers) { return .hidden }
-        return redacted.contains(where: intersects) ? .partial : .visible
+        return matching.isEmpty ? .visible : .partial
     }
 
     private static func isMasked(x: Int32, y: Int32, redacted: [TilePixelRect], allowed: [TilePixelRect]) -> Bool {
