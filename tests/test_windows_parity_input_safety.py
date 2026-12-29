@@ -126,11 +126,11 @@ def test_windows_drive_type_rejects_leaky_or_unverified_owner_payload(monkeypatc
 
 @pytest.mark.parametrize(
     "current,decision",
-    [(1, None), (2, False), (None, True)],
-    ids=["user-task", "other-task-declined", "no-current-task-approved"],
+    [(1, None), (2, False), (2, True), (None, None)],
+    ids=["user-task", "other-task-declined", "other-task-approved", "live-without-task"],
 )
 def test_windows_drive_close_chord_effect_unknown_surfaces_error(monkeypatch, current, decision):
-    """Only a current user task skips the server prompt. An unverified close still fails."""
+    """A taskless Live turn skips the prompt, but Live never exempts another task. Unknown effects still fail."""
     import time
 
     from freefall.stardive.dsl import parse_dsl_line
