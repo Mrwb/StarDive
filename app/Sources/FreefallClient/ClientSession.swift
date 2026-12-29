@@ -2686,7 +2686,7 @@ public final class ClientSession {
                                              mapping: Mapping, history: FrameHistory, afterMove: Bool) -> Bool {
         guard let point = command.point else { return false }
         var targets = [point]
-        if case .drag(_, _, let x, let y) = command { targets.append((x, y)) }
+        if case .drag(_, _, let x, let y, _) = command { targets.append((x, y)) }
         let entries = history.entries
         guard let first = entries.firstIndex(where: { $0.seq == seq }),
               mapping.shotW > 0, mapping.shotH > 0 else { return false }
@@ -2968,7 +2968,7 @@ public final class ClientSession {
             }
         }()
         let dragDropPoint: CGPoint? = {
-            guard clickTargetCommand, case .drag(_, _, let x2, let y2) = command, let m = mapping else { return nil }
+            guard clickTargetCommand, case .drag(_, _, let x2, let y2, _) = command, let m = mapping else { return nil }
             let g = m.toGlobal(Double(x2), Double(y2))
             return CGPoint(x: g.x, y: g.y)
         }()

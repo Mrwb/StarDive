@@ -24,7 +24,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from .. import raixis_auth
-from ..act.keys import ALIASES as _KEY_ALIASES, KEY_CODES as _KEY_CODES
+from ..act.keys import ALIASES as _KEY_ALIASES, KEY_CODES as _KEY_CODES, MODIFIERS, normalize_key, parse_combo
 from ..agent_trace import emit_agent_trace, format_dim
 from ..audio import local_speech
 from ..audio.utterance import is_stop
@@ -326,7 +326,9 @@ def _is_roi_fullscreen_coord_echo(
 _MAX_STICKY_ROI_STEPS = 24
 _MAX_STICKY_ROI_NO_CHANGE_STREAK = 2
 _STICKY_ROI_LARGE_CHANGE_RATIO = 0.35
-_STICKY_ROI_VERBS = frozenset({"click", "double_click", "right_click", "type", "key", "wait", "scroll", "drag"})
+_STICKY_ROI_VERBS = frozenset(
+    {"click", "double_click", "right_click", "type", "key", "hold_key", "release_key", "wait", "scroll", "drag"}
+)
 _MUTATING_HIRES_VERIFY_VERBS = frozenset({"click", "double_click", "right_click", "type", "key", "drag"})
 _STICKY_ROI_HARD_EXIT_RCPTS = (
     "->stale_context",
@@ -441,6 +443,10 @@ def _replay_norm_key(cmd: ActionCommand) -> str | None:
     if v in ("click", "double_click", "right_click") and "x" in cmd.args and "y" in cmd.args:
         return f"norm:{v}:{int(cmd.args['x'])},{int(cmd.args['y'])}"
     if v == "drag" and all(k in cmd.args for k in ("x1", "y1", "x2", "y2")):
+        pts = cmd.args.get("points")
+        if isinstance(pts, list) and len(pts) > 2:
+            path = ";".join(f"{int(p[0])},{int(p[1])}" for p in pts)
+            return f"norm:drag:{path}"
         return f"norm:drag:{int(cmd.args['x1'])},{int(cmd.args['y1'])}->{int(cmd.args['x2'])},{int(cmd.args['y2'])}"
     if v == "scroll" and all(k in cmd.args for k in ("x", "y", "dx", "dy")):
         return f"norm:scroll:{int(cmd.args['x'])},{int(cmd.args['y'])}:{int(cmd.args['dx'])},{int(cmd.args['dy'])}"
@@ -615,6 +621,10 @@ def dsl_to_stardive_line(
     if v == "move":
         return f"move {px(int(cmd.args['x']))} {py(int(cmd.args['y']))}"
     if v == "drag":
+        pts = cmd.args.get("points")
+        if isinstance(pts, list) and len(pts) > 2:
+            flat = " ".join(f"{px(int(p[0]))} {py(int(p[1]))}" for p in pts)
+            return f"drag {flat}"
         return (
             f"drag {px(int(cmd.args['x1']))} {py(int(cmd.args['y1']))} "
             f"{px(int(cmd.args['x2']))} {py(int(cmd.args['y2']))}"
@@ -639,6 +649,12 @@ def dsl_to_stardive_line(
         if len(raw) == 1 and raw.isprintable() and not raw.isspace():
             return f"type {quote(raw)}"
         return None
+    if v in ("hold_key", "release_key"):
+        raw = str(cmd.args.get("key", "")).strip()
+        norm = normalize_key(raw)
+        if not norm or norm not in MODIFIERS:
+            return None
+        return ("hold " if v == "hold_key" else "release ") + norm
     if v == "copy":
         if width < 8 or height < 8:
             return None
@@ -1249,6 +1265,7 @@ class QwenDirectLiveAgent:
             resolved_scope = self._compute_scope_key(resolved_db)
         self._opened: tuple[str, str | None] | None = None
         self._opened_windows_wire: dict[str, Any] | None = None
+        self._held_keys: list[str] = []
         self._custom_system_prompt = system_prompt
         self._memory_revoked = False
         self._closed = False
@@ -1419,7 +1436,35 @@ class QwenDirectLiveAgent:
             return ""
         return live_context() or ""
 
-    def _effective_base_prompt(self) -> str:
+    _UI_SURFACE_HINT_RE = re.compile(
+        r"(?:倒计时|计时器|秒表|待办|清单|便签|卡片|提取.*(?:复制|填入)|多候选|浮窗|悬浮窗|"
+        r"countdown|timer|stopwatch|checklist|todo\s+list|keyvalue|choices\s+card|pin\s+card)",
+        re.I,
+    )
+    _VFS_HINT_RE = re.compile(
+        r"(?:笔记|草稿|备忘|暂存|记忆|会话记录|修订|多行记录|scratchpad|notes?\.md|\bnotes?\b|\bdraft\b|\bvfs\b|memory)",
+        re.I,
+    )
+
+    def _needs_ui_surface_prompt(self, user_hint: str) -> bool:
+        if CAP_UI_SURFACE not in getattr(self.s, "capabilities", ()):
+            return False
+        if getattr(self.s, "active_ui_surfaces", None):
+            return True
+        return bool(user_hint and self._UI_SURFACE_HINT_RE.search(user_hint))
+
+    def _needs_vfs_prompt(self, user_hint: str) -> bool:
+        if not self._can_use_vfs():
+            return False
+        if (
+            (getattr(self, "stats", None) or {}).get("vfs_ops", 0) > 0
+            or bool(getattr(self.context, "_live_notes", ""))
+            or getattr(self.context, "compactions", 0) > 0
+        ):
+            return True
+        return bool(user_hint and self._VFS_HINT_RE.search(user_hint))
+
+    def _effective_base_prompt(self, *, user_hint: str = "") -> str:
         if self._custom_system_prompt is not None:
             return self._custom_system_prompt
         platform = resolve_platform(getattr(self.s, "platform", None))
@@ -1437,16 +1482,9 @@ class QwenDirectLiveAgent:
             )
             find_shortcut = "key ctrl+f"
             bottom_shortcut = "key ctrl+end / key end"
-        prompt = (
-            DEFAULT_SYSTEM_PROMPT.replace(
-                "- draw_label X Y TEXT",
-                '- draw_label X Y TEXT (or callout X Y [tone=info|warn|error|ok|note] "TEXT")',
-            )
-            .replace("- key COMBO", key_hint)
-            .replace(
-                "- clear",
-                "- copy X Y W H (将画面中 (X,Y,W,H) 区域截为图片复制到剪贴板；目标较小时先 inspect 再 copy)\n- clear",
-            )
+        prompt = DEFAULT_SYSTEM_PROMPT.replace("- key COMBO", key_hint).replace(
+            "- clear",
+            "- copy X Y W H (将画面中 (X,Y,W,H) 区域截为图片复制到剪贴板；目标较小时先 inspect 再 copy)\n- clear",
         )
         prompt += (
             "9. 巡航帧（cruise）是经过降采样的低清快速预览图，切勿误以为自己看得清小字或密集按钮而直接盲读、盲点。"
@@ -1471,7 +1509,10 @@ class QwenDirectLiveAgent:
             next_rule += 1
         prompt += (
             f"{next_rule}. 按交互语义选输入方式：离散网格/棋盘/列表项移动或翻页，优先用键盘方向键"
-            "（key left/right/up/down）、翻页键或快捷键，仅拖拽滑块、框选或画布移动时用 drag。"
+            "（key left/right/up/down）、翻页键或快捷键，仅拖拽滑块、框选、画布移动或画布绘图时用 drag。"
+            "在画布/白板应用内画曲线、圆或自由图形时，在同一行用多点 drag X1 Y1 X2 Y2 X3 Y3 ...（6-24个轮廓点）一笔落画，不要只画浮层标注。"
+            "连续多选相邻卡牌、滑块或列表条目时，优先用水平 drag 一次扫选，若误带相邻项再 click 取消。"
+            "需要按住修饰键多选点击或修饰拖拽时，用 hold_key 修饰键 + 点击/拖拽 + release_key 修饰键，结束后必须松开。"
             "若上一步 drag 或 scroll 派发后画面无变化，不要重复同一方式，改用键盘方向键、点击内容区聚焦后翻页或页内搜索。\n"
             f"{next_rule + 1}. 自主匹配浏览策略与速度：非精细化快速定位（找关键词、找特定条目、直接看末尾）"
             f"优先用 {find_shortcut} 页内搜索、{bottom_shortcut} 跳底、key pagedown 或大步长快滑（如 scroll 500 500 0 800）；"
@@ -1480,7 +1521,7 @@ class QwenDirectLiveAgent:
             f"{next_rule + 2}. 用户要求截取屏幕某个区域/卡片放到剪贴板时，直接输出 copy X Y W H"
             "（0-1000 归一化左上角与宽高），不要用系统截图快捷键（如 cmd+shift+4）。\n"
         )
-        if CAP_UI_SURFACE in getattr(self.s, "capabilities", ()):
+        if self._needs_ui_surface_prompt(user_hint):
             prompt += (
                 f"{next_rule + 3}. 当用户要求本地倒计时/秒表、可勾选待办便签、结构化信息复制/填入卡或富多候选列表时，"
                 '可输出一行 ui JSON（例如 ui {"preset":"countdown","duration_s":10,"label":"倒计时"}、'
@@ -1492,7 +1533,7 @@ class QwenDirectLiveAgent:
                 "其他桌面任务请直接用系统应用或键鼠完成；严禁用 ui 替代高危确认。\n"
             )
             next_rule += 1
-        if self._can_use_vfs():
+        if self._needs_vfs_prompt(user_hint):
             prompt += (
                 f"{next_rule + 3}. 会话本地记忆文件（VFS）仅在需要检索或精确局部修订多行笔记/草稿时使用；"
                 "单行短记录优先用 note TEXT。可用命令："
@@ -1798,8 +1839,29 @@ class QwenDirectLiveAgent:
         # A normal mute can retire the worker before Session detaches this agent.
         return self._worker is not None and self._worker.done() and not self._retiring
 
+    async def _release_held_keys(self) -> None:
+        """Release any modifier keys still held by this agent on turn end, cancel, or close."""
+        if not self._held_keys:
+            return
+        keys = list(reversed(self._held_keys))
+        self._held_keys.clear()
+        ring = getattr(self.s, "ring", None)
+        frame = ring.newest() if ring is not None else None
+        if frame is None:
+            return
+        from ..server.dispatch import LiveStep
+
+        for k in keys:
+            parsed = parse_line(f"release {k}", width=frame.width, height=frame.height)
+            if not isinstance(parsed, Command):
+                continue
+            with suppress(Exception):
+                step = LiveStep(frame, self.s.mode, epoch=self._interrupt_seq)
+                await asyncio.wait_for(self.s.dispatch(parsed, step), timeout=1.5)
+
     async def close(self) -> None:
         try:
+            await self._release_held_keys()
             await self.stop_stream()
         finally:
             if self._write_worker is not None:
@@ -4092,7 +4154,8 @@ class QwenDirectLiveAgent:
         pending_pcm: bytes | None = audio_pcm
         pending_prestreamed = prestreamed_audio
         pending_text = user_note
-        base_prompt = self._effective_base_prompt()
+        prompt_hint = user_note or local_transcript or ""
+        base_prompt = self._effective_base_prompt(user_hint=prompt_hint)
         if base_prompt != self.context.system_prompt:
             self.context.system_prompt = base_prompt
             update_prompt = getattr(self.adapter, "update_system_prompt", None)
@@ -6935,6 +6998,7 @@ class QwenDirectLiveAgent:
                 await self._emit_reply(msg, text_input=text_input, kind="question", options=["继续"])
 
         finally:
+            await self._release_held_keys()
             self.context.steering = prev_steering
             is_steering_barge = (
                 self._cancel_event.is_set()
@@ -8020,6 +8084,16 @@ class QwenDirectLiveAgent:
                         self._replay_lock.clear_unconfirmed()
                         return step.error, "observe"
                     return step.error, "failed"
+                if parsed.verb == "release":
+                    rel_key = str(parsed.args.get("key", ""))
+                    if rel_key in self._held_keys:
+                        self._held_keys.remove(rel_key)
+                    return "released", "continue"
+                if parsed.verb == "hold":
+                    held_key = str(parsed.args.get("key", ""))
+                    if held_key and held_key not in self._held_keys:
+                        self._held_keys.append(held_key)
+                    return "held", "continue"
                 if parsed.verb not in MUTATING:
                     return "dispatched", "continue"
                 if parsed.verb == "copy" and step.clipboard_verified:
