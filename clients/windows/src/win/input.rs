@@ -743,6 +743,9 @@ impl WinInput {
             &on_target,
             target.map_or_else(|| in_scope_for(front, spec), |t| owned_by(front, t)),
         )?;
+        if keys::unheld_modifier_release(events, &self.held) {
+            return Ok("noop");
+        }
         // #632: refuse split close chords (e.g. `hold alt` then `press f4`) and
         // snapshot foreground HWND/owner PID/start_time before Alt+F4 so we can
         // verify whether the window/app actually closed or stayed open (e.g. Save dialog).

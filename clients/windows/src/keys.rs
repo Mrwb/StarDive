@@ -405,6 +405,15 @@ pub fn held_vks(held: &Held) -> Vec<u16> {
         .collect()
 }
 
+/// A receipt for a held modifier can outlive the hold itself. A delayed
+/// standalone key-up must never lift a key that only the user has down.
+pub fn unheld_modifier_release(events: &[PlannedEvent], held: &Held) -> bool {
+    let [PlannedEvent::KeyUp { key }] = events else {
+        return false;
+    };
+    matches!(virtual_key(key), Ok(Vk::Code(vk)) if MODIFIER_VKS.contains(&vk) && !held_vks(held).contains(&vk))
+}
+
 /// Single-screen Drive boundary check: every point the pointer moves to,
 /// presses or scrolls at must lie on the shared display (`on_target`), and
 /// keys go out only while the foreground window is on the shared display
@@ -1004,6 +1013,30 @@ mod tests {
     }
 
     const SCREEN: VirtualScreen = [0, 0, 1920, 1080];
+
+    #[test]
+    fn a_late_modifier_release_does_not_send_an_unowned_key_up() {
+        let down = PlannedEvent::KeyDown { key: "control".into() };
+        let up = PlannedEvent::KeyUp { key: "ctrl".into() };
+        let mut held = Held::default();
+        assert!(unheld_modifier_release(std::slice::from_ref(&up), &held));
+        assert!(!unheld_modifier_release(&[down.clone(), up.clone()], &held));
+        assert!(!unheld_modifier_release(
+            &[PlannedEvent::KeyUp { key: "a".into() }],
+            &held
+        ));
+
+        held.apply(&down);
+        assert!(!unheld_modifier_release(std::slice::from_ref(&up), &held));
+        assert!(unheld_modifier_release(
+            &[PlannedEvent::KeyUp {
+                key: "rightcontrol".into()
+            }],
+            &held
+        ));
+        held.apply(&up);
+        assert!(unheld_modifier_release(&[up], &held));
+    }
 
     fn no_layout(_: char) -> Option<i16> {
         None
