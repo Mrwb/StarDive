@@ -1426,7 +1426,7 @@ class WireSink(Executor):
             item["confirm_handoff"] = True
         pre_open_state_t = float(getattr(s, "state_t", 0.0) or 0.0)
         pre_open_state_seq = int(getattr(s, "state_seq", 0) or 0)
-        raw_pre_bundle = s.state.get("frontmost_bundle")
+        raw_pre_bundle = s.state.get("frontmost_bundle") if native_open else None
         pre_open_bundle = raw_pre_bundle if isinstance(raw_pre_bundle, str) and raw_pre_bundle else None
         ack_timeout = command_ack_timeout_s(cmd.verb, wait_ms=cmd.args.get("ms") if cmd.verb == "wait" else None)
         reply = await s.request(s.cmd_id, "computer.commands", ack_timeout, cmds=[item])
