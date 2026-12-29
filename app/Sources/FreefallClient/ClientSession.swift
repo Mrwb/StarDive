@@ -55,6 +55,9 @@ public struct SessionConfig {
     /// Applies in Drive and Dry-run; Background keeps Standard.
     public var pointerTolerance: PointerTolerance = .standard
     public var takeoverTolerance: PointerTolerance { pointerTolerance.effective(for: mode) }
+    /// Quiescent cooldown (seconds) after physical user takeover during which
+    /// mutating commands are vetoed as `stale_context`. 0 disables the window.
+    public var takeoverCooldownSeconds: Double = 0.0
     /// Live mode: play the agent's voice (brain -> client PCM). Off for stardive-client.
     public var speakLive = false
     /// This client streams the microphone (the app). The command-line client
@@ -132,6 +135,8 @@ public struct SessionEvents {
     public var displayMatches: ([UInt32]) -> Void = { _ in }
     public var stopTaskRequested: (() -> Void)?
     public var stoppedInput: () -> Void = {}
+    /// WebSocket write completed. No command text or delivery guarantee.
+    public var userTextSent: () -> Void = {}
     public var frame: (CapturedFrame) -> Void = { _ in }
     public var liveState: (LiveState) -> Void = { _ in }
     public var stardiveStopped: () -> Void = {}
@@ -222,6 +227,8 @@ public final class ClientSession {
         return selection
     }
     var tap: UserInputTap?
+    /// Terminal for this session. A fresh session must install its own input tap.
+    public private(set) var inputMonitoringFailed = false
     private var _history: FrameHistory
     var history: FrameHistory {
         get { generationLock.withLock { _history } }
@@ -426,6 +433,7 @@ public final class ClientSession {
         confirmCountdown = config.confirmCountdown
         speakLive = config.speakLive
         self.overlay = overlay
+        finalReviewGate.setTakeoverCooldown(config.takeoverCooldownSeconds)
         executor = Executor(mode: config.mode, targetApp: config.targetApp,
                             poster: poster ?? (config.recordInputOnly ? RecordingPoster() : nil), clock: clock)
         executor.linkedDisplay = config.linkedDisplays?.geometries.first
@@ -490,7 +498,7 @@ public final class ClientSession {
         if config.onDeviceSpeech != nil { c.append("audio.fallback_id") }
         if supportsSingleWindow { c.append("input.single_window") }
         if supportsScreenDirectory { c += ["ax.directory", "ax.directory.local", "ax.directory.window"] }
-        if config.captureEnabled && config.linkedDisplays == nil { c += ["frame.inspect", "vision.tile_grid"] }
+        if config.captureEnabled && config.linkedDisplays == nil { c += ["frame.inspect", "frame.inspect.region", "frame.inspect.id", "vision.tile_grid"] }
         if config.seedDirect { c.append("seed.direct") }
         if config.seedJev { c.append("seed.jev") }
         if linkedSelection != nil { c += ["live.shared-displays", "screen.segments.v1"] }
@@ -514,6 +522,7 @@ public final class ClientSession {
 
     public func start() {
         KeyboardLayout.shared.warmUp()
+        executor.periodSubstitutionGuard?.recoverIfNeeded()
         start(installTap: { $0.start() }) {
             connection.connect()
             bindOverlay()
@@ -541,8 +550,25 @@ public final class ClientSession {
             t.onDecision = { [weak self] d, input in
                 self?.handleTapDecision(d, input)
             }
+            t.onPhysicalActivity = { [weak self] input in
+                self?.handlePhysicalActivity(input)
+            }
             t.onEscape = { [weak self] in
                 DispatchQueue.main.async { self?.escapePressed() }
+            }
+            t.onUnavailable = { [weak self, weak t] in
+                guard let self, let t, self.tap === t, !self.closed, !self.inputMonitoringFailed else { return }
+                self.inputMonitoringFailed = true
+                self.stopped = true
+                self.generation = UUID()
+                self.executor.cancel()
+                let release = self.beginEmergencyRelease()
+                DispatchQueue.main.async {
+                    guard !self.closed else { return }
+                    self.halt(nack: .escape, releaseHandle: release)
+                    self.close(alreadyHalted: true)
+                    self.events.disconnected("Input Monitoring stopped")
+                }
             }
             if !installTap(t) {
                 if requiresDriveTap {
@@ -594,7 +620,10 @@ public final class ClientSession {
         }
     }
 
-    public func close() {
+    public func close() { close(alreadyHalted: false) }
+
+    private func close(alreadyHalted: Bool) {
+        guard !closed else { return }
         pendingMuteModifierWork?.cancel()
         pendingMuteModifierWork = nil
         exemptReleaseCapWork?.cancel()
@@ -626,7 +655,7 @@ public final class ClientSession {
         connection.onEvent = nil
         connection.onOpen = nil
         connection.onClose = nil
-        halt(nack: nil)
+        if !alreadyHalted { halt(nack: nil) }
         stopCaptureRetries()
         capturing = true  // no more retries
         capturer?.stop()
@@ -738,7 +767,7 @@ public final class ClientSession {
             guard let self, let group, self.linkedCapture === group else { return }
             if why != nil {
                 if self.inputUnfinished { self.halt(nack: .userInput) }
-                self.clearLinkedHistory()
+                self.clearFrameHistory()
             }
             self.heldFrames(why, since: since)
         }
@@ -755,7 +784,7 @@ public final class ClientSession {
         capturer = group.active
     }
 
-    func clearLinkedHistory() {
+    func clearFrameHistory() {
         invalidateSharedSurface()
         linkedFocusPID = nil
         lastFocus = nil
@@ -767,7 +796,7 @@ public final class ClientSession {
     }
 
     func endDisplaySharing(_ code: String) {
-        clearLinkedHistory()
+        clearFrameHistory()
         events.log("capture: " + code)
         close()
         events.sharingEnded(code)
@@ -1142,7 +1171,7 @@ public final class ClientSession {
             captureEpoch = UUID()
             source.stop()
             lastScreenFrameAt = nil
-            clearLinkedHistory()
+            clearFrameHistory()
             message = interruption.message
         } else if cause.domain == "StarDive", cause.code == 2 {
             message = source.options.targetApp == nil ? "Choose an app to share" : "Show the shared app's window"
@@ -1220,9 +1249,9 @@ public final class ClientSession {
 
     // MARK: - Outgoing
 
-    func send<T: Encodable>(_ type: String, _ payload: T, id: String = Envelope.newID()) {
+    func send<T: Encodable>(_ type: String, _ payload: T, id: String = Envelope.newID(), onSent: (() -> Void)? = nil) {
         guard mayTalk, let data = try? JSONValue.from(payload) else { return }
-        connection.send(Envelope(type: type, id: id, session: sessionID, ts: clock.now(), data: data))
+        connection.send(Envelope(type: type, id: id, session: sessionID, ts: clock.now(), data: data), onSent: onSent)
     }
 
     /// Keep the upstream in-place stream retarget. Retire the audio, commands,
@@ -1254,6 +1283,7 @@ public final class ClientSession {
     }
 
     public func resumeInput() {
+        guard !closed, !inputMonitoringFailed else { return }
         if stopped { permissionFrames.reset(at: clock.now()) }
         let resuming = stopped
         stopped = false
@@ -1293,17 +1323,17 @@ public final class ClientSession {
     @discardableResult
     public func sendText(_ text: String, replay: Bool = false,
                          liveProvider: String? = nil) -> Bool {
+        guard !closed, !inputMonitoringFailed else { return false }
         let request = InputTextAppend(text: text, replay: replay ? true : nil, liveProvider: replay ? nil : liveProvider)
         resumeManualInput()
-        send(EventType.inputTextAppend, request)
+        send(EventType.inputTextAppend, request, onSent: replay ? nil : events.userTextSent)
         if stardiveSamplingActive { capturer?.noteStarDiveBoundary() }
         return true
     }
 
     public func sendAudio(_ chunk: Data, seq: UInt32) {
-        guard mayTalk else { return }
-        talk.keep(chunk)
-        connection.send(media: MediaFrame(kind: .pcm16, ts: clock.now(), seq: seq, payload: chunk))
+        let accepted = mayTalk && connection.send(media: MediaFrame(kind: .pcm16, ts: clock.now(), seq: seq, payload: chunk))
+        talk.record(chunk, accepted: accepted)
     }
 
     /// Only the acknowledged live microphone takes this path. Use the capture
@@ -1327,24 +1357,32 @@ public final class ClientSession {
         private var pcm = Data()
         private var keeping = false
         private var endID: String?
+        private var recording = false
+        private var incomplete = false
 
-        func begin(keeping on: Bool) {
+        func begin(keeping on: Bool, recording: Bool = true) {
             lock.withLock {
                 pcm = Data()
                 keeping = on
                 endID = nil
+                self.recording = recording
+                incomplete = false
             }
         }
 
-        func end(id: String) {
+        func end(id: String) -> Bool {
             lock.withLock {
-                if keeping { endID = id }
+                recording = false
+                if keeping && !incomplete { endID = id }
                 keeping = false
+                return !incomplete
             }
         }
-        func keep(_ chunk: Data) {
+        func record(_ chunk: Data, accepted: Bool) {
             lock.withLock {
-                if keeping, pcm.count + chunk.count <= SpeechFallback.maxBytes { pcm.append(chunk) }
+                guard recording else { return } // Live audio never enters the push-to-talk buffer.
+                if !accepted { incomplete = true }
+                if !incomplete, keeping, pcm.count + chunk.count <= SpeechFallback.maxBytes { pcm.append(chunk) }
             }
         }
         /// Only the matching release can consume this recording. Older brains omit the ID.
@@ -1408,7 +1446,7 @@ public final class ClientSession {
 
     private func invalidateTalk() {
         speechGeneration = UUID()
-        talk.begin(keeping: false)
+        talk.begin(keeping: false, recording: false)
     }
 
     /// Cancel just this recording if an approval intervenes. Older brains
@@ -1438,7 +1476,12 @@ public final class ClientSession {
     @discardableResult
     public func endAudio() -> Bool {
         let id = Envelope.newID()
-        talk.end(id: id)
+        guard talk.end(id: id) else {
+            // A truncated sentence may change the user's intent. Discard the
+            // entire recording, including any buffered local speech fallback.
+            discardAudio()
+            return false
+        }
         struct End: Encodable {
             let pointer: ClientState.Point?
         }
@@ -1762,13 +1805,44 @@ public final class ClientSession {
         return NSBitmapImageRep(cgImage: img).representation(using: .jpeg, properties: [.compressionFactor: 0.7])
     }
 
+    private var needsFullFrameBaseline = false
+
     func sendFrame(_ f: CapturedFrame) {
         guard connection.isOpen, mayTalk, config.linkedDisplays == nil else { return }
         // A frame goes out: whatever held frames before (even a capture that
         // was restarted while holding) is over.
         if framesHeld != nil { heldFrames(nil, since: 0) }
-        guard connection.send(media: MediaFrame(kind: .jpeg, ts: f.ts, seq: f.seq, payload: f.jpeg)) else { return }
-        send(EventType.mediaFrameMeta, f.meta)
+        guard connection.send(media: MediaFrame(kind: .jpeg, ts: f.ts, seq: f.seq, payload: f.jpeg)) else {
+            // Capture's diff baseline already advanced off-main. Retire the old
+            // target proofs immediately. A read-only crop never advances it.
+            if f.cropRegion == nil, !needsFullFrameBaseline {
+                needsFullFrameBaseline = true
+                clearFrameHistory()
+            }
+            return
+        }
+        var outgoing = f
+        if needsFullFrameBaseline, f.cropRegion == nil {
+            // Even an already-encoded heartbeat may refer to the dropped frame.
+            // Keep its complete pixels/grid but strip all relative evidence.
+            outgoing.changedRect = [0, 0, f.width, f.height]
+            outgoing.tileDiffRatio = nil
+            outgoing.tileRGBDiffRatio = nil
+            outgoing.diffTiles = nil
+            outgoing.diffTileOverflow = nil
+            needsFullFrameBaseline = false
+        }
+        send(EventType.mediaFrameMeta, outgoing.meta)
+        recordFrameIfFullSurface(outgoing)
+    }
+
+    func recordFrameIfFullSurface(_ f: CapturedFrame) {
+        // On-demand native ROI frames carry `cropRegion` and are read-only visual
+        // evidence; never overwrite full-surface input mappings or frame history.
+        if f.cropRegion != nil {
+            lastFrameSeq = max(lastFrameSeq, f.seq)
+            return
+        }
         recordFrame(f)
     }
 
@@ -1938,12 +2012,14 @@ public final class ClientSession {
     /// `CGPreflightScreenCaptureAccess()` says it does not.
     public private(set) var lastScreenFrameAt: Date?
 
-    private var permissionFrames = PermissionFrameEvidence()
+    var permissionFrames = PermissionFrameEvidence()
 
-    private func noteScreenFrame(_ frame: CapturedFrame) {
+    func noteScreenFrame(_ frame: CapturedFrame) {
         let received = Date()
         noteScreenFrame(at: received)
-        permissionFrames.record(seq: frame.seq, captured: frame.captured ?? frame.ts, received: received)
+        if frame.cropRegion == nil {
+            permissionFrames.record(seq: frame.seq, captured: frame.captured ?? frame.ts, received: received)
+        }
     }
 
     /// Only for the permission UI. Task readiness keeps its existing checks.
@@ -1951,7 +2027,7 @@ public final class ClientSession {
         permissionFrames.recent(now: clock.now(), date: Date(), connected: connection.isOpen && brainVerified,
                                 capturing: config.captureEnabled && capturing && capturer?.stopped == false,
                                 stopped: stopped, held: framesHeld != nil, bound: !config.isPrivate || capturer?.bound != nil,
-                                frame: history.latest, seq: lastFrameSeq, display: latest?.display.id,
+                                frame: history.latest, seq: history.latest?.seq ?? lastFrameSeq, display: latest?.display.id,
                                 foreground: config.linkedDisplays?.foreground,
                                 linkedReady: linkedCapture.map { !$0.paused && !$0.stream.stopped } ?? false)
     }
@@ -2059,7 +2135,7 @@ public final class ClientSession {
     func handle(_ env: Envelope) {
         // Before the brain is verified only session.created counts: no
         // command, AX query or confirmation from it runs.
-        guard mayTalk || env.type == EventType.sessionCreated else { return }
+        guard !closed, !inputMonitoringFailed, mayTalk || env.type == EventType.sessionCreated else { return }
         switch env.type {
         case EventType.sessionCreated:
             guard !brainVerified else { return }  // one per session
@@ -2213,8 +2289,9 @@ public final class ClientSession {
         case EventType.axQuery:
             if let q = try? env.payload(AXQuery.self) { answerAX(q) }
         case EventType.frameRequest:
-            if !stopped, !closed, framesHeld == nil, let req = try? env.payload(FrameRequest.self) {
-                capturer?.requestInspectSnapshot(maxEdge: req.max_edge)
+            if !stopped, !closed, framesHeld == nil, config.linkedDisplays == nil,
+               let req = try? env.payload(FrameRequest.self) {
+                capturer?.requestInspectSnapshot(maxEdge: req.max_edge, region: req.region, inspectID: req.inspect_id)
             }
         case EventType.liveState:
             if let l = try? env.payload(LiveState.self) {
@@ -2346,6 +2423,9 @@ public final class ClientSession {
                         if stardiveSamplingActive { capturer?.noteStarDiveBoundary() }
                     }
                 } else {
+                    if t.final == true, stardiveSamplingActive {
+                        capturer?.endStarDiveVerification()
+                    }
                     overlay?.model.say(t.text)
                 }
                 events.liveTranscript(t)
@@ -2417,6 +2497,7 @@ public final class ClientSession {
                     }
                 }
                 if e.code == "insert" || e.code == "bad_event" { insertPending = false }  // that Insert will not come down
+                capturer?.endStarDiveVerification()
                 // A plain line that fits; the app puts the whole reason in the answer card.
                 if overlay?.model.confirm == nil {
                     overlay?.model.showError(CompanionNotice.error(code: e.code, message: e.message).short)
@@ -2854,6 +2935,15 @@ public final class ClientSession {
         return entries[index].effectiveTs
     }
 
+    private static func liveNoScreenChange(since seq: UInt32, history: FrameHistory) -> Bool {
+        let entries = history.entries
+        guard let first = entries.firstIndex(where: { $0.seq == seq }) else { return false }
+        for index in entries.indices.dropFirst(first + 1) {
+            guard let rect = entries[index].changedRect, rect.isEmpty else { return false }
+        }
+        return true
+    }
+
     private static func liveTargetsUnchanged(_ command: Command, since seq: UInt32,
                                              mapping: Mapping, history: FrameHistory, afterMove: Bool) -> Bool {
         guard let point = command.point else { return false }
@@ -3000,6 +3090,7 @@ public final class ClientSession {
             frameTs: cmd.frame_ts,
             capturedTs: frameCapturedTs,
             epoch: cmd.epoch,
+            nowTs: clock.now(),
             readonlyMode: cmd.readonly_mode == true,
             // Match READONLY_BLOCKED_VERBS. Local emergency release does
             // not use the wire command queue and remains unconditional.
@@ -3044,12 +3135,19 @@ public final class ClientSession {
                 }
             }
         } else { windowCheck = nil }
+        let captureAlive = history.latest.map { clock.ms(since: $0.effectiveTs) <= history.staleMs } ?? false
         let needsView = command.isMutating || command.point != nil || command.isShow
         if let selected = config.linkedDisplays, needsView {
             guard let original, let seq = cmd.frame_seq, original == latest, framesHeld == nil,
                   original.display.id == selected.foreground, (cmd.target?.display).map({ $0 == selected.foreground }) ?? true,
                   inventory() == selected.layout, linkedCapture != nil, invalidThrough.map({ seq > $0 }) ?? true,
-                  let verified = verifiedTime(seq), clock.ms(since: verified) <= history.staleMs else {
+                  let verified = verifiedTime(seq),
+                  seedActions
+                      ? clock.ms(since: verified) <= history.staleMs
+                      : (clock.ms(since: verified) <= history.staleMs
+                          || (captureAlive && (command.point != nil
+                              ? Self.liveTargetsUnchanged(command, since: seq, mapping: original, history: history, afterMove: false)
+                              : Self.liveNoScreenChange(since: seq, history: history)))) else {
                 finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
                 return
             }
@@ -3090,28 +3188,43 @@ public final class ClientSession {
             }
             folder = entry
         } else { folder = nil; scoped = nil }
+        let requireSharedSurfaceGuard: Bool
+        let afterClickMaxAgeMs: Double = seedActions ? 5000 : 15_000
         if let prior = cmd.after_click {
             guard case .type = command, seedActions || directReview, backend.mode == .background,
                   prior == reports.command, framesHeld == nil, let original, original.display == latest?.display,
                   let seq = cmd.frame_seq, invalidThrough.map({ seq > $0 }) ?? true,
                   let base = history.entries.first(where: { $0.seq == seq }),
-                  clock.ms(since: base.effectiveTs) <= history.staleMs else {
+                  seedActions
+                      ? clock.ms(since: base.effectiveTs) <= history.staleMs
+                      : (clock.ms(since: base.effectiveTs) <= history.staleMs
+                          || (captureAlive && clock.ms(since: base.effectiveTs) <= afterClickMaxAgeMs)) else {
                 finish(cmd, ExecOutcome(ok: false, error: "focus_unverified", via: "none"))
                 return
             }
-            frameDeadline = base.effectiveTs + history.staleMs / 1000
+            requireSharedSurfaceGuard = true
+            frameDeadline = seedActions ? (base.effectiveTs + history.staleMs / 1000) : nil
         } else if directPixels, let point = command.point {
             guard let seq = cmd.frame_seq, let original, original == latest,
                   framesHeld == nil, invalidThrough.map({ seq > $0 }) ?? true,
                   cmd.target.map({ $0.x == Double(point.x) && $0.y == Double(point.y) &&
                       ($0.display == nil || $0.display == original.display.id) }) ?? true,
-                  let verified = verifiedTime(seq), clock.ms(since: verified) <= history.staleMs else {
+                  let verified = verifiedTime(seq),
+                  seedActions
+                      ? clock.ms(since: verified) <= history.staleMs
+                      : (clock.ms(since: verified) <= history.staleMs
+                          || (captureAlive && Self.liveTargetsUnchanged(command, since: seq, mapping: original, history: history, afterMove: false))) else {
                 finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
                 return
             }
-            frameDeadline = verified + history.staleMs / 1000
+            requireSharedSurfaceGuard = true
+            frameDeadline = seedActions ? (verified + history.staleMs / 1000) : nil
         } else {
+            requireSharedSurfaceGuard = false
             frameDeadline = nil
+        }
+        if command.isMutating && stardiveSamplingActive {
+            capturer?.endStarDiveVerification()
         }
         if command.element != nil {
             runElement(cmd, command, backend: backend, ticket: ticket)
@@ -3360,7 +3473,7 @@ public final class ClientSession {
             )
             // Keep patch freshness enabled after confirmation: cmd.frame_seq is the fresh post-approval
             // frame, so pre-pause caret blinks are unaffected while mouseMove->mouseDown hover hijacks are caught.
-            let validatePatch = checkPatch || (frameDeadline != nil && directPixels)
+            let validatePatch = checkPatch || (requireSharedSurfaceGuard && directPixels)
             var checkedSeq: UInt32?
             func patchIsCurrent(afterMove: Bool = false) -> Bool {
                 guard validatePatch else { return true }
@@ -3444,9 +3557,9 @@ public final class ClientSession {
                self.inventory() != selected.layout || self.surfaceEpoch != surface {
                 self.finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
                 out = ExecOutcome(ok: false, error: "stale_target", via: "none")
-            } else if let frameDeadline, let mapping, cmd.frame_seq != nil,
+            } else if requireSharedSurfaceGuard, let mapping, cmd.frame_seq != nil,
                !self.displayStillShared(mapping.display) ||
-                self.surfaceEpoch != surface || (!wasApproved && self.clock.now() > frameDeadline) {
+                self.surfaceEpoch != surface || (!wasApproved && frameDeadline.map({ self.clock.now() > $0 }) == true) {
                 self.finalReviewGate.recordVeto(.gate2ReadOnlyOrTarget)
                 out = ExecOutcome(ok: false, error: "stale_target", via: "none")
             } else if !wasApproved, (reviewClick || reviewFocusKey), axOutcome.isFailure, failClosedOnAXFailure {
@@ -3548,6 +3661,7 @@ public final class ClientSession {
                 } else {
                     out = backend.execute(command, mapping: mapping, directPixels: directPixels,
                                       commandID: liveID, afterClick: cmd.after_click,
+                                      afterClickMaxAgeMs: afterClickMaxAgeMs,
                                       folder: folder, reviewedProcess: owner, singleWindow: windowCheck,
                                       frameRecipient: frameRecipient,
                                       preDispatchCheck: preDispatchCheck)
@@ -3660,13 +3774,15 @@ public final class ClientSession {
         if out.ok, out.observed["open"] == "app" {
             publishState(force: true)
         }
-        let realAction = out.ok && out.via != "noop" && out.via != "overlay" && out.via != "none"
+        let posted = out.ok || out.postedAt != nil
+        let realAction = posted && out.via != "noop" && out.via != "overlay" && out.via != "none"
         let needsReplanFrame = !out.ok && out.via == "none"
             && (out.error == "stale_target" || out.error == "stale_context")
         if stardiveSamplingActive {
             let after: Double? = realAction ? (out.postedAt ?? clock.now())
                 : (needsReplanFrame ? clock.now() : nil)
-            capturer?.noteStarDiveBoundary(after: after, allowUnchanged: realAction || needsReplanFrame)
+            capturer?.noteStarDiveBoundary(after: after, allowUnchanged: realAction || needsReplanFrame,
+                                           armVerification: realAction)
         } else if needsDirectReview(cmd), realAction || needsReplanFrame {
             let after = realAction ? (out.postedAt ?? clock.now()) : clock.now()
             capturer?.noteStarDiveBoundary(after: after, allowUnchanged: true, allowOutsideStarDive: true)
@@ -3743,6 +3859,26 @@ public final class ClientSession {
         return isOwnIslandWindowPoint(x: x, y: y)
     }
 
+    func handlePhysicalActivity(_ input: ObservedInput) {
+        if let x = input.x, let y = input.y, isOwnIslandWindowPoint(x: x, y: y) {
+            return
+        }
+        if input.kind == .keyDown, let code = input.keyCode, !exemptShortcuts.isEmpty {
+            let isExempt = exemptShortcuts.contains { s in
+                if let raw = input.rawFlags {
+                    return s.matchesEventTap(keyCode: code, rawFlags: raw)
+                }
+                let mask = s.cgModifierFlags
+                let effective = (input.flags ?? 0) & Shortcut.significantModifierMask
+                return code == s.keyCode && (mask == 0 || pendingMuteModifierWork != nil || effective == mask)
+            }
+            if isExempt { return }
+        }
+        if finalReviewGate.inTakeoverCooldown(at: input.time) || takeoverPending {
+            finalReviewGate.recordPhysicalActivity(at: input.time)
+        }
+    }
+
     private func releaseExemptModifierHold() {
         exemptReleaseCapWork?.cancel()
         exemptReleaseCapWork = nil
@@ -3765,7 +3901,7 @@ public final class ClientSession {
                 return
             }
             let now = self.clock.now()
-            self.finalReviewGate.recordInterrupt(at: now, advanceEpoch: false)
+            self.finalReviewGate.recordInterrupt(at: now, advanceEpoch: false, physicalTakeover: true)
             self.executor.cancel()
             self.userInput(.interrupt, at: now, alreadyRecorded: true)
         }
@@ -3854,7 +3990,7 @@ public final class ClientSession {
         let recorded = decision == .interrupt || decision == .killAll
         let takeoverToken: UUID?
         if recorded {
-            finalReviewGate.recordInterrupt(at: input.time, advanceEpoch: false)
+            finalReviewGate.recordInterrupt(at: input.time, advanceEpoch: false, physicalTakeover: true)
             takeoverToken = generationLock.withLock {
                 let next = UUID()
                 _generation = next
@@ -3873,14 +4009,7 @@ public final class ClientSession {
                 // Atomically take & clear held state in pure memory (<2us), post OS
                 // keyUp/mouseUp events off the tap thread, and IMMEDIATELY schedule
                 // main-thread stop/queue-clear without waiting for slow CGEventPost.
-                let releasePlan = executor.takeHeldForRelease()
-                let handle = EmergencyReleaseHandle(initialNames: releasePlan.names)
-                let exec = executor
-                emergencyReleaseQueue.async {
-                    exec.postRelease(releasePlan)
-                    let extra = exec.releaseAll()
-                    handle.complete(extra: extra)
-                }
+                let handle = beginEmergencyRelease()
                 DispatchQueue.main.async { [weak self] in
                     self?.completeTakeoverOnMain(
                         decision,
@@ -3994,7 +4123,8 @@ public final class ClientSession {
             // Preserve exact hardware event timestamp once without speculatively advancing epoch
             // until we confirm an input.nack is actually emitted to the server.
             if !alreadyRecorded {
-                finalReviewGate.recordInterrupt(at: fenceTs, advanceEpoch: false)
+                let isPhysical = scope == .userInput || scope == .escape
+                finalReviewGate.recordInterrupt(at: fenceTs, advanceEpoch: false, physicalTakeover: isPhysical)
             }
             initialRequest = nil
         }
@@ -4011,7 +4141,7 @@ public final class ClientSession {
             if let group = linkedCapture {
                 group.paused = true
                 group.reset()
-                clearLinkedHistory()
+                clearFrameHistory()
             }
             events.stoppedInput()
             invalidateTalk()
@@ -4033,6 +4163,7 @@ public final class ClientSession {
         screenDirectory = nil
         directoryHint = nil
         executor.cancel()
+        capturer?.endStarDiveVerification()
         let released: [String]
         if let releaseHandle {
             // `.killAll` already transferred held state to `emergencyReleaseQueue`,
@@ -4056,14 +4187,7 @@ public final class ClientSession {
                 // Never call `exec.releaseAll()` synchronously on the main thread: take
                 // held state under `stateLock` only and post releases asynchronously on
                 // `emergencyReleaseQueue` with a short bounded wait.
-                let releasePlan = exec.takeHeldForRelease()
-                let fallbackHandle = EmergencyReleaseHandle(initialNames: releasePlan.names)
-                emergencyReleaseQueue.async {
-                    exec.postRelease(releasePlan)
-                    let extra = exec.releaseAll()
-                    fallbackHandle.complete(extra: extra)
-                }
-                laterReleased = fallbackHandle.waitBounded(timeoutMs: 50)
+                laterReleased = beginEmergencyRelease().waitBounded(timeoutMs: 50)
             }
             released = preReleased + laterReleased
         }
@@ -4101,24 +4225,28 @@ public final class ClientSession {
         func get() -> [String] { lock.withLock { value } }
     }
 
-    final class EmergencyReleaseHandle: @unchecked Sendable {
-        private let lock = NSLock()
-        private let done = DispatchSemaphore(value: 0)
-        private let initialNames: [String]
-        private var extraNames: [String] = []
-
-        init(initialNames: [String]) {
-            self.initialNames = initialNames
+    private func beginEmergencyRelease() -> EmergencyReleaseHandle {
+        let plan = executor.takeHeldForRelease()
+        let handle = EmergencyReleaseHandle()
+        emergencyReleaseQueue.async { [executor] in
+            let posted = executor.postRelease(plan)
+            handle.complete(posted + executor.releaseAll())
         }
+        return handle
+    }
 
-        func complete(extra: [String]) {
-            lock.withLock { extraNames = extra }
+    final class EmergencyReleaseHandle: @unchecked Sendable {
+        private let done = DispatchSemaphore(value: 0)
+        private let posted = ReleaseResultBox()
+
+        func complete(_ names: [String]) {
+            posted.set(names)
             done.signal()
         }
 
         func waitBounded(timeoutMs: Int) -> [String] {
-            _ = done.wait(timeout: .now() + .milliseconds(max(0, timeoutMs)))
-            return lock.withLock { initialNames + extraNames }
+            guard done.wait(timeout: .now() + .milliseconds(max(0, timeoutMs))) == .success else { return [] }
+            return posted.get()
         }
     }
 

@@ -380,7 +380,19 @@ def test_windows_desktop_open_wire(case, monkeypatch):
 
 @pytest.mark.parametrize(
     "outcome",
-    ["foreground", "lost", "background", "frozen", "older", "no_capture", "no_query", "interrupted", "readonly"],
+    [
+        "foreground",
+        "lost",
+        "background",
+        "frozen",
+        "older",
+        "no_capture",
+        "no_query",
+        "interrupted",
+        "held_background",
+        "pending_meta",
+        "readonly",
+    ],
 )
 @pytest.mark.parametrize("text_input", [False, True])
 def test_windows_fast_lane_open_needs_fresh_foreground(monkeypatch, outcome, text_input):
@@ -433,6 +445,12 @@ def test_windows_fast_lane_open_needs_fresh_foreground(monkeypatch, outcome, tex
             reads.append((kind, data.get("open_cmd_id")))
             if outcome == "interrupted":
                 agent._cancel_event.set()
+            if outcome == "held_background":
+                await s.receive(json.dumps({"type": "client.state", "data": {"frames_held": "paused"}}))
+                await s.receive(json.dumps({"type": "client.state", "data": {}}))
+                return {"open_state": "background"}
+            if outcome == "pending_meta":
+                s.media(HEADER.pack(1, 4.0, 4) + _jpeg(640, 400, (20, 40, 60)))
             return {"open_state": {"lost": "unknown", "background": "background"}.get(outcome, "foreground")}
 
         monkeypatch.setattr(s, "live_act", execute)
@@ -452,7 +470,7 @@ def test_windows_fast_lane_open_needs_fresh_foreground(monkeypatch, outcome, tex
             assert reads == [("ax.query", "c1")] * queries
             if text_input and not readonly:
                 assert query_labels == ["Working"] * queries
-                if outcome not in ("foreground", "interrupted"):
+                if outcome not in ("foreground", "interrupted", "held_background"):
                     assert feedback_labels == ["Working"]
                 assert s.status == "Listening"
             if outcome == "foreground":
