@@ -151,7 +151,7 @@ pub fn virtual_key(key: &str) -> Result<Vk, String> {
         return Ok(Vk::Code(*vk));
     }
     if let Some(n) = k.strip_prefix('f').and_then(|n| n.parse::<u16>().ok())
-        && (1..=12).contains(&n)
+        && (1..=24).contains(&n)
     {
         return Ok(Vk::Code(0x70 + n - 1));
     }
@@ -305,7 +305,7 @@ impl<'a> TypingWatch<'a> {
         (self.modifiers)(held)?;
         let now = (self.front)();
         if !(self.on_target)(now) {
-            return Err("off_target_window: the target app is no longer in front".into());
+            return Err("off_target_window: the foreground window is outside the shared screen".into());
         }
         match self.window {
             None => self.window = Some(now),
@@ -389,9 +389,9 @@ pub fn held_vks(held: &Held) -> Vec<u16> {
         .collect()
 }
 
-/// Private mode in drive: every point the pointer moves to, presses or
-/// scrolls at must be on the bound app's own window (`on_target`, from
-/// WindowFromPoint), and keys go out only while that app is in front
+/// Single-screen Drive boundary check: every point the pointer moves to,
+/// presses or scrolls at must lie on the shared display (`on_target`), and
+/// keys go out only while the foreground window is on the shared display
 /// (`keys_on_target`). Checked for the whole batch before anything is sent.
 /// Releasing (key up, button up) is always allowed. `cursor` is where the
 /// pointer is now.
@@ -414,7 +414,7 @@ pub fn require_on_target(
                 return Err("off_target_window".into());
             }
             PlannedEvent::KeyDown { .. } | PlannedEvent::Unicode { .. } if !keys_on_target => {
-                return Err("off_target_window: the target app is not in front".into());
+                return Err("off_target_window: the foreground window is outside the shared screen".into());
             }
             _ => {}
         }
@@ -515,6 +515,12 @@ pub fn drive_checked(
             held.clear();
             if !release.is_empty() {
                 send(&release);
+            }
+            if sent == 0 {
+                return Err(
+                    "post_permission_denied: SendInput was blocked (UIPI or a secure desktop); held keys released"
+                        .into(),
+                );
             }
             return Err("input: SendInput was blocked part way (UIPI or a secure desktop); held keys released".into());
         }
@@ -732,8 +738,10 @@ mod tests {
         assert_eq!(virtual_key("a").unwrap(), Vk::Code(0x41));
         assert_eq!(virtual_key("7").unwrap(), Vk::Code(0x37));
         assert_eq!(virtual_key("F12").unwrap(), Vk::Code(0x7B));
+        assert_eq!(virtual_key("f13").unwrap(), Vk::Code(0x7C));
+        assert_eq!(virtual_key("F24").unwrap(), Vk::Code(0x87));
         assert_eq!(virtual_key(";").unwrap(), Vk::NeedsLayout(';'));
-        assert!(virtual_key("f13").is_err());
+        assert!(virtual_key("f25").is_err());
         assert!(virtual_key("hyper").is_err());
         assert!(is_extended("left") && !is_extended("a"));
         assert_eq!(virtual_key("ArrowLeft").unwrap(), Vk::Code(0x25));
@@ -1326,8 +1334,8 @@ mod tests {
         reset();
         let mut w = watch();
         assert!(w.check(&held).is_ok());
-        front.set(200); // Private mode: the user switched to another app
-        assert!(w.check(&held).unwrap_err().contains("no longer in front"));
+        front.set(200); // Single-screen mode: the user switched to a window on an unshared display
+        assert!(w.check(&held).unwrap_err().contains("outside the shared screen"));
 
         reset();
         let mut w = watch();
