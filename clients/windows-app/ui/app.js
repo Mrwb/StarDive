@@ -887,8 +887,10 @@ function settings(){
     voice.value=found?p.voiceName:"";
     if(p.read&&p.voiceName&&!found&&choices.length)status.textContent="所选声音不可用，已改用本机默认声音。";
   }
-  window.speechSynthesis?.addEventListener("voiceschanged",listVoices);
-  listVoices();
+  if(!official){
+    window.speechSynthesis?.addEventListener("voiceschanged",listVoices);
+    listVoices();
+  }
   function displayRate(){
     $("rateValue").textContent=Number(rate.value).toFixed(1)+"×";
     rate.setAttribute("aria-valuetext",$("rateValue").textContent);
