@@ -4,9 +4,10 @@ const $ = id => document.getElementById(id);
 const panel = action => invoke("panel", {action});
 const request = (op, options = {}) => invoke("request", {req: sessionOptions(options,op)});
 const continuous=p=>p.speech==="raixis-live";
-// Playback is local to the WebView. Never pass installed voice identifiers or UI-only prefs to the service.
+// Only the playback switch crosses into the native live player. Voice names and rates stay local.
 function sessionOptions({voiceLocal,voiceName,voiceRate,read,micDevice,uiLanguage,dailyUpdates,confirmReviewed,reviewPending,confirmTimeout,overlayVisible,voiceShortcut,idlePauseMinutes,...options},op) {
   if(op==="task")options.confirmTimeout=confirmTimeout;
+  if(op==="live")options.read=!official&&read===true;
   return {...options,op};
 }
 const DEFAULT_IDLE_PAUSE_MINUTES=5;
@@ -146,6 +147,11 @@ function prefs(raw) {
   p.confirmRisky=saved.confirmRisky!==false||p.reviewPending;
   if(!["drive","background"].includes(p.mode))p.mode="drive";
   delete p.drive;
+  if(p.scope!=="screen"){
+    p.scope="screen";
+    p.target="pointer";
+    p.label=defaults.label;
+  }
   p.read=p.read===true;
   p.dailyUpdates=p.dailyUpdates===true;
   p.overlayVisible=p.overlayVisible===true;
@@ -911,10 +917,11 @@ function settings(){
   const legacyPrefs=storedPrefs();
   if((legacyPrefs.provider && legacyPrefs.provider!==p.provider)
      || (legacyPrefs.speech && legacyPrefs.speech!==p.speech)
+     || ("scope" in legacyPrefs && legacyPrefs.scope!==p.scope)
      || (official && (legacyPrefs.read || legacyPrefs.overlayVisible || legacyPrefs.speechLanguage))
      || "gatewaySpeak" in legacyPrefs){
     delete legacyPrefs.gatewaySpeak;
-    save({...legacyPrefs,provider:p.provider,speech:p.speech,read:p.read,overlayVisible:p.overlayVisible,speechLanguage:p.speechLanguage});
+    save({...legacyPrefs,scope:p.scope,target:p.target,label:p.label,provider:p.provider,speech:p.speech,read:p.read,overlayVisible:p.overlayVisible,speechLanguage:p.speechLanguage});
   }
   const symbols={
     mic:"M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0zM5 11a7 7 0 0 0 14 0M12 18v4m-4 0h8",
@@ -1155,7 +1162,7 @@ function settings(){
     if($("idlePause"))$("idlePause").value=String(p.idlePauseMinutes);
     const idleSummary=p.idlePauseMinutes>0?("连续静默 "+p.idlePauseMinutes+" 分钟后自动暂停聆听并关麦省积分。"):"已关闭静默自动暂停，不说话时请手动暂停聆听或连按两次 Esc。";
     $("liveDisclosure").textContent="点小岛麦克风开始。停顿后，"+
-      "将语音、指令、所选画面和控件"+
+      "将语音、指令和所选屏幕画面"+
       "交给星图锐识，可能消耗锐识积分。前台模式可直接执行任务。"+idleSummary+"点停止或连按两次 Esc 结束。";
     if(hostedVoice&&p.speech==="raixis-live"){
       $("liveDisclosure").textContent=qwenRealtime?
@@ -1170,8 +1177,7 @@ function settings(){
     [...$("modes").children].forEach(b=>b.classList.toggle("active",b.dataset.mode===p.mode));
     $("hint").textContent={
       drive:"使用真实键鼠，按回车直接执行。移动鼠标即可接管。",
-      background:"在共享范围内操作，鼠标留给你。"}[p.mode];
-    [...$("scopes").children].forEach((b,i)=>b.classList.toggle("active",p.scope===["screen","app"][i]));
+      background:"在所选屏幕内后台操作，鼠标留给你。"}[p.mode];
     [...$("uiLanguage").children].forEach(b=>b.classList.toggle("active",b.dataset.lang===p.uiLanguage));
     $("confirmRisky").checked=p.confirmRisky;
     $("countdownValue").textContent=p.confirmTimeout+" 秒";
@@ -1393,49 +1399,43 @@ function settings(){
     };
   }
   // Settings persist immediately. The setup dialog keeps a separate draft until Finish.
-  function bindScope(scopes,target,which,note,reload,selection,changed){
+  function bindScope(target,which,note,reload,selection,changed){
     let version=0;
     async function refresh(){
-      const n=++version, current=selection(), full=current.scope==="screen";
-      [...scopes.children].forEach((b,i)=>{
-        const active=full===(i===0);
-        b.classList.toggle("active",active);
-        b.setAttribute("aria-pressed",String(active));
-      });
+      const n=++version, current=selection();
+      current.scope="screen";
       target.replaceChildren();
-      which.textContent=full?"选择显示器":"选择应用";
+      which.textContent="选择显示器";
       note.textContent="正在读取…";
       syncSetup();
       try {
-        const list=await request(full?"screens":"apps");
+        const list=await request("screens");
         if(n!==version||selection()!==current)return;
-        if(full)list.unshift({key:"pointer",label:"开始共享时鼠标所在屏幕"});
         target.add(new Option("请选择",""));
-        list.forEach(item=>target.add(new Option(item.label,item.key)));
-        target.value=list.some(x=>x.key===current.target)?current.target:"";
-        note.textContent=full?"该屏幕上的所有可见窗口都会共享，可以跨应用操作。":
-          "只共享所选进程的窗口。关闭或重启后需要重新选择。";
-        if(!target.value&&current.target)note.textContent="上次选择已失效，请重新选择。";
-        else if(!list.length)note.textContent="没有可选目标，请打开应用后刷新列表。";
+        if(!list.length){
+          target.value="";
+          note.textContent="没有可选屏幕，请刷新列表。";
+        }else{
+          list.unshift({key:"pointer",label:"开始共享时鼠标所在屏幕"});
+          list.forEach(item=>target.add(new Option(item.label,item.key)));
+          target.value=list.some(x=>x.key===current.target)?current.target:"";
+          note.textContent=!target.value&&current.target
+            ?"上次选择的屏幕已失效，请重新选择。"
+            :"仅查看和操作所选的这一块屏幕，其他屏幕上的内容会被忽略。";
+        }
       }catch(e){if(n===version)note.textContent=String(e);}
       syncSetup();
     }
-    [...scopes.children].forEach((b,i)=>b.onclick=()=>{
-      const scope=i?"app":"screen", current=selection();
-      if(current.scope===scope)return;
-      Object.assign(current,{scope,target:"",label:""});
-      changed();refresh();
-    });
     target.onchange=()=>{
-      Object.assign(selection(),{target:target.value,label:target.value?target.selectedOptions[0].text:""});
+      Object.assign(selection(),{scope:"screen",target:target.value,label:target.value?target.selectedOptions[0].text:""});
       changed();
     };
     reload.onclick=refresh;
     return refresh;
   }
-  const refresh=bindScope($("scopes"),$("target"),$("which"),$("scopeNote"),$("refresh"),
+  const refresh=bindScope($("target"),$("which"),$("scopeNote"),$("refresh"),
     ()=>p,()=>{save(p);render();});
-  const refreshDraft=bindScope($("obScopes"),$("obTarget"),$("obWhich"),$("obScopeNote"),$("obRefresh"),
+  const refreshDraft=bindScope($("obTarget"),$("obWhich"),$("obScopeNote"),$("obRefresh"),
     ()=>draftScope,syncSetup);
   let noteVersion=0;
   function noteButton(){
@@ -2187,9 +2187,9 @@ function settings(){
     const issue=permissionsOnly?"":setupModelHint();
     $("obNext").hidden=!sharing&&welcome;
     $("obNext").disabled=(!sharing&&includeVoice&&!profileState)||!!issue||(sharing&&!$("obTarget").value);
-    $("obHint").textContent=(sharing&&issue?"请返回检查账号或模型设置":issue)||(sharing&&!$("obTarget").value?"请选择共享目标":"");
+    $("obHint").textContent=(sharing&&issue?"请返回检查账号或模型设置":issue)||(sharing&&!$("obTarget").value?"请选择要共享的屏幕":"");
     if(sharing){
-      $("obControl").textContent=p.mode==="drive"?"前台使用真实键鼠，移动鼠标即可接管。":"后台仅操作共享目标，不切换前台焦点。";
+      $("obControl").textContent=p.mode==="drive"?"前台使用真实键鼠，移动鼠标即可接管。":"仅在所选屏幕内后台操作，不切换前台焦点。";
       $("obDisclosure").textContent=setupDisclosure();
       if(!$("obNext").disabled)$("obHint").textContent="连按两次 Esc 可停止任务并关麦";
     }else if(welcome){
@@ -2221,7 +2221,7 @@ function settings(){
   }
   function openSetup(onlyScope){
     permissionsOnly=onlyScope;
-    draftScope={scope:p.scope,target:p.target,label:p.label};
+    draftScope={scope:"screen",target:p.target,label:p.label};
     if(!onlyScope)$("obConnection").append($("modelControls"));
     setup.showModal();
     setupStep(onlyScope);
@@ -2247,7 +2247,12 @@ function settings(){
     }
     if(!$("obTarget").value||$("obTarget").value!==draftScope.target)return;
     Object.assign(p,draftScope,{label:$("obTarget").selectedOptions[0].text});
+    const guide=firstRun&&!permissionsOnly;
     save(p);closeSetup();render();
+    if(guide){
+      firstRun=false;
+      panel("setup-complete").catch(()=>{$("service").textContent="按 Ctrl + Shift + Space 打开指令框";});
+    }
     if(signedIn&&p.provider==="raixis")request("funnel",{stage:"share_selected",provider:p.provider,mode:p.mode}).catch(()=>{});
   };
   $("obBack").onclick=()=>setupStep(false);
@@ -2438,7 +2443,7 @@ function island(){
     if(!corner||m.id!==corner.id||activeConfirmId)return;
     if(m.action==="dismiss")dismissOutput();
     if(m.action==="visible"&&corner.kind!=="surface")stamp(corner.kind==="problem"?"failure_visible":"answer_visible",journalId,++paint);
-    if(m.action==="settings"&&corner.kind==="problem")panel(/权限|共享范围|共享应用|录屏/.test(corner.text)?"privacy-settings":"settings");
+    if(m.action==="settings"&&corner.kind==="problem")panel(/权限|共享范围|录屏/.test(corner.text)?"privacy-settings":"settings");
     if(m.action==="feedback"&&corner.kind==="problem")panel("feedback");
     if(m.action==="choose"&&corner.kind==="reply"&&Number.isInteger(m.data)&&corner.options[m.data]&&corner.options[m.data]===choiceHandler?.options[m.data])
       choiceHandler?.pick(m.data);
@@ -2667,7 +2672,7 @@ function island(){
     update();
   }
   const destination=p=>{
-    const scope=p.scope==="screen"?"整屏 "+(p.target==="pointer"?"鼠标所在屏":p.label):p.label;
+    const scope="单屏 "+(p.target==="pointer"?"鼠标所在屏":p.label);
     const mode=names[p.mode]+(!p.confirmRisky&&["drive","background"].includes(p.mode)?"直接执行":"");
     const provider=p.provider==="raixis"?"锐识网关":providers[p.provider]||"请选择模型服务";
     return [mode,provider,p.target?scope:"请选择共享范围"].join(" · ");
@@ -2693,10 +2698,10 @@ function island(){
     clearOutput();
     const gen=++generation, id=crypto.randomUUID(), sources=new Set();
     startLog("session_start");
-    const current=()=>gen===generation;
+    const current=()=>gen===generation&&live===call;
     let submitted=false;
     let reply="";
-    let mut_native = { active: false, unlisten: null };
+    const mut_native = {active:false,unlisten:null,stopping:null};
     let micProfile;
     let ctx, mic, signal, processor, connected=false, muted=false, pausedByIdleSilence=false, idlePauseTimer=null, idleDeadlineAt=0, sustainedVoiceFrames=0, togglingMic=false, unlisten, cursor=0, queued=0, tail=Promise.resolve();
     const flush=()=>{for(const s of sources){s.onended=null;s.stop();s.disconnect();}sources.clear();cursor=0;};
@@ -2710,7 +2715,7 @@ function island(){
     function scheduleIdlePause(forceReset=false){
       if(forceReset){clearIdlePauseTimer();idleDeadlineAt=0;}
       const mins=normalizeIdlePauseMinutes(prefs().idlePauseMinutes);
-      if(!current()||!connected||muted||call.planning||call.working||call.hearing||mins<=0){
+      if(!current()||!connected||muted||call.pendingAudio||call.planning||call.working||call.hearing||mins<=0){
         clearIdlePauseTimer();
         if(mins<=0||!connected||muted)idleDeadlineAt=0;
         return;
@@ -2743,8 +2748,8 @@ function island(){
     function syncMicButton(){
       if(live!==call)return;
       view?.render();
-      $("mic").disabled=busy&&!connected;
-      $("mic").classList.toggle("listening",connected&&!muted);
+      $("mic").disabled=busy&&(!connected||!!call.pendingAudio);
+      $("mic").classList.toggle("listening",connected&&!muted&&!call.pendingAudio);
       if(connected){
         $("mic").title=muted?(pausedByIdleSilence?"静默超时已静音 · 点击恢复收音":"麦克风已关（任务继续执行）· 点击恢复收音"):"暂停聆听（关闭麦克风，不影响当前任务继续执行）";
       }
@@ -2752,7 +2757,14 @@ function island(){
     function stopMicCapture(){
       sustainedVoiceFrames=0;
       mut_native.unlisten?.();mut_native.unlisten=null;
-      if(mut_native.active){mut_native.active=false;Promise.resolve(invoke("native_mic_stop",{stream:id})).catch(()=>{});}
+      if(mut_native.active){
+        mut_native.active=false;
+        // Pause and resume share a stream id. A late close must not stop the new capture.
+        mut_native.stopping=Promise.resolve(invoke("native_mic_stop",{stream:id})).then(()=>true,()=>{
+          if(current())panel("stop");
+          return false;
+        });
+      }
       if(processor){processor.onaudioprocess=null;processor.disconnect();processor=null;}
       if(mic){
         mic.getAudioTracks().forEach(t=>{t.onended=null;t.stop();});
@@ -2763,6 +2775,11 @@ function island(){
       if(live===call)voiceSignal("idle");
     }
     async function attachMicCapture(){
+      if(mut_native.stopping){
+        const stopped=await mut_native.stopping;
+        mut_native.stopping=null;
+        if(!stopped||!current()||muted||!connected)return false;
+      }
       if(!ctx||ctx.state==="closed"){
         ctx=new AudioContext({sampleRate:24000});
       }
@@ -2797,14 +2814,18 @@ function island(){
         micProfile=key;
         mut_native.unlisten=await listen("native-mic",({payload:ev})=>{
           if(!current()||ev?.stream!==id)return;
-          if(ev.kind==="level"&&connected&&!muted){
+          if(ev.kind==="level"&&connected&&!muted&&!call.pendingAudio){
             voiceSignal("listening");
             noteMicLevel(ev.rms);
           }else if(ev.kind==="error"){
             if(current()&&!muted)panel("stop");
           }
         });
-        if(connected&&!muted){
+        if(!current()||muted){
+          stopMicCapture();
+          return false;
+        }
+        if(connected&&!call.pendingAudio){
           Promise.resolve(invoke("native_mic_gate",{stream:id,open:true})).catch(()=>{});
           voiceSignal("listening");
         }
@@ -2823,7 +2844,7 @@ function island(){
       if(!current()||muted)return false;
       if(micProfile&&key!==micProfile)throw Error("麦克风已更换，请重新开启语音。");
       micProfile=key;
-      signal=watchCapture(mic,()=>connected&&!muted);
+      signal=watchCapture(mic,()=>connected&&!muted&&!call.pendingAudio);
       mic.getAudioTracks()[0].onended=()=>{if(current()&&!muted)panel("stop");};
       // Keep incomplete 20 ms frames only for this capture, never across mute or device changes.
       const frame=new Int16Array(480);
@@ -2831,7 +2852,7 @@ function island(){
       processor=ctx.createScriptProcessor(1024,1,1);
       const capture=processor;
       processor.onaudioprocess=e=>{
-        if(!current()||!connected||muted||processor!==capture)return;
+        if(!current()||!connected||muted||call.pendingAudio||processor!==capture)return;
         const samples=e.inputBuffer.getChannelData(0);
         let energy=0;
         for(let i=0;i<samples.length;i++)energy+=samples[i]*samples[i];
@@ -2861,7 +2882,7 @@ function island(){
     }
     async function toggleMute(opts={}){
       const byIdleSilence=Boolean(opts?.byIdleSilence);
-      if(!current()||!connected||togglingMic)return;
+      if(!current()||!connected||togglingMic||call.pendingAudio)return;
       togglingMic=true;
       try{
         if(!muted){
@@ -2870,12 +2891,18 @@ function island(){
           pausedByIdleSilence=byIdleSilence;
           call.muted=true;
           call.pausedByIdleSilence=pausedByIdleSilence;
+          call.pendingAudio="pause";
           stopMicCapture();
           syncMicButton();
           try{
-            await invoke("live_audio",{stream:id,active:false});
+            await invoke("live_audio",{stream:id,active:false,...(byIdleSilence?{idle:true}:{})});
           }catch(e){
-            if(current())say("暂停收音失败",String(e),"failure_visible");
+            if(current()){
+              call.pendingAudio=null;
+              syncMicButton();
+              say("暂停收音失败",String(e),"failure_visible");
+              panel("stop");
+            }
             return;
           }
           if(current()&&connected&&!live.planning&&!live.working){
@@ -2884,11 +2911,12 @@ function island(){
         }else{
           muted=false;
           pausedByIdleSilence=false;
-          call.muted=false;
-          call.pausedByIdleSilence=false;
+          call.pendingAudio="resume";
+          syncMicButton();
           voiceSignal("loading");
           const ok=await attachMicCapture();
-          if(!ok){
+          if(!ok||!current()){
+            call.pendingAudio=null;
             muted=true;
             call.muted=true;
             stopMicCapture();
@@ -2898,6 +2926,7 @@ function island(){
           try{
             await invoke("live_audio",{stream:id,active:true});
           }catch(e){
+            call.pendingAudio=null;
             muted=true;
             call.muted=true;
             stopMicCapture();
@@ -2905,12 +2934,11 @@ function island(){
             if(current())say("恢复收音失败",String(e),"failure_visible");
             return;
           }
-          syncMicButton();
-          scheduleIdlePause(true);
-          if(current()&&connected&&!live.planning&&!live.working)say(gateway?"正在聆听 · 自动断句":"正在聆听","直接说出指令即可");
+          // Only live.state(on=true) reopens capture after the server resumes.
         }
       }catch(e){
         clearIdlePauseTimer();
+        call.pendingAudio=null;
         muted=true;
         call.muted=true;
         stopMicCapture();
@@ -2920,7 +2948,13 @@ function island(){
         togglingMic=false;
       }
     }
-    const call={id,close,gateway,toggleMute,rescheduleIdlePause:()=>scheduleIdlePause(true),muted:false,pausedByIdleSilence:false};
+    function syncPlayback(){
+      if(!current()||!connected||!call.nativePlayback)return;
+      Promise.resolve(invoke("live_playback",{stream:id,enabled:prefs().read})).catch(()=>{
+        if(current()&&connected)panel("stop");
+      });
+    }
+    const call={id,close,gateway,toggleMute,syncPlayback,rescheduleIdlePause:()=>scheduleIdlePause(true),muted:false,pausedByIdleSilence:false};
     function close(finished=false){
       // Permission and listener registration can resolve after Stop, even during a new call.
       clearIdlePauseTimer();
@@ -2936,22 +2970,50 @@ function island(){
       if(!submitted||finished){live=null;state(false);}
       else{$("mic").disabled=true;}
     }
+    function finishTurn(state){
+      if(live.problem){reply="";return;}
+      live.working=false;
+      scheduleIdlePause(true);
+      if(state==="done"){clearChoices();if(live.lastAnswer)view?.completed();}
+      const result=[state==="asked"?(choicesActive?"直接说或点选 · "+(live.lastAnswer||"请选择"):"需要补充"):"本句已结束",live.lastAnswer||(muted?(pausedByIdleSilence?idleResumeSubtitle():"点麦克风恢复收音"):"正在听下一句")];
+      if(live.hearing)live.before=result;else say(...result,live.lastAnswer?"answer_visible":"",state==="asked");
+      view?.render();
+      // Agent text may arrive before execution finishes. Consume it once at the turn boundary.
+      const text=reply;reply="";
+      if(connected&&text&&(state==="done"||state==="asked")){
+        readReply(text,prefs(),error=>{if(error&&current()&&connected){
+          if(!cornerEnabled)say(result[0],text+" · "+error);
+          else if(corner?.text===text)showOutput("reply",text,corner.question,error);
+        }});
+      }
+    }
     function receive({payload:m}){
       if(!current()||m.stream!==id)return;
       if(m.kind==="route"){
         gateway=m.hosted!==true;
         live.gateway=gateway;
+        live.nativePlayback=m.nativePlayback===true&&!official;
       }else if(m.kind==="state"){
         connected=m.on;
         live.connected=connected;
+        const resumed=connected&&call.pendingAudio==="resume";
+        if(resumed){
+          muted=call.muted=false;
+          pausedByIdleSilence=call.pausedByIdleSilence=false;
+        }
+        call.pendingAudio=null;
+        syncPlayback();
         if(mut_native.active)Promise.resolve(invoke("native_mic_gate",{stream:id,open:Boolean(connected&&!muted)})).catch(()=>{});
         syncMicButton();
         signal?.update();
         if(connected&&!muted){voiceSignal("listening");scheduleIdlePause(true);}
         else if(!connected){clearIdlePauseTimer();voiceSignal("loading");}
-        if(connected&&!muted&&!live.planning&&!live.working)say(gateway?"正在聆听 · 自动断句":"正在聆听",p.speaker==="session"?"请先独自说一句完整指令":gateway?destination(p):"直接说出指令即可");
+        if(resumed&&(live.working||live.planning))say("正在执行","已恢复收音 · 可插话");
+        else if(connected&&!muted&&!live.planning&&!live.working)say(gateway?"正在聆听 · 自动断句":"正在聆听",p.speaker==="session"?"请先独自说一句完整指令":gateway?destination(p):"直接说出指令即可");
         else if(!connected){stopSpeech();reply="";flush();}
       }else if(m.kind==="audio_paused"){
+        call.pendingAudio=null;
+        if(m.taskActive===true)live.working=true;
         muted=Boolean(m.paused);
         if(!muted)pausedByIdleSilence=false;
         live.muted=muted;
@@ -2964,25 +3026,44 @@ function island(){
         }
         syncMicButton();
         if(m.error)say("未恢复收音",m.error,"failure_visible");
+        else if(muted&&live.working)say("正在执行","麦克风已关 · 任务继续");
       }else if(m.kind==="review"&&!gateway&&connected){
         clearIdlePauseTimer();
         say("正在复查","已收到操作回执，正在核对新画面");
       }else if(m.kind==="reply_only"&&!gateway&&connected&&!live.planning){
         scheduleIdlePause(true);
         say("未提交操作",caption.lastElementChild.textContent);
-      }else if(m.kind==="task"&&!gateway&&connected){
-        live.planning=m.state==="active";
-        live.working=live.planning;
+      }else if(m.kind==="task"&&connected){
+        if(!["active","done","stopped"].includes(m.state))return;
+        const active=m.state==="active";
+        if(!active&&m.taskId!=null&&m.taskId!==live.taskId)return;
+        live.taskId=active?m.taskId:null;
+        live.planning=live.working=active;
+        if(active){
+          clearIdlePauseTimer();live.problem=false;live.hasReply=false;
+          say("任务已提交",muted?"麦克风已关 · 任务继续":"正在规划操作");
+        }else{
+          scheduleIdlePause(true);
+          const next=muted?(pausedByIdleSilence?idleResumeSubtitle():"点麦克风恢复收音"):"正在听下一句";
+          if(m.state==="stopped"){
+            reply="";live.lastAnswer="";clearChoices();stopSpeech();
+            if(!live.problem)say("任务已停止",next);
+          }else if(gateway){
+            finishTurn(m.needs_input||choicesActive?"asked":"done");
+          }else if(!live.problem){
+            live.hasReply=true;
+            say(m.needs_input?"需要补充":"任务已完成",m.needs_input?"请继续说明":next);
+          }
+        }
         view?.render();
-        if(live.planning){clearIdlePauseTimer();live.problem=false;live.hasReply=false;}
-        else scheduleIdlePause(true);
-        if(live.planning)say("任务已提交","正在规划操作");
-        else if(m.state==="done"){live.hasReply=true;say(m.needs_input?"需要补充":"任务已完成",m.needs_input?"请继续说明":muted?(pausedByIdleSilence?idleResumeSubtitle():"点麦克风恢复收音"):"正在听下一句");}
-        else if(m.state==="stopped"&&!live.problem)say("任务已停止",muted?(pausedByIdleSilence?idleResumeSubtitle():"点麦克风恢复收音"):"正在听下一句");
-      }else if(m.kind==="status"&&!gateway&&connected){
-        if(m.label==="Working"){clearIdlePauseTimer();live.working=true;live.hasReply=false;live.problem=false;}
+      }else if(m.kind==="status"&&connected){
+        if(m.label==="Working"||m.label==="Thinking"){
+          clearIdlePauseTimer();live.working=true;live.hasReply=false;live.problem=false;
+          if(!live.hearing)say(m.label==="Thinking"?"正在理解":"正在执行",muted?"麦克风已关":"可插话");
+        }
         else if(m.label==="Listening"){
           live.working=false;
+          if(gateway&&!live.planning&&reply&&!live.problem)finishTurn(choicesActive?"asked":"done");
           scheduleIdlePause(true);
           if(!live.planning&&!live.hearing&&!live.problem&&!live.hasReply){
             say(muted?(pausedByIdleSilence?"静默超时已静音":"已暂停聆听"):"正在聆听",muted?(pausedByIdleSilence?idleResumeSubtitle():"点麦克风恢复收音"):p.speaker==="session"?"请先独自说一句完整指令":"直接说出指令即可");
@@ -3024,26 +3105,13 @@ function island(){
         clearChoices();
         stopSpeech();reply="";
         live.hearing=false;live.before=null;
-        live.problem=true;
+        live.problem=true;live.lastAnswer="";
         scheduleIdlePause(true);
         if(m.text==="本次未能显示标注。"&&connected&&!muted)
           say("本次未标注",cornerEnabled?m.text+"小岛正在聆听时，可继续说下一句。":"可继续说下一句","failure_visible");
         else say("本句未完成",m.text,"failure_visible");
       }else if(m.kind==="turn"&&gateway){
-        live.working=false;
-        scheduleIdlePause(true);
-        if(m.state==="done"){clearChoices();if(live.lastAnswer)view?.completed();}
-        const result=[m.state==="asked"?(choicesActive?"直接说或点选 · "+(live.lastAnswer||"请选择"):"需要补充"):"本句已结束",live.lastAnswer||(muted?(pausedByIdleSilence?idleResumeSubtitle():"点麦克风恢复收音"):"正在听下一句")];
-        if(live.hearing)live.before=result;else say(...result,live.lastAnswer?"answer_visible":"",m.state==="asked");
-        view?.render();
-        // Agent text may arrive before execution finishes. Consume it once at the turn boundary.
-        const text=reply;reply="";
-        if(connected&&text&&(m.state==="done"||m.state==="asked")){
-          readReply(text,prefs(),error=>{if(error&&current()&&connected){
-            if(!cornerEnabled)say(result[0],text+" · "+error);
-            else if(corner?.text===text)showOutput("reply",text,corner.question,error);
-          }});
-        }
+        finishTurn(m.state);
       }else if(m.kind==="view"){
         if(m.status==="stale"){live.stale=true;say("画面已失效","等待重新核对目标");}
         else if(m.status==="ready"&&live.stale){live.stale=false;say("画面已更新","正在重新核对目标");}
@@ -3056,11 +3124,13 @@ function island(){
         clearOutput();clearChoices();
         stopSpeech();reply="";
         scheduleIdlePause(true);
-        live.stale=false;live.lastAnswer="";live.hasReply=false;
+        live.stale=false;live.lastAnswer="";live.hasReply=false;live.problem=false;
       }else if(m.kind==="transcript"){
         if(m.role==="user"&&m.after_reply)return;
+        if(m.role==="agent"&&live.problem&&live.planning)return;
+        if(m.role==="agent"&&!live.planning)live.problem=false;
         scheduleIdlePause(true);
-        if(m.role==="user"&&m.final){clearOutput();clearChoices();stopSpeech();reply="";live.stale=false;live.lastAnswer="";live.hasReply=false;}
+        if(m.role==="user"&&m.final){clearOutput();clearChoices();stopSpeech();reply="";live.stale=false;live.lastAnswer="";live.hasReply=false;live.problem=false;}
         if(m.role==="agent")live.hasReply=true;
         if(gateway&&connected&&m.role==="agent"&&m.final)reply=m.text;
         if(gateway&&m.role==="agent")live.lastAnswer=m.text;
@@ -3176,7 +3246,7 @@ function island(){
       const answer=await request("task",taskReq);
       if(gen!==generation)return true;
       if(clearInput)input.value="";
-      if(!answer?.needs_input&&p.provider==="raixis")view?.completed();
+      if(answer?.completed===true&&!answer.needs_input&&p.provider==="raixis")view?.completed();
       const hasOptions=answer?.needs_input&&Array.isArray(answer?.options)&&answer.options.length>0;
       const shown=hasOptions&&showChoices(answer.options);
       say(shown?"请选择 · "+answer.text:answer.needs_input?"需要补充":"回复",answer.text,"answer_visible");
@@ -3244,6 +3314,11 @@ function island(){
       m.event==="answer"?"answer_visible":"action_visible");
   });
   listen("input",openInput);
+  listen("setup-complete",()=>{
+    if(busy||recording||editing||activeConfirmId||corner)return;
+    view?.expand();
+    say("发出第一条指令","点麦克风说话，或点键盘打字");
+  });
   listen("voice-toggle",async ()=>{
     if(live?.connected)return live.toggleMute();
     if(live){
@@ -3292,6 +3367,7 @@ function island(){
       Promise.resolve(invoke("set_voice_shortcut",{spec:after.voiceShortcut})).catch(()=>{});
     }
     if(!after.read)stopSpeech();
+    if(before.read!==after.read)live?.syncPlayback();
     if(before.voiceShortcut!==after.voiceShortcut)view?.render();
     if(e.newValue&&JSON.stringify(sessionOptions(before))===JSON.stringify(sessionOptions(after)))return;
     if(live){panel("stop");return;}

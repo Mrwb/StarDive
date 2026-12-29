@@ -15,7 +15,7 @@
 //! `type hello` arrive like that and must mean here what the brain checked.
 //! Element lines always arrive in the form above.
 //!
-//! Command-stream drawings (including point X Y and point #N) and copy are parsed in session/annotations.rs
+//! Command-stream drawings (including Windows point X Y) and copy are parsed in session/annotations.rs
 //! by freefall-lines after checking the native overlay and frame mapping.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,7 +83,7 @@ pub enum Line {
     Open {
         target: String,
     },
-    /// say, done, note, task, inspect and text-only point: nothing is posted.
+    /// No input is posted. Windows handles coordinate points on the overlay.
     NoInput {
         verb: String,
     },
@@ -244,9 +244,9 @@ fn canonical(verb: &str) -> &str {
     }
 }
 
-// Text-only point requests are delegated by the brain. Keep the distinction
+// Text-only point requests stay no-ops. Keep the distinction
 // in the shared grammar, including quoted numbers and Unicode coordinates.
-fn point_instruction(line: &str) -> bool {
+pub(crate) fn point_instruction(line: &str) -> bool {
     use freefall_lines::{Parsed, parse_line};
     line.len() <= MAX_ANNOTATION_BYTES
         && matches!(parse_line(line, None, None, 0, None, true), Some(Parsed::Command(cmd)) if cmd.verb == "point")
@@ -350,7 +350,6 @@ pub fn parse(line: &str) -> Result<Line, String> {
             }
             Line::Open { target }
         }
-        "point" if !point_instruction(line) => return Err("invalid or unsupported point annotation".into()),
         "inspect" | "say" | "done" | "note" | "task" | "point" => Line::NoInput { verb: verb.into() },
         "" => return Err("empty line".into()),
         other => return Err(format!("unknown verb {other}")),
