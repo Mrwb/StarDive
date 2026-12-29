@@ -6183,7 +6183,11 @@ mod tests {
         // and the resident session does not manage fastbrain SQLite (or no session is resident).
         assert!(should_mark_deferred_fastbrain_clear("raixis", Some("ark"), Some(true)));
         assert!(should_mark_deferred_fastbrain_clear("raixis", None, Some(true)));
-        assert!(!should_mark_deferred_fastbrain_clear("raixis", Some("raixis"), Some(true)));
+        assert!(!should_mark_deferred_fastbrain_clear(
+            "raixis",
+            Some("raixis"),
+            Some(true)
+        ));
         assert!(!should_mark_deferred_fastbrain_clear("ark", Some("ollama"), Some(true)));
         assert!(!should_mark_deferred_fastbrain_clear("raixis", Some("ark"), None));
 
