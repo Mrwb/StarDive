@@ -6,6 +6,25 @@ import FreefallCore
 @MainActor
 struct TaskTokenLimitTests {
     @Test(arguments: [AppEdition.official, .openSource])
+    func onlyAnExplicitIntegerZeroDisablesTheTaskLimit(edition: AppEdition) throws {
+        let suite = "TaskTokenLimitTests.\(UUID().uuidString)"
+        let store = try #require(UserDefaults(suiteName: suite))
+        defer { store.removePersistentDomain(forName: suite) }
+
+        for invalid in ["not-a-number", "0", false, 0.0, 0.25, -0.25, [0]] as [Any] {
+            store.set(invalid, forKey: "taskTokenLimit")
+            let state = AppState(store: store, edition: edition)
+            #expect(state.taskTokenLimit == AppState.defaultTaskTokenLimit)
+            #expect(store.object(forKey: "taskTokenLimit") == nil)
+            #expect(state.brainEnvironment["FREEFALL_LIVE_MAX_TOKENS"] == nil)
+        }
+        store.set(0, forKey: "taskTokenLimit")
+        let unlimited = AppState(store: store, edition: edition)
+        #expect(unlimited.taskTokenLimit == 0)
+        #expect(unlimited.brainEnvironment["FREEFALL_LIVE_MAX_TOKENS"] == "0")
+    }
+
+    @Test(arguments: [AppEdition.official, .openSource])
     func taskTokenLimitDefaultsTo250kPersistsSupportsUnlimitedAndExportsEnv(edition: AppEdition) throws {
         let suite = "TaskTokenLimitTests.\(UUID().uuidString)"
         let store = try #require(UserDefaults(suiteName: suite))

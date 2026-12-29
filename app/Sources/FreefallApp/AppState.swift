@@ -976,6 +976,15 @@ final class AppState: ObservableObject {
         isValidTaskTokenLimit(raw) ? raw : defaultTaskTokenLimit
     }
 
+    // Zero is an explicit unlimited choice. integer(forKey:) also returns zero
+    // for malformed strings, booleans and fractional values near zero.
+    private static func storedTaskTokenLimit(in store: UserDefaults) -> Int? {
+        guard let number = store.object(forKey: "taskTokenLimit") as? NSNumber,
+              CFGetTypeID(number) == CFNumberGetTypeID(), !CFNumberIsFloatType(number),
+              let value = number as? Int, isValidTaskTokenLimit(value) else { return nil }
+        return value
+    }
+
     private var pendingTaskTokenLimitApply = false
 
     var canApplyTaskTokenLimitNow: Bool {
@@ -1740,8 +1749,7 @@ final class AppState: ObservableObject {
             ? Self.normalizedIdlePauseMinutes(d.integer(forKey: "idlePauseMinutes"))
             : Self.defaultIdlePauseMinutes
         if d.object(forKey: "taskTokenLimit") != nil {
-            let storedLimit = d.integer(forKey: "taskTokenLimit")
-            if Self.isValidTaskTokenLimit(storedLimit) {
+            if let storedLimit = Self.storedTaskTokenLimit(in: d) {
                 taskTokenLimit = storedLimit
             } else {
                 d.removeObject(forKey: "taskTokenLimit")
@@ -1945,8 +1953,7 @@ final class AppState: ObservableObject {
         if let uid = resolvedMicrophone?.uid, !uid.isEmpty { env["FREEFALL_MIC_UID"] = uid }
         if usesHostedJev { env["FREEFALL_JEV_GATEWAY"] = "raixis" }
         if selectedLiveProvider == LiveProviders.qwenDirect { env["FREEFALL_BAILIAN_PLATFORM"] = "qianwen" }
-        if taskTokenLimit != Self.defaultTaskTokenLimit
-            || (defaults.object(forKey: "taskTokenLimit") != nil && Self.isValidTaskTokenLimit(defaults.integer(forKey: "taskTokenLimit"))) {
+        if taskTokenLimit != Self.defaultTaskTokenLimit || Self.storedTaskTokenLimit(in: defaults) != nil {
             env["FREEFALL_LIVE_MAX_TOKENS"] = String(taskTokenLimit)
         }
         if edition == .openSource {
