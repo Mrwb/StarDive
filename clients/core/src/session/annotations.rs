@@ -18,7 +18,12 @@ impl<T: Transport> Client<T> {
         Ok(())
     }
 
-    pub(super) fn annotation(&mut self, c: &WireCommand, original: String) -> Result<Value, String> {
+    pub(super) fn annotation(
+        &mut self,
+        c: &WireCommand,
+        original: String,
+        parsed_point: bool,
+    ) -> Result<Value, String> {
         if !self.b.overlay.as_ref().is_some_and(|o| o.supports_draw())
             || c.confirm_token.is_some()
             || c.open_folder.is_some()
@@ -104,7 +109,7 @@ impl<T: Transport> Client<T> {
             return Ok(json!({"via":"clipboard","copied":"picture","highlighted":highlighted}));
         }
         let shape = match cmd.verb.as_str() {
-            "point_at" | "el_point" => "point",
+            "point_at" | "el_point" if parsed_point => "point",
             verb if draw::is_any_draw_verb(verb) => draw::base_verb(verb),
             _ => return Err(original),
         };
