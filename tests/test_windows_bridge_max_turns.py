@@ -37,7 +37,10 @@ def test_max_turns_notice_formats_plain_and_extended_counts(monkeypatch):
     assert fallback == bridge.REASONS["max_turns"]
 
 
-def test_live_problem_preserves_max_turns_counts(monkeypatch):
+def test_bridge_retires_dead_refusal_details_and_live_problem(monkeypatch):
     bridge = _load_bridge(monkeypatch)
-    msg = bridge.live_problem("max_turns", "Stopped after 14 turns (extended 4) without finishing")
+    assert not hasattr(bridge, "REFUSAL_DETAILS")
+    assert not hasattr(bridge, "live_problem")
+    assert "401" in bridge.problem("Ark HTTP 401", "ark")
+    msg = bridge.max_turns_notice("Stopped after 14 turns (extended 4) without finishing")
     assert "14" in msg and "4" in msg

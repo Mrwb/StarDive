@@ -60,12 +60,12 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const LIVE_START_TIMEOUT: Duration = Duration::from_secs(15);
 const LIVE_STOP_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 const SHUTDOWN_JOIN_TIMEOUT: Duration = Duration::from_millis(1500);
-const TASK_TIMEOUT: Duration = Duration::from_secs(150);
 const IDLE_UI_INITIAL_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 const IDLE_UI_QUIET_SETTLE: Duration = Duration::from_millis(600);
 const ACTION_IDLE_CONFIRM: Duration = Duration::from_millis(80);
 const HISTORY_LIMIT: usize = 200;
 const MEMORY_ENTRY_LIMIT: usize = 12;
+const MAX_PROBLEM_CHARS: usize = 600;
 const MAX_SPEAKER_PROFILE_BYTES: u64 = 64 * 1024;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const WINDOWS_SPEAKER_PROFILE_FILE: &str = "speaker-eres2netv2-v1.bin";
@@ -205,16 +205,103 @@ fn parse_amount(v: &Value) -> f64 {
     }
 }
 
+fn contains_cjk(text: &str) -> bool {
+    text.chars().any(|c| {
+        let u = c as u32;
+        (0x3400..=0x4DBF).contains(&u)
+            || (0x4E00..=0x9FFF).contains(&u)
+            || (0xF900..=0xFAFF).contains(&u)
+            || (0x20000..=0x2CEAF).contains(&u)
+    })
+}
+
+fn contains_ascii_token(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return false;
+    }
+    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    for start in 0..=(h.len() - n.len()) {
+        if h[start..start + n.len()].eq_ignore_ascii_case(n) {
+            let prev_ok = start == 0 || !is_word(h[start - 1]);
+            let next_ok = start + n.len() == h.len() || !is_word(h[start + n.len()]);
+            if prev_ok && next_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn contains_http_status(haystack: &str, code: &str) -> bool {
+    let lower = haystack.to_ascii_lowercase();
+    let cleaned = lower.replace("upstream http 401", "");
+    for prefix in ["http ", "http/1.1 ", "http/1.0 ", "http/2 "] {
+        let pattern = format!("{prefix}{code}");
+        let bytes = cleaned.as_bytes();
+        let pat = pattern.as_bytes();
+        if bytes.len() < pat.len() {
+            continue;
+        }
+        for start in 0..=(bytes.len() - pat.len()) {
+            if &bytes[start..start + pat.len()] == pat {
+                let prev_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+                let next_idx = start + pat.len();
+                let next_ok = next_idx == bytes.len() || !bytes[next_idx].is_ascii_digit();
+                if prev_ok && next_ok {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn has_structured_auth_code(text: &str) -> bool {
+    contains_http_status(text, "401")
+        || contains_ascii_token(text, "4401")
+        || contains_ascii_token(text, "unauthorized")
+        || contains_ascii_token(text, "auth_expired")
+}
+
+fn has_structured_credit_code(text: &str) -> bool {
+    contains_http_status(text, "402")
+        || contains_ascii_token(text, "4402")
+        || contains_ascii_token(text, "insufficient_credits")
+}
+
+fn is_ollama_unreachable(text: &str) -> bool {
+    if contains_cjk(text) {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    [
+        "connection refused",
+        "all connection attempts failed",
+        "connecterror",
+        "econnrefused",
+        "winerror 10061",
+        "actively refused",
+        "failed to connect",
+        "network is unreachable",
+        "host is unreachable",
+        "ollama serve",
+    ]
+    .iter()
+    .any(|pat| lower.contains(pat))
+}
+
 pub fn is_auth_or_billing_error(msg: &str) -> bool {
     let trimmed = msg.trim();
-    trimmed.contains("4401")
-        || trimmed.contains("4402")
-        || trimmed.contains("401")
-        || trimmed.contains("402")
-        || trimmed.contains("积分")
+    has_structured_auth_code(trimmed)
+        || has_structured_credit_code(trimmed)
+        || trimmed.contains("积分不足")
+        || trimmed.contains("积分或余额")
         || trimmed.contains("欠费")
         || trimmed.contains("登录已过期")
         || trimmed.contains("重新登录")
+        || trimmed.contains("未登录")
 }
 
 fn mark_raixis_profile_stale(profile: &Arc<Mutex<Option<RaixisProfile>>>) {
@@ -653,6 +740,22 @@ struct PersistentSession {
     created: SessionCreated,
 }
 
+pub(crate) fn compute_live_idle(saw_state: bool, task_active: bool, busy_label: bool, has_confirm: bool) -> bool {
+    saw_state && !task_active && !busy_label && !has_confirm
+}
+
+pub(crate) fn compute_task_executing(has_active: bool, live_idle: bool) -> bool {
+    has_active && !live_idle
+}
+
+struct LiveIdleReset<'a>(&'a AtomicBool);
+
+impl Drop for LiveIdleReset<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// Tauri Managed State hosting the persistent Rust Core WebSocket session.
 pub struct SessionHost {
     official: bool,
@@ -662,6 +765,7 @@ pub struct SessionHost {
     shutdown_flag: Arc<AtomicBool>,
     active: Active,
     active_cleared: Arc<Condvar>,
+    live_idle: Arc<AtomicBool>,
     live_audio: Arc<Mutex<Option<Arc<LiveAudioBridge>>>>,
     voice_player: Arc<NativeVoicePlayer>,
     voice_enabled: Arc<AtomicBool>,
@@ -674,6 +778,7 @@ impl SessionHost {
         let worker_done = Arc::new((Mutex::new(false), Condvar::new()));
         let active = Active::default();
         let active_cleared = Arc::new(Condvar::new());
+        let live_idle = Arc::new(AtomicBool::new(false));
         let live_audio = Arc::new(Mutex::new(None));
         let voice_player = Arc::new(NativeVoicePlayer::new());
         let voice_enabled = Arc::new(AtomicBool::new(false));
@@ -684,6 +789,7 @@ impl SessionHost {
         let done_w = Arc::clone(&worker_done);
         let active_w = Arc::clone(&active);
         let cleared_w = Arc::clone(&active_cleared);
+        let live_idle_w = Arc::clone(&live_idle);
         let live_w = Arc::clone(&live_audio);
         let vp_w = Arc::clone(&voice_player);
         let ve_w = Arc::clone(&voice_enabled);
@@ -693,7 +799,17 @@ impl SessionHost {
             .name("stardive-session-host".into())
             .spawn(move || {
                 run_session_worker(
-                    official, overlay, rx, shutdown_w, active_w, cleared_w, live_w, vp_w, ve_w, prof_w,
+                    official,
+                    overlay,
+                    rx,
+                    shutdown_w,
+                    active_w,
+                    cleared_w,
+                    live_idle_w,
+                    live_w,
+                    vp_w,
+                    ve_w,
+                    prof_w,
                 );
                 let (lock, cv) = &*done_w;
                 if let Ok(mut done) = lock.lock() {
@@ -711,6 +827,7 @@ impl SessionHost {
             shutdown_flag,
             active,
             active_cleared,
+            live_idle,
             live_audio,
             voice_player,
             voice_enabled,
@@ -720,6 +837,11 @@ impl SessionHost {
 
     pub fn is_busy(&self) -> bool {
         self.active.lock().map_or(true, |g| g.is_some())
+    }
+
+    pub fn is_task_executing(&self) -> bool {
+        let has_active = self.active.lock().map_or(true, |g| g.is_some());
+        compute_task_executing(has_active, self.live_idle.load(Ordering::Acquire))
     }
 
     pub fn update_raixis_profile(&self, profile: Option<RaixisProfile>) {
@@ -1101,9 +1223,6 @@ impl IdleTurnTracker {
     }
 
     fn timed_out(&self, now: Instant, has_pending_confirm: bool) -> bool {
-        if now.saturating_duration_since(self.started) >= TASK_TIMEOUT {
-            return true;
-        }
         if has_pending_confirm {
             return false;
         }
@@ -1473,6 +1592,7 @@ fn run_session_worker(
     shutdown_flag: Arc<AtomicBool>,
     active: Active,
     active_cleared: Arc<Condvar>,
+    live_idle: Arc<AtomicBool>,
     live_audio: Arc<Mutex<Option<Arc<LiveAudioBridge>>>>,
     voice_player: Arc<NativeVoicePlayer>,
     voice_enabled: Arc<AtomicBool>,
@@ -1758,6 +1878,7 @@ fn run_session_worker(
                         &req,
                         &rx,
                         &shutdown_flag,
+                        &live_idle,
                         &live_audio,
                         &voice_player,
                         &voice_enabled,
@@ -2330,10 +2451,6 @@ fn ensure_connected_session<'a>(
     if !official && let Some(lang) = allowed_speech_language(req["speechLanguage"].as_str()) {
         fp.extra_env.insert("STARDIVE_SPEECH_LANGUAGE".into(), lang.to_string());
     }
-    if let Some(pace) = req["pace"].as_u64() {
-        let clamped = pace.min(2);
-        fp.extra_env.insert("STARDIVE_PACE".into(), clamped.to_string());
-    }
     let _ = app.emit(
         "progress",
         json!({"journalId": req["journalId"], "event": "status", "text": "正在连接本机服务"}),
@@ -2642,11 +2759,6 @@ fn execute_task(
             let _ = session.client.send_user_stop();
             drop_session = true;
             break Err("已停止。".into());
-        }
-        if started.elapsed() >= TASK_TIMEOUT {
-            fail_closed_confirm(app, &mut session.client, &mut pending_confirm, Some(trace));
-            let _ = session.client.send_user_stop();
-            break Err("任务超时，操作结果待核对。".into());
         }
 
         let mut decision = None;
@@ -3041,11 +3153,13 @@ fn execute_live(
     req: &Value,
     rx: &mpsc::Receiver<HostCmd>,
     shutdown_flag: &AtomicBool,
+    live_idle: &AtomicBool,
     live_audio: &Arc<Mutex<Option<Arc<LiveAudioBridge>>>>,
     voice_player: &Arc<NativeVoicePlayer>,
     voice_enabled: &Arc<AtomicBool>,
     raixis_profile: &Arc<Mutex<Option<RaixisProfile>>>,
 ) -> Result<Value, String> {
+    let _live_idle_guard = LiveIdleReset(live_idle);
     let stream_id = req["stream"]
         .as_str()
         .filter(|s| s.len() == 36)
@@ -3199,6 +3313,8 @@ fn execute_live(
     let mut spoken_answer: Option<(String, bool)> = None;
 
     loop {
+        let is_idle = compute_live_idle(saw_live_state, task_active, busy_label, pending_confirm.is_some());
+        live_idle.store(is_idle, Ordering::Release);
         run.check()?;
         if shutdown_flag.load(Ordering::Acquire) {
             bridge.active.store(false, Ordering::Release);
@@ -3308,6 +3424,8 @@ fn execute_live(
                         *slot = None;
                         return Err(format!("实时文本发送失败：{err}"));
                     }
+                    busy_label = true;
+                    live_idle.store(false, Ordering::Release);
                     report(crate::funnel::Stage::Command);
                 }
                 Ok(HostCmd::DismissInk { latest }) => {
@@ -3725,6 +3843,9 @@ fn execute_live(
                     }
                 }
                 BrainEvent::Error(e) => {
+                    if !task_active {
+                        busy_label = false;
+                    }
                     if is_auth_or_billing_error(&e.message)
                         || matches!(e.code.as_str(), "insufficient_credits" | "auth_expired")
                     {
@@ -3740,6 +3861,9 @@ fn execute_live(
                 _ => {}
             }
         }
+
+        let is_idle = compute_live_idle(saw_live_state, task_active, busy_label, pending_confirm.is_some());
+        live_idle.store(is_idle, Ordering::Release);
 
         match step_frame_pacer(
             &mut session.client,
@@ -5028,23 +5152,30 @@ fn label_cn(label: &str) -> String {
 
 fn friendly_problem(message: &str, provider: &str) -> String {
     let trimmed = message.trim();
-    if provider == "ollama" {
+    if trimmed.is_empty() {
+        return "模型请求未完成，请检查网络和服务状态。".into();
+    }
+    if provider == "ollama" && is_ollama_unreachable(trimmed) {
         return "请检查 Ollama 服务是否已启动、接口地址是否正确，以及所选模型是否支持看图。".into();
     }
-    if trimmed.contains("4401") || trimmed.contains("401") {
+    let has_cjk = contains_cjk(trimmed);
+    if !has_cjk && has_structured_auth_code(trimmed) {
         return if provider == "raixis" {
             "锐识账号未登录或登录已过期，请重新登录锐识账号。".into()
         } else {
             "模型服务鉴权失败（401），请在「模型与语音」核对 API Key。".into()
         };
     }
-    if trimmed.contains("4402") || trimmed.contains("402") || trimmed.contains("积分") {
+    if !has_cjk && has_structured_credit_code(trimmed) {
         return "请检查账号积分或余额。".into();
     }
-    if !trimmed.is_empty() && trimmed.chars().count() <= 160 {
+    let char_count = trimmed.chars().count();
+    if char_count <= MAX_PROBLEM_CHARS {
         trimmed.to_string()
     } else {
-        "模型请求未完成，请检查网络和服务状态。".into()
+        let mut out: String = trimmed.chars().take(MAX_PROBLEM_CHARS - 1).collect();
+        out.push('…');
+        out
     }
 }
 
@@ -5171,6 +5302,7 @@ mod tests {
             shutdown_flag: Default::default(),
             active: Active::default(),
             active_cleared: Arc::new(Condvar::new()),
+            live_idle: Default::default(),
             live_audio: Default::default(),
             voice_player: Arc::new(NativeVoicePlayer::new()),
             voice_enabled: Default::default(),
@@ -5834,6 +5966,8 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
         });
         assert!(!task_tracker.on_event(&active, t0 + Duration::from_millis(50)));
         assert!(!task_tracker.timed_out(t0 + Duration::from_secs(10), false));
+        // Brain owns task duration/token budget: no client-side 150 s hard kill.
+        assert!(!task_tracker.timed_out(t0 + Duration::from_secs(300), false));
         let done = BrainEvent::TaskUpdated(TaskUpdated {
             task_id: json!(1),
             title: "t".into(),
@@ -5905,6 +6039,61 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
         assert!(is_auth_or_billing_error("锐识积分不足，请充值后恢复监听。"));
         assert!(is_auth_or_billing_error("锐识登录已过期，请重新登录。"));
         assert!(!is_auth_or_billing_error("网络超时，请重试。"));
+        assert!(!is_auth_or_billing_error("请查看 401室 与 402室 的积分明细"));
+        assert!(!is_auth_or_billing_error("Connection to 127.0.0.1:11401 timed out"));
+    }
+
+    #[test]
+    fn friendly_problem_preserves_brain_copy_long_errors_and_avoids_substring_false_positives() {
+        let ollama_hint = "请检查 Ollama 服务是否已启动、接口地址是否正确，以及所选模型是否支持看图。";
+        let key_401 = "模型服务鉴权失败（401），请在「模型与语音」核对 API Key。";
+        let raixis_401 = "锐识账号未登录或登录已过期，请重新登录锐识账号。";
+        let credit_402 = "请检查账号积分或余额。";
+        let generic_err = "模型请求未完成，请检查网络和服务状态。";
+
+        // 1. Ollama: only raw connection-refused / unreachable transport errors map to daemon hint.
+        let refused = "Task failed: Model call failed (ollama:qwen3-vl): ConnectError: All connection attempts failed";
+        assert_eq!(friendly_problem(refused, "ollama"), ollama_hint);
+        assert_eq!(friendly_problem("ECONNREFUSED 127.0.0.1:11434", "ollama"), ollama_hint);
+        let ollama_cn = "已执行 12 步，达到当前步数上限，请核对当前画面。";
+        assert_eq!(friendly_problem(ollama_cn, "ollama"), ollama_cn);
+        let ollama_404 = "HTTP 404 from 127.0.0.1: model 'qwen3-vl:99b' not found; try ollama pull qwen3-vl:99b";
+        assert_eq!(friendly_problem(ollama_404, "ollama"), ollama_404);
+
+        // 2. Structured auth/credit codes match without hijacking bare 401/402/积分 or upstream 502.
+        assert_eq!(friendly_problem("HTTP 401 Unauthorized", "openai"), key_401);
+        assert_eq!(friendly_problem("unauthorized", "raixis"), raixis_401);
+        assert_eq!(friendly_problem("insufficient_credits", "raixis"), credit_402);
+        assert_eq!(friendly_problem("HTTP 402 Payment Required", "raixis"), credit_402);
+        let room_msg = "请把 401室 和 402室 的积分表格整理到桌面";
+        assert_eq!(friendly_problem(room_msg, "raixis"), room_msg);
+        let port_msg = "Connection to 127.0.0.1:11401 failed on worker 1402";
+        assert_eq!(friendly_problem(port_msg, "openai"), port_msg);
+        let upstream_502 = "Raixis HTTP 502 (upstream HTTP 401)";
+        assert_eq!(friendly_problem(upstream_502, "raixis"), upstream_502);
+
+        // 3. Long brain messages (> 160 chars) are preserved up to 600 chars and cleanly truncated with '…'.
+        let msg_240 = "长".repeat(240);
+        assert_eq!(friendly_problem(&msg_240, "raixis"), msg_240);
+        let msg_750 = "详".repeat(750);
+        let bounded = friendly_problem(&msg_750, "raixis");
+        assert_eq!(bounded.chars().count(), MAX_PROBLEM_CHARS);
+        assert!(bounded.ends_with('…'));
+        assert_eq!(friendly_problem("   ", "raixis"), generic_err);
+    }
+
+    #[test]
+    fn task_execution_state_distinguishes_idle_live_from_active_turns() {
+        assert!(!compute_task_executing(false, false));
+        assert!(!compute_task_executing(false, true));
+        assert!(compute_task_executing(true, false));
+        assert!(!compute_task_executing(true, true));
+
+        assert!(!compute_live_idle(false, false, false, false));
+        assert!(compute_live_idle(true, false, false, false));
+        assert!(!compute_live_idle(true, true, false, false));
+        assert!(!compute_live_idle(true, false, true, false));
+        assert!(!compute_live_idle(true, false, false, true));
     }
 
     #[test]

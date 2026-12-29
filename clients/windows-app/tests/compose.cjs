@@ -463,6 +463,47 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
       JSON.stringify({stream:liveStream,text:"连续语音打字补充"}),
       "keyboard send during live must invoke live_text"
     );
+    // R-PROD-09: live_text supports up to 2000 chars (matching brain MAX_TYPE_CHARS = 2000) and blocks >2000 chars.
+    let validityMsg="";
+    ids.prompt.setCustomValidity=msg=>{validityMsg=msg;};
+    ids.prompt.reportValidity=()=>{};
+    const longValid="长".repeat(2000);
+    ids.keyboard.onclick();
+    ids.prompt.value=longValid;
+    await ids.prompt.onkeydown(enter);
+    assert.equal(liveTexts.at(-1)?.text,longValid,"2000-char live_text must succeed");
+    const countBeforeTooLong=liveTexts.length;
+    ids.keyboard.onclick();
+    ids.prompt.value="超".repeat(2001);
+    await ids.prompt.onkeydown(enter);
+    assert.equal(liveTexts.length,countBeforeTooLong,"2001-char live_text must be rejected");
+    assert.match(validityMsg,/2000/);
+
+    // R-PROD-16: CornerAnswer raixis_signin problemState lifecycle (signing_in -> signin_failed -> cancel -> signed_in).
+    events.live({payload:{stream:liveStream,kind:"turn_error",text:"锐识账号未登录或登录已过期，请重新登录锐识账号。"}});
+    const signinCard0=publishedCards.at(-1);
+    assert.equal(signinCard0?.kind,"problem");
+    assert.equal(signinCard0?.problemKind,"raixis_signin");
+    assert.equal(signinCard0?.problemState,undefined);
+    await events.answer_action({payload:{id:signinCard0.id,action:"login"}});
+    assert.equal(panelCalls.at(-1)?.action,"login-account");
+    const signinCard1=publishedCards.at(-1);
+    assert.equal(signinCard1?.id,signinCard0.id,"login must update raixis_signin card in-place instead of dismissing");
+    assert.equal(signinCard1?.problemState,"signing_in");
+    assert.equal(signinCard1?.seq,(signinCard0.seq||1)+1);
+    events.storage?.({key:"raixis-auth-state",newValue:"signin_failed"});
+    const signinCard2=publishedCards.at(-1);
+    assert.equal(signinCard2?.id,signinCard0.id);
+    assert.equal(signinCard2?.problemState,"signin_failed");
+    await events.answer_action({payload:{id:signinCard0.id,action:"refresh-account"}});
+    assert.equal(panelCalls.at(-1)?.action,"refresh-account");
+    await events.answer_action({payload:{id:signinCard0.id,action:"login"}});
+    assert.equal(publishedCards.at(-1)?.problemState,"signing_in");
+    await events.answer_action({payload:{id:signinCard0.id,action:"cancel-login"}});
+    assert.equal(panelCalls.at(-1)?.action,"cancel-login");
+    assert.equal(publishedCards.at(-1)?.problemState,undefined);
+    events.storage?.({key:"raixis-auth-state",newValue:"signed_in"});
+    assert.equal(publishedCards.at(-1),null,"completing sign-in dismisses active raixis_signin problem card");
     // Decoupled task-stop shortcut stops task state without closing connected live session.
     events["task-stop"]?.({});
     assert.equal(ids.mic.disabled,false,"task-stop must keep live session and mic intact");
@@ -667,4 +708,96 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.equal(replies.length,countAfterStop);
   }
   console.log("PASS island dialogue consent, no click buttons, Esc decline, fail-closed expiry, dismiss and cancel");
+
+  // R-PROD-11: Non-unified voiceShortcut ready caption uses tap-to-toggle copy ("开始说话" / "Press "), never "按住说话" / "Hold ".
+  {
+    const i18nSrc=readFileSync(require.resolve("../ui/i18n.js"),"utf8");
+    const islandSrc=readFileSync(require.resolve("../ui/island.js"),"utf8");
+    const makeDomEl=(tag="div")=>{
+      const classes=new Set(), attrs=new Map(), props=new Map(), children=[];
+      let text="";
+      const el={
+        tagName:tag.toUpperCase(),nodeType:1,hidden:false,disabled:false,value:"",title:"",innerHTML:"",
+        dataset:{},
+        style:{setProperty(k,v){props.set(k,v);},removeProperty(k){props.delete(k);},getPropertyValue(k){return props.get(k)||"";}},
+        classList:{
+          add(c){classes.add(c);},remove(c){classes.delete(c);},
+          toggle(c,force){const on=force===undefined?!classes.has(c):Boolean(force);if(on)classes.add(c);else classes.delete(c);return on;},
+          contains(c){return classes.has(c);}
+        },
+        setAttribute(k,v){attrs.set(k,String(v));},getAttribute(k){return attrs.get(k)||null;},hasAttribute(k){return attrs.has(k);},
+        addEventListener(){},removeEventListener(){},matches:()=>false,contains:()=>false,
+        getBoundingClientRect:()=>({width:56,height:24,left:0,top:0,right:56,bottom:24}),
+        replaceChildren(...nodes){children.length=0;text="";el.append(...nodes);},
+        append(...nodes){
+          for(const n of nodes){
+            if(typeof n==="string"){children.push({nodeType:3,nodeValue:n,textContent:n});}
+            else{children.push(n);}
+          }
+        },
+        get childNodes(){return children;},
+        get children(){return children.filter(c=>c.nodeType===1);},
+        get firstElementChild(){return children.find(c=>c.nodeType===1)||null;},
+        get lastElementChild(){for(let i=children.length-1;i>=0;i--)if(children[i].nodeType===1)return children[i];return null;},
+        get textContent(){return children.length?children.map(c=>c.nodeType===3?c.nodeValue:c.textContent).join(""):text;},
+        set textContent(v){children.length=0;text=String(v??"");},
+        querySelector(sel){if(sel==="strong")return el._strong||null;if(sel==="span")return el._span||null;return null;},
+        querySelectorAll(){return [];}
+      };
+      return el;
+    };
+    const pill=makeDomEl("div"), voiceSig=makeDomEl("span"), canvas=makeDomEl("canvas");
+    canvas.getContext=()=>new Proxy({},{get:()=>()=>{}});
+    voiceSig.append(canvas);voiceSig.parentElement=pill;
+    const caption=makeDomEl("div"), strong=makeDomEl("strong"), small=makeDomEl("small");
+    caption._strong=strong;caption.append(strong,small);
+    const starters=makeDomEl("div");starters.hidden=true;
+    const byId={
+      voiceSignal:voiceSig,islandStage:pill,islandMenu:makeDomEl("div"),wave:makeDomEl("span"),
+      mic:makeDomEl("button"),keyboard:makeDomEl("button"),more:makeDomEl("button"),
+      prompt:makeDomEl("input"),sendCommand:makeDomEl("button"),stop:makeDomEl("button"),
+      starters,caption,foldIsland:makeDomEl("button")
+    };
+    byId.islandMenu.hidden=true;
+    let curLang="zh-Hans";
+    const ctx={
+      globalThis:null,window:null,
+      Path2D:class{},
+      $:id=>byId[id]||(byId[id]=makeDomEl()),
+      svg:p=>`<svg>${p}</svg>`,
+      prefKey:()=>"prefs-oss",
+      continuous:p=>p.provider==="raixis"&&p.speech==="raixis-live",
+      SHORTCUT_KEY_NAMES:{Z:"Z"},
+      invoke:()=>Promise.resolve(),
+      panel:()=>Promise.resolve(),
+      listen:()=>Promise.resolve(()=>{}),
+      matchMedia:()=>({matches:true}),
+      localStorage:{getItem:()=>null,setItem(){}},
+      addEventListener(){},
+      requestAnimationFrame(){},cancelAnimationFrame(){},
+      setTimeout(){return 1;},clearTimeout(){},
+      performance:{now:()=>0},
+      document:{createElement:t=>makeDomEl(t),addEventListener(){},documentElement:{lang:"zh-CN"},body:null}
+    };
+    ctx.globalThis=ctx;ctx.window=ctx;
+    vm.runInNewContext(i18nSrc,ctx);
+    vm.runInNewContext(islandSrc,ctx);
+    assert.equal(ctx.StarDiveI18n.translateText("开始说话","en"),"Press to talk");
+    const view=ctx.createIslandView({
+      snapshot:()=>({
+        p:{provider:"ollama",speech:"local",mode:"drive",voiceShortcut:"LeftShift+Z",taskShortcut:"LeftShift+X",uiLanguage:curLang},
+        live:null,editing:null,busy:false,cancelling:false,recording:null,approval:"",card:null,
+        pausedByIdleSilence:false,listeningPaused:false,liveConfirmationNote:false
+      }),
+      edit(){},send(){},submit(){},pause(){},stopTask(){},changeMode(){},close(){}
+    });
+    view.render();
+    assert.equal(strong.textContent,"左⇧Z 开始说话");
+    assert.doesNotMatch(strong.textContent,/按住说话/);
+    curLang="en";
+    view.render();
+    assert.equal(strong.textContent,"Press L⇧Z");
+    assert.doesNotMatch(strong.textContent,/Hold/i);
+  }
+  console.log("PASS tap-to-toggle voiceShortcut ready copy and 2000-char live_text + problemState");
 })().catch(error=>{console.error(error);process.exitCode=1});
