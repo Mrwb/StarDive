@@ -119,11 +119,23 @@ mod tests {
         assert_eq!(peer.recv(Duration::ZERO).unwrap(), None);
     }
 
-    #[test]
-    fn idle_discards_unfinished_speech_and_a_hard_stop_keeps_nothing() {
+    fn live_client(discard_audio: Option<bool>) -> (Client<MemTransport>, MemTransport) {
         let (backends, _) = fakes::backends();
         let (end, mut peer) = mem_pair();
         let mut client = Client::new(ClientConfig::new("stardive-windows/0.1"), end, backends);
+        let mut data = json!({"session":"s_1", "brain":"test"});
+        if let Some(supported) = discard_audio {
+            data["discard_audio"] = json!(supported);
+        }
+        peer.send_text(json!({"type":"session.created", "data":data}).to_string())
+            .unwrap();
+        client.pump(Duration::ZERO).unwrap();
+        (client, peer)
+    }
+
+    #[test]
+    fn idle_discards_unfinished_speech_and_a_hard_stop_keeps_nothing() {
+        let (mut client, mut peer) = live_client(Some(true));
         let mut mic = LiveMic::Listening;
         mic.request(&mut client, false, true, "test", false).unwrap();
         assert_eq!(next(&mut peer, "input.audio.end"), json!({"discard":true}));
@@ -137,6 +149,17 @@ mod tests {
         );
         client.stop_live(false).unwrap();
         assert_ne!(next(&mut peer, "live.stop")["keep_task"], true);
+    }
+
+    #[test]
+    fn idle_pauses_without_an_audio_end_when_discard_is_not_supported() {
+        for capability in [None, Some(false)] {
+            let (mut client, mut peer) = live_client(capability);
+            let mut mic = LiveMic::Listening;
+            mic.request(&mut client, false, true, "test", false).unwrap();
+            assert_eq!(next(&mut peer, "live.stop"), json!({"keep_task":true}));
+            assert_eq!(peer.recv(Duration::ZERO).unwrap(), None);
+        }
     }
 
     #[test]
