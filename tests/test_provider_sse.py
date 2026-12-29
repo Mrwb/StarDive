@@ -214,3 +214,26 @@ def test_done_preserves_cancellation_and_close_errors(monkeypatch, held, cancel)
             assert closed.is_set()
 
     asyncio.run(asyncio.wait_for(run(), 2))
+
+
+@pytest.mark.parametrize("platform, expected", [("windows", "press backspace"), ("macos", "press delete")])
+def test_gemini_tool_stream_preserves_client_platform_before_blank_line(monkeypatch, platform, expected):
+    class Reply(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            call = {"name": "press_key", "args": {"key": "BackSpace"}}
+            event = {"candidates": [{"content": {"parts": [{"functionCall": call}]}}]}
+            yield f"data: {json.dumps(event)}\r".encode()
+            pytest.fail("a complete tool event must not wait for an empty line or EOF")
+
+    async def run():
+        transport = httpx.MockTransport(lambda _: httpx.Response(200, stream=Reply()))
+        async with httpx.AsyncClient(transport=transport) as client:
+            monkeypatch.setattr(_http, "client", lambda _: client)
+            provider = GeminiComputerUseProvider(api_key="fixture", platform=platform)
+            stream = provider.stream([Message("user", "fixture")])
+            try:
+                assert await anext(stream) == expected + "\n"
+            finally:
+                await stream.aclose()
+
+    asyncio.run(asyncio.wait_for(run(), 2))

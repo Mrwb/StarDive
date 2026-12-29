@@ -8,8 +8,8 @@ import json
 from freefall.config import Config
 from freefall.live.qwen_direct import QwenDirectLiveAgent
 from freefall.server.session import HEADER, Session
-from freefall.skydive.dsl import ActionCommand
-from freefall.skydive.progress import TaskProgress
+from freefall.stardive.dsl import ActionCommand
+from freefall.stardive.progress import TaskProgress
 from test_qwen_direct_session import _StubAdapter, _jpeg
 from test_qwen_live_control import Client
 
@@ -111,7 +111,7 @@ def test_repeated_button_clicks_trigger_inspect_and_allow_further_clicks():
             assert len(client.commands) == 4
             assert agent.stats["auto_inspect_steps"] >= 1
             assert "(500, 500)" in adapter.turn_texts[2] and "px" not in adapter.turn_texts[2]
-            assert "局部高清放大视图" not in adapter.turn_texts[2]
+            assert "局部高清聚焦视图" not in adapter.turn_texts[2]
             assert not agent.context.failures and client.answers == ["ok"]
 
             adapter._replies = ["click 501 501\n"]
