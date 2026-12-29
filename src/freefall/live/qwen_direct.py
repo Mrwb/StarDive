@@ -54,6 +54,7 @@ from freefall.stardive.adapters.qwen_realtime import (
     normalize_native_vad,
     realtime_error_message,
 )
+from ..stardive.intent import references_history, references_previous_answer, voice_clarification
 from ..stardive.audio import (
     CHUNK_BYTES,
     SAMPLE_RATE,
@@ -109,6 +110,7 @@ from ..stardive.fast_lane import match_fast_lane, plan_fast_lane
 from ..stardive.flywheel import FlywheelRecorder
 from ..stardive.intent import is_readonly_intent
 from ..stardive.memory_policy import (
+    clear_legacy_store,
     open_managed_cold_store,
     resolve_managed_memory_policy,
     upgrade_context_to_managed_disk,
@@ -523,6 +525,8 @@ def _failure_reply_message(rcpt: str) -> str:
         return "无法核实当前输入焦点，为防误输入已停止。"
     if code == "frame_held":
         return "画面共享已暂停（如密码保护或权限受限），未执行操作。"
+    if code == "no_frame":
+        return "未收到新画面，这一步没有执行。请在画面恢复后重试。"
     if code == "post_permission_denied" or "no permission to post events" in code or "accessibility" in code.lower():
         return "缺少 macOS 辅助功能权限，无法发送键鼠操作。请在「系统设置 → 隐私与安全性 → 辅助功能」中授权后重试。"
     if code == "bad_command" or code.startswith("bad_command:"):
@@ -643,6 +647,26 @@ class _LiveContext(ContextManager):
             if not fut.done():
                 fut.set_result(({"ok": False, "error": error}, None))
         self._pending_vfs_futures.clear()
+
+    # This view limits model input without deleting anything from the store.
+    voice_floor: int | None = None
+    retire_previous_items = False
+
+    def begin_voice(self, *, continuing: bool) -> None:
+        self.retire_previous_items = not continuing
+        if not continuing:
+            self.voice_floor = self.step_count
+
+    def live_snapshot(self, **kwargs: Any) -> str:
+        if self.voice_floor is None:
+            return super().live_snapshot(**kwargs)
+        floor = self.voice_floor
+        lines = [line for line in self._live_actions if (m := re.match(r"^\[step (\d+)\]", line)) and int(m[1]) > floor]
+        notes = [n.text for n in self._steering_notes if n.step_id > floor]
+        failures = [f.format_line() for f in self.snapshot_failures().values() if f.step_id > floor]
+        if not (lines or notes or failures):
+            return ""
+        return "\n".join(["[MEMORY SNAPSHOT]", "Current task (reference only):", *lines, *notes, *failures])
 
     previewing = False
     steering = False
@@ -830,8 +854,9 @@ class _LiveContext(ContextManager):
         writer_active: bool,
         purge_entire_db: bool = False,
         disable_disk: bool = False,
+        preserve_disk: bool = False,
     ) -> None:
-        """Invalidate queued writes, clear RAM state, and purge all 4 SQLite tables for this scope."""
+        """Invalidate queued writes and clear RAM. Only explicit erasure purges disk."""
         self._rev += 1
         self._revoke_rev += 1
         self._voice_goal = ""
@@ -847,7 +872,14 @@ class _LiveContext(ContextManager):
         archive_ids = list(self._archive_ids.values())
         self.clear_all(purge_store=False)
         target_prefix = "" if purge_entire_db else self._prefix
-        if not writer_active or self.store.path == ":memory:":
+        if preserve_disk and self.store.path != ":memory:":
+            # Never schedule a delete for a switch. Preserve an already requested clear.
+            self._persistence_enabled = False
+            if self._purge_on_exit_prefix is not None and writer_active:
+                self.writes.put_nowait(
+                    (self._rev, None, partial(self.store.purge_scope, self._purge_on_exit_prefix, vacuum=True))
+                )
+        elif not writer_active or self.store.path == ":memory:":
             try:
                 self.store.purge_scope(target_prefix, vacuum=purge_entire_db, archive_ids=archive_ids)
             except Exception:
@@ -879,6 +911,8 @@ class _LiveContext(ContextManager):
                 None,
                 partial(self.store.append_note, self._prefix + "vfs/compacted.md", safe_summary, scope=self._prefix),
             )
+        if self.voice_floor is not None:
+            return self.live_snapshot()
         tasks = list(self._live_tasks.values())
         if self._voice_goal:
             tasks.append(self._voice_goal)
@@ -1176,6 +1210,7 @@ class QwenDirectLiveAgent:
         self._custom_system_prompt = system_prompt
         self._memory_revoked = False
         self._closed = False
+        self._memory_suspended = getattr(session, "_client_memory_enabled", None) is False
         self.context = _LiveContext(
             system_prompt="",
             policy=policy,
@@ -1254,11 +1289,11 @@ class QwenDirectLiveAgent:
         self._replay_lock = ReplayLockState()
         self._pending_tile_meta: OrderedDict[int, bool] = OrderedDict()
         self._pending_roi_requests: int = 0
-        self._stale_roi_timeouts: int = 0
         self._uncommitted_inspect_seqs: deque[int] = deque(maxlen=32)
         self._pending_roi_deferred: OrderedDict[int, Frame] = OrderedDict()
         self._last_reported_goal: tuple[int, str] | None = None
         self._pending_ask_options: list[str] = []
+        self._voice_question = ""
         self._pending_confirm: _PendingConfirm | None = None
         self._roi_reobserved_target: tuple[int, int] | None = None
         self._ax_diff = AXDiffTracker()
@@ -1337,7 +1372,7 @@ class QwenDirectLiveAgent:
         }
 
     def _current_live_context(self) -> str:
-        live_context = getattr(self.s, "live_context", None)
+        live_context = getattr(self.s, "live_preferences", None) or getattr(self.s, "live_context", None)
         if not callable(live_context):
             return ""
         return live_context() or ""
@@ -1574,6 +1609,11 @@ class QwenDirectLiveAgent:
 
     def refresh_user_context(self) -> None:
         """Resume persistence after the session enables memory."""
+        if self._memory_suspended:
+            # Invalidate disabled-period turns (including late replies and queued
+            # notes) before either reopening access or migrating from RAM.
+            self.suspend_memory()
+            self._memory_suspended = False
         self._memory_revoked = False
         if isinstance(self.adapter, QwenRealtimeAdapter):
             self.adapter._recovery_allowed = True
@@ -1592,6 +1632,12 @@ class QwenDirectLiveAgent:
                 )
             elif self.context._purge_on_exit_prefix is not None and self.context.writes.empty():
                 self.context._purge_on_exit_prefix = None
+            if not self.context._persistence_enabled and self.context._purge_on_exit_prefix is None:
+                # Discard transient work done while off. Never backfill it into the checkpoint.
+                self.context.clear_all(purge_store=False)
+                self.context._hydrate_from_store()
+                if self.context._hydration_error:
+                    return
             self.context.enable_persistence()
         else:
             self._maybe_upgrade_to_managed_disk()
@@ -1687,6 +1733,27 @@ class QwenDirectLiveAgent:
             self._write_worker = asyncio.create_task(self._drain_writes(), name="qwen-direct-writes")
         if self._worker is None:
             self._worker = asyncio.create_task(self._loop(), name="qwen-direct-live")
+            self._worker.add_done_callback(self._worker_finished)
+
+    def _worker_finished(self, worker: asyncio.Task[None]) -> None:
+        """A dead consumer must not leave a listening session accepting more input."""
+        error = None if worker.cancelled() else worker.exception()
+        if self._closed or self._retiring or worker is not self._worker:
+            return
+        self._closed = True
+        self._busy = False
+        reason = "cancelled" if worker.cancelled() else "unexpected_exit"
+        if error is not None:
+            reason = type(error).__name__
+        _log.error("qwen_live_worker_stopped reason=%s", reason)
+        if self.s.live is self:
+            self.backend.terminal_error = "实时任务处理已中断，请重新开启聆听。"
+            self._track_bg_task(asyncio.create_task(self.s.live_stop(disconnected=True, expected_agent=self)))
+
+    @property
+    def worker_failed(self) -> bool:
+        # A normal mute can retire the worker before Session detaches this agent.
+        return self._worker is not None and self._worker.done() and not self._retiring
 
     async def close(self) -> None:
         try:
@@ -1844,9 +1911,16 @@ class QwenDirectLiveAgent:
                     fn = getattr(write_fn, "func", None)
                     is_purge = fn == self.context.store.purge_scope or getattr(fn, "__name__", "") == "purge_scope"
                     await self.context.persist(*item)
-                    if is_purge:
-                        self.context._purge_on_exit_prefix = None
-                        self.s._pending_fastbrain_purge = False
+                    if is_purge and item[0] == self.context._rev:
+                        if self._managed_disk_db and getattr(self.s, "owner", False):
+                            await asyncio.to_thread(clear_legacy_store, Path(self.context.store.path).parent)
+                        if item[0] == self.context._rev:
+                            self.context._purge_on_exit_prefix = None
+                            self.s._pending_fastbrain_purge = False
+                            # Clear with the switch still on starts an empty memory.
+                            if self._managed_disk_db and getattr(self.s, "memory_on", False) and not self._closed:
+                                self._memory_suspended = False
+                                self.context.enable_persistence()
                     self.stats["async_writes_completed"] += 1
                 except Exception as exc:
                     self.stats["last_error"] = f"write_err:{type(exc).__name__}"
@@ -2452,9 +2526,17 @@ class QwenDirectLiveAgent:
         else:
             self._speech_authority = None
 
-    def revoke_memory(self) -> None:
-        """Clear hot window, queued turns, session memory state, SQLite 4 tables, and active WS goal."""
+    def suspend_memory(self) -> None:
+        """Drop access, pending writes and remote context without purging the user's store."""
+        self._memory_suspended = True
+        self.revoke_memory(preserve_disk=True)
+
+    def revoke_memory(self, *, preserve_disk: bool = False) -> None:
+        """Invalidate the active generation before detaching the current socket."""
         self._memory_revoked = True
+        self._voice_question = ""
+        self.context.voice_floor = None
+        self.context.retire_previous_items = False
         if self.native_vad:
             self.native_vad.reset(preserve_goal=False)
         if self.duplex:
@@ -2495,17 +2577,19 @@ class QwenDirectLiveAgent:
             self.context.clear_all(purge_store=False)
             if self._managed_disk_db:
                 self.context._persistence_enabled = False
-                self.s._pending_fastbrain_purge = True
+                if not preserve_disk:
+                    self.s._pending_fastbrain_purge = True
         else:
             try:
                 self.context.revoke_all(
                     writer_active=writer_active,
                     purge_entire_db=self._managed_disk_db,
                     disable_disk=self._managed_disk_db,
+                    preserve_disk=preserve_disk,
                 )
             except Exception as exc:
                 self.stats["last_error"] = f"purge_err:{type(exc).__name__}"
-                if self._managed_disk_db:
+                if self._managed_disk_db and not preserve_disk:
                     self.s._pending_fastbrain_purge = True
         self._ax_diff.reset()
         self._ax_diff_anchor = None
@@ -2527,6 +2611,7 @@ class QwenDirectLiveAgent:
     def record_takeover(self, scope: str) -> None:
         self._last_takeover_scope = scope
         if scope != "input":
+            self._voice_question = ""
             self._checkpoint_paused = False
             self._takeover_paused = False
             self._inspect_next_turn = None
@@ -2963,8 +3048,6 @@ class QwenDirectLiveAgent:
                             norm_key,
                             unconfirmed=f"{cmd.verb}->{step.error or 'effect_unknown'}",
                         )
-            if not busy_rejected and not self._closed and not self.s.stopping:
-                await self.s.label("Listening")
 
         if busy_rejected:
             return True
@@ -2994,12 +3077,20 @@ class QwenDirectLiveAgent:
             await self._ask_confirmation(summary, text_input=text_input)
         elif step.sent and not getattr(step, "not_executed", False) and not acknowledged:
             self.stats["last_error"] = step.error or "effect_unknown"
-            await self._emit_reply(_failure_reply_message(step.error or "effect_unknown"), text_input=text_input)
+            await self._emit_action_failure(
+                _failure_reply_message(step.error or "effect_unknown"), text_input=text_input
+            )
         elif not step.sent or getattr(step, "not_executed", False):
             # Denied by SafetyGate or explicitly zero-delivery vetoed by client FinalReviewGate:
             # never poison replay state and report the exact refusal cleanly.
             self.stats["last_error"] = step.error or "denied"
-            if step.error in ("local_ax_guard_cancelled", "local_ax_guard_timeout", "stale_context"):
+            if step.error in (
+                "local_ax_guard_cancelled",
+                "local_ax_guard_timeout",
+                "stale_context",
+                "no_frame",
+                "frame_held",
+            ):
                 denied_msg = _failure_reply_message(step.error)
             elif any(isinstance(r, str) and "denied" in r.lower() for r in results) or step.error in (
                 "denied",
@@ -3013,7 +3104,7 @@ class QwenDirectLiveAgent:
                 )
             else:
                 denied_msg = "操作未执行，请确认当前画面后再试。"
-            await self._emit_reply(denied_msg, text_input=text_input)
+            await self._emit_action_failure(denied_msg, text_input=text_input)
         else:
             self.stats["local_fast_lane_hits"] += 1
             self.stats["local_fast_lane_ms"].append(round(planned.match_ms, 3))
@@ -3033,6 +3124,10 @@ class QwenDirectLiveAgent:
                     int(c0.args.get("dy", 0)),
                 )
 
+        # The task-only client treats Working -> Listening as its terminal
+        # boundary. Deliver the outcome or question before handing it back.
+        if not self._closed and not self.s.stopping and not self._has_queued_task():
+            await self.s.label("Listening")
         self._trace(
             "local_fast_lane",
             intent_kind=intent.kind,
@@ -3050,7 +3145,7 @@ class QwenDirectLiveAgent:
     ) -> bool:
         """Queue a typed user instruction on this live agent, superseding any active turn."""
         cleaned = text.strip()
-        if not cleaned or self._closed or self._retiring:
+        if not cleaned or self._closed or self._retiring or self.worker_failed:
             return False
         self._cancel_idle_timer()
         authority = self._capture_authority()
@@ -3169,14 +3264,14 @@ class QwenDirectLiveAgent:
         # BEFORE fast-lane runs, preventing spurious cloud WS dials on `open <App>`.
         self._opened = None
         self._opened_windows_fg = None
-        has_pending_confirm = self._pending_confirm is not None
-        confirm_reply = has_pending_confirm and (
-            _is_confirm_approve_phrase(cleaned, self._pending_confirm, text_input=True)
-            or _is_confirm_cancel_phrase(cleaned)
+        pending = self._pending_confirm
+        declining = pending is not None and _is_confirm_cancel_phrase(cleaned)
+        confirm_reply = declining or (
+            pending is not None and _is_confirm_approve_phrase(cleaned, pending, text_input=True)
         )
         if not confirm_reply:
             self._reset_replay_state()
-            if has_pending_confirm:
+            if pending is not None:
                 # An unrelated new request supersedes the paused confirmation before fast-lane runs.
                 self._pending_confirm = None
                 self._checkpoint_paused = False
@@ -3200,7 +3295,7 @@ class QwenDirectLiveAgent:
             if self.duplex and not isinstance(self.adapter, QwenRealtimeAdapter):
                 await self.duplex.close()
                 self.duplex = None
-            if not self.duplex and not self.native_vad:
+            if not declining and not self.duplex and not self.native_vad:
                 await self.adapter.open(self.context.system_prompt)
             await self._run_utterance(
                 None,
@@ -3235,6 +3330,14 @@ class QwenDirectLiveAgent:
             self._pending_ask_options = ["允许本次", "取消"]
             question += "\n可直接说「允许」或点击下方按钮确认。"
         await self._emit_reply(question, text_input=text_input, kind="question", options=self._pending_ask_options)
+
+    async def _emit_action_failure(self, message: str, *, text_input: bool) -> None:
+        if text_input and self is getattr(self.s, "_qwen_text_agent", None):
+            # The caller awaits one task result. A normal reply would count
+            # a failed action as a successful answer in the desktop journal.
+            await self.s.emit("error", code="task", message=message)
+        else:
+            await self._emit_reply(message, text_input=text_input)
 
     async def _emit_reply(
         self,
@@ -3777,8 +3880,10 @@ class QwenDirectLiveAgent:
         skip_fast_lane: bool = False,
         utterance_started_at: float | None = None,
         native_vad_turn: NativeVoiceTurn | None = None,
+        voiced_ms: int = 0,
     ) -> None:
         if stop and audio_pcm:
+            self._voice_question = ""
             if not self._closed and not self.s.stopping:
                 await self.s.label("Listening")
             self._busy = False
@@ -3802,8 +3907,7 @@ class QwenDirectLiveAgent:
 
         if self._managed_disk_db and not getattr(self.s, "memory_on", False):
             self.context._persistence_enabled = False
-        else:
-            self._memory_revoked = False
+        self._memory_revoked = False
         turn_authority = self._capture_authority() if authority is None else authority
         self._starting_speech = None
         self.stats["turns"] += 1
@@ -3888,6 +3992,45 @@ class QwenDirectLiveAgent:
             if callable(update_prompt):
                 await update_prompt(base_prompt)
         if text_input:
+            if self.context.voice_floor is not None:
+                goal = self.context.primary_goal
+                paused_active = bool(self._checkpoint_paused or self._takeover_paused)
+                has_active_goal = bool(self.context.active_primary_goal_text)
+                text_continues_task = bool(
+                    (
+                        is_checkpoint_resume_phrase(user_note)
+                        and (
+                            paused_active
+                            or (has_active_goal and goal is not None and goal.step_id > self.context.voice_floor)
+                        )
+                    )
+                    or _matches_pending_option(user_note, self._pending_ask_options)
+                    or (
+                        paused_active
+                        and has_active_goal
+                        and classify_utterance(user_note, has_active_goal=True) == "steering"
+                    )
+                )
+                dormant_resume = bool(
+                    is_checkpoint_resume_phrase(user_note)
+                    and not paused_active
+                    and has_active_goal
+                    and goal is not None
+                    and goal.step_id <= self.context.voice_floor
+                )
+                if references_history(user_note) or dormant_resume:
+                    self.context.voice_floor = None
+                    self.context.retire_previous_items = False
+                elif text_continues_task:
+                    # Preserve current task floor on text resume/option/steering so ancient SQLite history never floods in.
+                    self.context.retire_previous_items = False
+                else:
+                    # Brand-new unrelated text task: advance floor to isolate it from earlier tasks.
+                    self.context.voice_floor = self.context.step_count
+                    self.context.retire_previous_items = True
+            else:
+                self.context.retire_previous_items = False
+            self._voice_question = ""
             display_request = self._display_route(user_note)
             display_readonly = bool(display_request is not None and display_request.read_only)
             readonly_intent = display_readonly or is_readonly_intent(user_note)
@@ -3900,6 +4043,80 @@ class QwenDirectLiveAgent:
         if not sensitive_intent and getattr(self.context, "_live_notes", ""):
             sensitive_intent = is_sensitive_intent(self.context._live_notes)
 
+        if (
+            audio_pcm
+            and not text_input
+            and native_vad_turn is None
+            and not self.context.previewing
+            and not (self.duplex and self.duplex.active and self.duplex.active.preview is not None)
+        ):
+            self.context.begin_voice(
+                continuing=bool(
+                    self.context.steering
+                    or self._checkpoint_paused
+                    or self._takeover_paused
+                    or self._pending_ask_options
+                )
+            )
+        voice_text = native_vad_turn.transcript if native_vad_turn is not None else local_transcript
+        if native_vad_turn is not None:
+            voiced_ms = native_vad_turn.voiced_ms
+        # Low speech share is only a risk signal when no final transcript exists.
+        weak_audio = bool(
+            not voice_text
+            and (
+                (native_vad_turn and native_vad_turn.transcript_partial)
+                or (voiced_ms and voiced_ms * 4 < len(audio_pcm or b"") // 32)
+            )
+        )
+        check_voice = bool(audio_pcm and not text_input and pending_confirm_for_turn is None)
+        reference = ""
+        if audio_pcm:
+            if check_voice and self._voice_question and not native_vad_turn:
+                pending_text = "\n".join(filter(None, (self._voice_question, pending_text)))
+            self._voice_question = ""
+        if check_voice and voice_text and self.context.voice_floor is not None:
+            if is_checkpoint_resume_phrase(voice_text) and self.context.active_primary_goal_text:
+                goal = self.context.primary_goal
+                if (
+                    not (self._checkpoint_paused or self._takeover_paused)
+                    and goal is not None
+                    and goal.step_id <= self.context.voice_floor
+                ):
+                    self.context.voice_floor = None
+                    reference = self.context.build_recovery_packet()
+            elif references_history(voice_text):
+                # The current utterance, not a model guess, requested earlier work.
+                reference = self.s.live_context() if getattr(self.s, "memory_on", False) else ""
+            if (
+                references_history(voice_text)
+                or references_previous_answer(voice_text)
+                or classify_utterance(voice_text, has_active_goal=True) == "correction"
+            ) and self.context._window_turns:
+                prior = self.context._window_turns[-1]
+                if prior.assistant_text:
+                    reference += "\n[Previous response, reference only]\n" + wrap_vfs_untrusted_block(
+                        prior.assistant_text, limit=400
+                    )
+        elif text_input and references_history(user_note) and getattr(self.s, "memory_on", False):
+            reference = self.s.live_context()
+        if check_voice:
+            source = native_vad_turn or getattr(self.duplex, "active", None)
+            self._emit_diag_trace(
+                ev="voice_context",
+                turn=self.stats["turns"],
+                utterance_id=int(source.key[1]) if source else None,
+                context="reference"
+                if reference
+                else (
+                    "continuation"
+                    if interrupted or self._checkpoint_paused or self._takeover_paused or self._pending_ask_options
+                    else "independent"
+                ),
+                asr="final"
+                if voice_text
+                else ("partial" if native_vad_turn and native_vad_turn.transcript_partial else "absent"),
+            )
         fast_lane_text = user_note if text_input else local_transcript
         if pending_confirm_for_turn is not None or native_vad_turn is not None:
             skip_fast_lane = True
@@ -3919,6 +4136,8 @@ class QwenDirectLiveAgent:
                     self._arm_idle_disconnect()
                 raise
             if handled_strategy:
+                if self.context.retire_previous_items and isinstance(self.adapter, QwenRealtimeAdapter):
+                    await self.adapter.retire_pending_items(self.context)
                 if prestreamed_audio:
                     await self._retire_prestreamed_audio("live_strategy")
                 self._busy = False
@@ -3943,6 +4162,8 @@ class QwenDirectLiveAgent:
                     self._arm_idle_disconnect()
                 raise
             if handled_fast_lane:
+                if self.context.retire_previous_items and isinstance(self.adapter, QwenRealtimeAdapter):
+                    await self.adapter.retire_pending_items(self.context)
                 self._busy = False
                 self._arm_idle_disconnect()
                 return
@@ -3973,7 +4194,11 @@ class QwenDirectLiveAgent:
         last_compactions = self.context.compactions
         outcome = "incomplete"
         pause_reason = ""
-        was_checkpoint_paused = self._checkpoint_paused
+        was_checkpoint_paused = self._checkpoint_paused or bool(
+            self.context.hydrated
+            and self.context.active_primary_goal_text
+            and is_checkpoint_resume_phrase(user_note if text_input else local_transcript)
+        )
         was_takeover_paused = self._takeover_paused
         prev_steering = getattr(self.context, "steering", False)
         voice_goal = user_note.strip() if text_input else ""
@@ -3981,7 +4206,14 @@ class QwenDirectLiveAgent:
         if audio_pcm or text_input:
             self._pending_ask_options.clear()
         new_task = False
-        if voice_goal:
+        confirm_reply = (user_note if text_input else local_transcript).strip()
+        if not confirm_reply and native_vad_turn is not None:
+            confirm_reply = (native_vad_turn.transcript or native_vad_turn.transcript_partial).strip()
+        declining = pending_confirm_for_turn is not None and _is_confirm_cancel_phrase(confirm_reply)
+        if declining:
+            # Do not create a new goal for a refusal.
+            voice_goal = ""
+        elif voice_goal:
             had_failures = bool(self.context.failures)
             prev_goal_text = self.context.active_primary_goal_text
             has_voice_goal = self._has_resumable_voice_goal()
@@ -4100,8 +4332,12 @@ class QwenDirectLiveAgent:
                 )
                 pending_text = f"{probe_anchor}\n{pending_text}".rstrip()
             elif not getattr(self.context, "steering", False) and not matched_voice_option:
-                self.context.clear_primary_goal(generation=_turn_write_gen())
-                new_task = True
+                if not (check_voice and voice_clarification(voice_text, weak_audio=weak_audio)):
+                    self.context.clear_primary_goal(generation=_turn_write_gen())
+                    new_task = True
+                else:
+                    self._checkpoint_paused = was_checkpoint_paused
+                    self._takeover_paused = was_takeover_paused
         if new_task or not is_checkpoint_resume_phrase(user_note if text_input else local_transcript):
             pending_click = None
         if not sensitive_intent and self.context.active_primary_goal_text:
@@ -4124,12 +4360,22 @@ class QwenDirectLiveAgent:
         early_confirm_done = False
         pure_audio_confirm_turn = False
         active_native_turn: NativeVoiceTurn | None = native_vad_turn
+
+        async def decline_confirmation() -> None:
+            nonlocal pending_confirm_for_turn, voice_goal
+            # A local shortcut may have prompted while an unrelated older goal was paused.
+            # Only retire the goal that owns this confirmation.
+            if pending_confirm_for_turn and pending_confirm_for_turn.goal_text == self.context.active_primary_goal_text:
+                voice_goal = pending_confirm_for_turn.goal_text
+            pending_confirm_for_turn = None
+            self._checkpoint_paused = False
+            self._takeover_paused = False
+            self._pending_ask_options.clear()
+            await self._emit_reply("已取消该操作。", text_input=text_input)
+
         try:
             if pending_confirm_for_turn is not None:
-                confirm_reply = (user_note if text_input else local_transcript).strip()
-                if not confirm_reply and active_native_turn is not None:
-                    confirm_reply = (active_native_turn.transcript or active_native_turn.transcript_partial).strip()
-                if confirm_reply and _is_confirm_cancel_phrase(confirm_reply):
+                if declining:
                     if active_native_turn is not None and self.native_vad is not None:
                         await self.native_vad.abort_turn(active_native_turn, "confirm_cancelled")
                         active_native_turn = None
@@ -4138,12 +4384,8 @@ class QwenDirectLiveAgent:
                     elif prestreamed_audio and isinstance(self.adapter, QwenRealtimeAdapter):
                         with suppress(Exception):
                             await self.adapter.clear_live_audio()
-                    self._checkpoint_paused = False
-                    self._takeover_paused = False
-                    self._pending_ask_options.clear()
-                    pending_confirm_for_turn = None
-                    await self._emit_reply("已取消该操作。", text_input=text_input)
-                    outcome = "done"
+                    await decline_confirmation()
+                    outcome = "cancelled"
                     early_confirm_done = True
                 elif active_native_turn is not None and active_native_turn.audio_only_confirm:
                     # Native VAD already isolated screen pixels and sent the confirmation prompt;
@@ -4244,7 +4486,7 @@ class QwenDirectLiveAgent:
                                 err=rcpt,
                                 dur_ms=round((time.monotonic() - step_t0_confirm) * 1000),
                             )
-                            await self._emit_reply(_failure_reply_message(rcpt), text_input=text_input)
+                            await self._emit_action_failure(_failure_reply_message(rcpt), text_input=text_input)
                             outcome = "failed"
                             early_confirm_done = True
                         else:
@@ -4307,7 +4549,10 @@ class QwenDirectLiveAgent:
                     break
                 preview_speech = None
                 if self.duplex and pending_pcm:
-                    await self.duplex.prepare_preview()
+                    if reference:
+                        await self.duplex.prepare_preview(context_changed=True)
+                    else:
+                        await self.duplex.prepare_preview()
                     pending_prestreamed = bool(self.duplex.active and self.duplex.active.sent)
                     if index == 0 and self.duplex.active is not None and self.duplex.active.preview is not None:
                         preview_speech = self.duplex.active
@@ -4805,6 +5050,9 @@ class QwenDirectLiveAgent:
                     step_text = (
                         f"{rollover_snapshot}\n{turn_rec.user_text}" if turn_rec.user_text else rollover_snapshot
                     )
+                if reference and native_vad_turn is None and index == 0:
+                    # Reference material belongs on the wire only, never in the user's archived request.
+                    step_text = "\n".join(filter(None, (reference, step_text)))
                 if input_hint:
                     step_text = (step_text or turn_rec.user_text) + "\n" + input_hint
                     input_hint = ""
@@ -4852,7 +5100,9 @@ class QwenDirectLiveAgent:
                 # or question waits for the provider's completion status.
                 # Barge-in audio waits for completion status before dispatching
                 # so a server-cancelled response never executes a stray click.
-                defer_barge_in = interrupted and bool(step_pcm)
+                defer_barge_in = (interrupted and bool(step_pcm)) or (
+                    step_native_turn is not None and not step_native_turn.transcript
+                )
                 terminal_event: StreamActionEvent | None = None
                 last_action: ActionCommand | None = None
                 step_clock_marks: dict[str, float | None] = {"submit": None, "tok": None, "ready": None}
@@ -5077,6 +5327,38 @@ class QwenDirectLiveAgent:
                                 roi_echo_retries = 0
                         else:
                             cmd = ev.command
+                        if check_voice and cmd.verb not in {"ask", "confirm_deny"}:
+                            reason = voice_clarification(
+                                (native_vad_turn.transcript if native_vad_turn else voice_text),
+                                open_target=str(cmd.args["text"]) if cmd.verb == "open" else "",
+                                # Low speech share alone must not block purely informational replies.
+                                weak_audio=weak_audio and cmd.verb != "done",
+                                # "Open <name>" may name a screen item. A successful
+                                # app launch resolves that ambiguity and bounds the action.
+                                other_action=(
+                                    (
+                                        self._opened is not None
+                                        and cmd.verb not in _SPEECH_SAFE_VERBS
+                                        and cmd.verb != "open"
+                                    )
+                                    or cmd.verb in _VFS_VERBS
+                                    or cmd.verb in {"load_history", "note", "ui"}
+                                ),
+                            )
+                            if reason:
+                                control = "asked"
+                                executed.append(f"{cmd.verb}->{reason}")
+                                self._emit_diag_trace(ev="voice_context", turn=self.stats["turns"], intent=reason)
+                                question = {
+                                    "extra_action": "还需要我做什么？",
+                                    "missing_object": "你想操作哪个对象？",
+                                    "weak_audio": "我没听清，可以再说一遍吗？",
+                                    "target_conflict": "请再说一下要打开的应用名，好吗？",
+                                }[reason]
+                                self._voice_question = question
+                                await self._emit_reply(question, text_input=False, kind="question")
+                                replied_this_step = True
+                                return
                         if step_mosaic is not None:
                             mapped_cmd, mosaic_err = remap_dsl_command_from_mosaic(cmd, step_mosaic)
                             if mosaic_err is not None:
@@ -5127,14 +5409,10 @@ class QwenDirectLiveAgent:
                         if cmd.verb == "confirm_allow":
                             if audio_only_confirm_step and pending_confirm_for_turn is not None:
                                 if live_native_tx and _is_confirm_cancel_phrase(live_native_tx):
-                                    pending_confirm_for_turn = None
-                                    self._checkpoint_paused = False
-                                    self._takeover_paused = False
-                                    self._pending_ask_options.clear()
-                                    await self._emit_reply("已取消该操作。", text_input=text_input)
+                                    await decline_confirmation()
                                     replied_this_step = True
                                     executed.append("confirm_allow->cancelled_by_transcript")
-                                    control = "done"
+                                    control = "cancelled"
                                     return
                                 approved_item = pending_confirm_for_turn
                                 pending_confirm_for_turn = None
@@ -5156,14 +5434,10 @@ class QwenDirectLiveAgent:
                             else:
                                 rcpt, control = "ignored", "continue"
                         elif cmd.verb == "confirm_deny":
-                            pending_confirm_for_turn = None
-                            self._checkpoint_paused = False
-                            self._takeover_paused = False
-                            self._pending_ask_options.clear()
-                            await self._emit_reply("已取消该操作。", text_input=text_input)
+                            await decline_confirmation()
                             replied_this_step = True
                             executed.append("confirm_deny->cancelled")
-                            control = "done"
+                            control = "cancelled"
                             return
                         else:
                             was_audio_only_confirm = audio_only_confirm_step and pending_confirm_for_turn is not None
@@ -5559,7 +5833,7 @@ class QwenDirectLiveAgent:
                         elif control == "failed":
                             self._unconfirmed = f"{cmd.verb}->{rcpt}"
                             self.stats["last_error"] = rcpt
-                            await self._emit_reply(_failure_reply_message(rcpt), text_input=text_input)
+                            await self._emit_action_failure(_failure_reply_message(rcpt), text_input=text_input)
                             replied_this_step = True
 
                 try:
@@ -5593,6 +5867,24 @@ class QwenDirectLiveAgent:
                     started = time.monotonic()
                     step_clock_marks["submit"] = started
                     turn_ws = getattr(self.adapter, "_ws", None)
+                    if reference and step_native_turn is not None:
+                        # The first prediction lacked explicitly requested context. Drain it
+                        # without dispatch, then use the ordinary follow-up on the same socket.
+                        async for _ in step_native_turn.iter_deltas(cancel_event=self._cancel_event):
+                            pass
+                        tel = self.adapter.last_telemetry
+                        if (
+                            self._turn_block_reason(turn_authority)
+                            or tel.error
+                            or tel.cancelled
+                            or self.adapter._ws is not turn_ws
+                        ):
+                            break
+                        await self.adapter.discard_native_output(step_native_turn.output_ids)
+                        if self._turn_block_reason(turn_authority) or self.adapter._ws is not turn_ws:
+                            break
+                        stream_kwargs.update(audio_pcm=None, prestreamed_audio=False, user_text=reference)
+                        step_native_turn = None
                     stream = (
                         step_native_turn.iter_deltas(cancel_event=self._cancel_event)
                         if step_native_turn is not None
@@ -6021,6 +6313,8 @@ class QwenDirectLiveAgent:
                     if ((step_crop_active or step_mosaic is not None) and step_remapped_lines)
                     else raw_text
                 )
+                if check_voice and self._voice_question:
+                    archived_reply = self._voice_question
                 self.context.queue_turn(turn_rec, archived_reply, last_receipt, generation=_turn_write_gen())
                 if self.flywheel is not None:
                     self.flywheel.record_event(
@@ -6613,6 +6907,8 @@ class QwenDirectLiveAgent:
     def _can_native_roi(self) -> bool:
         return (
             "frame.inspect.region" in getattr(self.s, "capabilities", ())
+            and not self.s.legacy_roi_outstanding
+            and self.s.inspect_serial < 0xFFFFFFFF
             and getattr(self.s, "display_inbox", None) is None
             and getattr(self.s, "frame_guard", None) is None
         )
@@ -6655,21 +6951,21 @@ class QwenDirectLiveAgent:
         try:
             min_seq = max(prev_frame.seq, self.s.ring.seq, self.s.roi_ring.seq)
             req_sent_at = self.s.clock.now()
-            rx, ry, rw, rh = region_norm
-
-            def _roi_region_plausible(crop: list[Any]) -> bool:
-                if self._stale_roi_timeouts <= 0:
-                    return True
-                cx, cy, cw, ch = float(crop[0]), float(crop[1]), float(crop[2]), float(crop[3])
-                tol = 100.0
-                return (
-                    (rx - tol) <= (cx + cw)
-                    and cx <= (rx + rw + tol)
-                    and (ry - tol) <= (cy + ch)
-                    and cy <= (ry + rh + tol)
-                )
-
-            await self.s.emit("frame.request", max_edge=INSPECT_CAPTURE_MAX_EDGE, region=list(region_norm))
+            generation = self.s._frame_generation
+            inspect_id = None
+            if "frame.inspect.id" in self.s.capabilities:
+                self.s.inspect_serial += 1
+                inspect_id = self.s.inspect_serial
+            else:
+                # An interrupted untagged capture could arrive during any later turn,
+                # even for exactly the same rectangle. Only a reply clears this fence.
+                self.s.legacy_roi_outstanding = True
+            await self.s.emit(
+                "frame.request",
+                max_edge=INSPECT_CAPTURE_MAX_EDGE,
+                region=list(region_norm),
+                **({"inspect_id": inspect_id} if inspect_id is not None else {}),
+            )
             wait_task = asyncio.create_task(
                 self.s.roi_ring.wait_for(
                     lambda f: (
@@ -6678,7 +6974,7 @@ class QwenDirectLiveAgent:
                         and f.meta.get("meta_received") is True
                         and isinstance(f.meta.get("crop_region"), list)
                         and len(f.meta["crop_region"]) == 4
-                        and _roi_region_plausible(f.meta["crop_region"])
+                        and f.meta.get("inspect_id") == inspect_id
                     ),
                     INSPECT_FRAME_WAIT_S,
                 )
@@ -6702,12 +6998,12 @@ class QwenDirectLiveAgent:
                 return None, prev_frame
             roi_frame = wait_task.result()
             if roi_frame is None:
-                self._stale_roi_timeouts += 1
                 self._last_hires_status = "timeout"
                 self.stats["hires_miss"] += 1
                 return None, prev_frame
-            self._stale_roi_timeouts = 0
-            if self.s.frame_hold(roi_frame) is not None:
+            if inspect_id is None:
+                self.s.legacy_roi_outstanding = False
+            if self.s._frame_generation != generation or self.s.frame_hold(roi_frame) is not None:
                 self._last_hires_status = "blocked"
                 self.stats["hires_miss"] += 1
                 return None, prev_frame

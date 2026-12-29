@@ -735,6 +735,7 @@ fn frame_inspect_region_advertises_capability_emits_crop_region_and_preserves_fu
     let caps = created["data"]["capabilities"].as_array().unwrap();
     assert!(caps.iter().any(|v| v == "frame.inspect"));
     assert!(caps.iter().any(|v| v == "frame.inspect.region"));
+    assert!(caps.iter().any(|v| v == "frame.inspect.id"));
 
     // Baseline full-surface frame (seq 1).
     assert!(c.capture_once().unwrap());
@@ -749,6 +750,7 @@ fn frame_inspect_region_advertises_capability_emits_crop_region_and_preserves_fu
     }
     assert_eq!(metas.len(), 1);
     assert!(metas[0].get("crop_region").is_none());
+    assert!(metas[0].get("inspect_id").is_none());
 
     // Invalid region is ignored cleanly.
     peer.send_text(
@@ -765,6 +767,13 @@ fn frame_inspect_region_advertises_capability_emits_crop_region_and_preserves_fu
     let _ = c.pump(Duration::ZERO).unwrap();
     assert!(!c.has_pending_inspect());
 
+    // Superseding a queued crop must replace its ID too, even for the same region.
+    c.handle(&BrainEvent::FrameRequest(FrameRequest {
+        max_edge: 1280,
+        region: Some([120, 380, 330, 326]),
+        inspect_id: std::num::NonZeroU32::new(20),
+    }))
+    .unwrap();
     // Valid region request flows through take_pending_inspect -> capture_inspect and emits crop_region.
     peer.send_text(
         json!({
@@ -772,7 +781,7 @@ fn frame_inspect_region_advertises_capability_emits_crop_region_and_preserves_fu
             "id": "r_roi",
             "session": "s1",
             "ts": 0.3,
-            "data": {"max_edge": 1280, "region": [120, 380, 330, 326]}
+            "data": {"max_edge": 1280, "region": [120, 380, 330, 326], "inspect_id": 21}
         })
         .to_string(),
     )
@@ -792,6 +801,7 @@ fn frame_inspect_region_advertises_capability_emits_crop_region_and_preserves_fu
         }
     }
     assert_eq!(metas.len(), 2);
+    assert_eq!(metas[1]["inspect_id"], 21);
     assert_eq!(metas[1]["width"], 992);
     assert_eq!(metas[1]["height"], 640);
     assert_eq!(metas[1]["crop_region"], json!([120.0, 380.0, 330.0, 326.0]));
@@ -807,7 +817,7 @@ fn frame_inspect_region_advertises_capability_emits_crop_region_and_preserves_fu
             "id": "r_roi2",
             "session": "s1",
             "ts": 0.4,
-            "data": {"max_edge": 1280, "region": [200, 200, 400, 400]}
+            "data": {"max_edge": 1280, "region": [200, 200, 400, 400], "inspect_id": 22}
         })
         .to_string(),
     )
@@ -830,15 +840,33 @@ fn frame_inspect_region_advertises_capability_emits_crop_region_and_preserves_fu
     assert!(c.capture_inspect(full_edge).unwrap());
     assert!(!c.last_inspect_was_roi());
     assert_eq!(*regions.borrow(), vec![None, Some([120, 380, 330, 326]), None]);
+    while let Some(inc) = peer.recv(Duration::ZERO).unwrap() {
+        if let Incoming::Text(t) = inc {
+            let v: Value = serde_json::from_str(&t).unwrap();
+            if v["type"] == ev::FRAME_META {
+                metas.push(v["data"].clone());
+            }
+        }
+    }
+    assert_eq!(metas.len(), 3);
+    assert!(metas[2].get("inspect_id").is_none());
 }
 
 #[test]
 fn ending_a_live_turn_clears_queued_and_taken_inspect_regions() {
     let roi = [120, 380, 330, 326];
-    let request =
-        BrainEvent::parse(r#"{"type":"frame.request","data":{"max_edge":2048,"region":[120,380,330,326]}}"#).unwrap();
     let cancel = BrainEvent::parse(r#"{"type":"live.activity","data":{"cancel_actions":true}}"#).unwrap();
-    for via_stop in [false, true] {
+    for (via_stop, id) in [(false, None), (true, None), (false, Some(21)), (true, Some(22))] {
+        let mut data = json!({"max_edge":2048, "region":roi});
+        if let Some(id) = id {
+            data["inspect_id"] = json!(id);
+        }
+        let request = BrainEvent::parse(&json!({"type":"frame.request", "data":data}).to_string()).unwrap();
+        let BrainEvent::FrameRequest(expected) = &request else {
+            panic!("expected a region request");
+        };
+        assert_eq!(expected.region, Some(roi));
+        assert_eq!(expected.inspect_id.map(|tag| tag.get()), id);
         let (mut c, _peer, _, _) = fixture();
         c.b.capture = Box::new(InspectRegionCap {
             regions: Default::default(),
@@ -848,11 +876,11 @@ fn ending_a_live_turn_clears_queued_and_taken_inspect_regions() {
             .unwrap();
         c.handle(&request).unwrap();
         c.stop_live(true).unwrap();
-        assert_eq!(c.pending_inspect_region, Some(roi));
+        assert_eq!(c.pending_inspect.as_ref(), Some(expected));
         assert_eq!(c.take_pending_inspect(), Some(2048));
-        assert_eq!(c.active_inspect_region, Some(roi));
+        assert_eq!(c.active_inspect.as_ref(), Some(expected));
         c.handle(&request).unwrap();
-        assert_eq!(c.pending_inspect_region, Some(roi));
+        assert_eq!(c.pending_inspect.as_ref(), Some(expected));
 
         if via_stop {
             c.stop_live(false).unwrap();
@@ -860,8 +888,8 @@ fn ending_a_live_turn_clears_queued_and_taken_inspect_regions() {
             c.handle(&cancel).unwrap();
         }
         assert!(!c.has_pending_inspect());
-        assert_eq!(c.pending_inspect_region, None);
-        assert_eq!(c.active_inspect_region, None);
+        assert!(c.pending_inspect.is_none());
+        assert!(c.active_inspect.is_none());
     }
 }
 
