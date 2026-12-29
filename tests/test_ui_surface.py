@@ -18,7 +18,7 @@ from freefall.live.fake import FakeLiveBackend
 from freefall.live.resolve import Resolver
 from freefall.live.seed_agent import SeedRealtimeAgent
 from freefall.server.session import Session
-from freefall.skydive.dsl import parse_dsl_line
+from freefall.stardive.dsl import parse_dsl_line
 from freefall.ui_surface import (
     CAP_UI_PINNED,
     CAP_UI_SURFACE,
@@ -114,7 +114,7 @@ def test_invalid_components_are_rejected(bad_components):
         validate_surface_payload(payload, capabilities={CAP_UI_SURFACE, CAP_UI_PINNED})
 
 
-def test_skydive_dsl_parses_ui_verb():
+def test_stardive_dsl_parses_ui_verb():
     cmd = parse_dsl_line('ui {"preset":"countdown","duration_s":10,"label":"泡茶"}')
     assert cmd is not None
     assert cmd.verb == "ui"
@@ -196,10 +196,10 @@ def test_escape_keeps_pinned_surface_but_invalidates_on_finish_and_clears_epheme
     async def run():
         ws = FakeWS()
         s = Session(Config(provider="fake:demo", decider="fake", stt="fake:ok"), ws)
-        started_prompts: list[str] = []
+        started_prompts: list[tuple[str, dict[str, Any]]] = []
 
         async def fake_start(text: str, **kwargs):
-            started_prompts.append(text)
+            started_prompts.append((text, kwargs))
             return {"task_id": 1}
 
         s.start = fake_start  # type: ignore[method-assign]
@@ -276,12 +276,13 @@ def test_escape_keeps_pinned_surface_but_invalidates_on_finish_and_clears_epheme
             "id": "evt_act2",
             "session": s.id,
             "ts": 3.0,
-            "data": {"surface_id": "card_2", "action": "confirm_go", "context": {"choice": "微信"}},
+            "data": {"surface_id": "card_2", "action": "confirm_go", "epoch": 1, "context": {"choice": "微信"}},
         }
         await s.receive(json.dumps(valid_action))
         assert len(started_prompts) == 1
-        assert "card_2:confirm_go" in started_prompts[0]
-        assert "微信" in started_prompts[0]
+        assert "card_2:confirm_go" in started_prompts[0][0]
+        assert "微信" in started_prompts[0][0]
+        assert started_prompts[0][1].get("user") is False
         assert "card_2" not in s.active_surfaces
         await s.close()
 
@@ -387,10 +388,10 @@ def test_phase2_presets_validate_and_choice_list_action_routes():
     async def run():
         ws = FakeWS()
         s = Session(Config(provider="fake:demo", decider="fake", stt="fake:ok"), ws)
-        prompts: list[str] = []
+        prompts: list[tuple[str, dict[str, Any]]] = []
 
         async def fake_start(text: str, **kwargs):
-            prompts.append(text)
+            prompts.append((text, kwargs))
             return {"task_id": 1}
 
         s.start = fake_start  # type: ignore[method-assign]
@@ -417,14 +418,16 @@ def test_phase2_presets_validate_and_choice_list_action_routes():
                     "data": {
                         "surface_id": "pick_1",
                         "action": "pick_contact",
+                        "epoch": 0,
                         "context": {"id": "c1", "index": 1, "title": "张明"},
                     },
                 }
             )
         )
         assert len(prompts) == 1
-        assert "pick_1:pick_contact" in prompts[0]
-        assert "张明" in prompts[0]
+        assert "pick_1:pick_contact" in prompts[0][0]
+        assert "张明" in prompts[0][0]
+        assert prompts[0][1].get("user") is False
         assert "pick_1" not in s.active_surfaces
         await s.close()
 
