@@ -1205,6 +1205,9 @@ def test_qwen_direct_native_roi_closed_loop_4arg_box_auto_focus_and_fallback(cap
 def test_roi_step_suppresses_conflicting_fullscreen_hints_and_global_review(monkeypatch):
     """ROI steps must never inject conflicting '切换到全屏高清大图' or global-coord review hints."""
 
+    full_jpg = _jpeg_bytes(_noisy_rgb(1024, 640, seed=13, scale=2), quality=85)
+    crop_jpg = _jpeg_bytes(_noisy_rgb(992, 640, seed=61, scale=2), quality=90, subsampling=0)
+
     class _NoChangeNativeWS:
         def __init__(self, holder: list[Session | None]):
             self._holder = holder
@@ -1219,8 +1222,8 @@ def test_roi_step_suppresses_conflicting_fullscreen_hints_and_global_review(monk
                 loop = asyncio.get_running_loop()
                 seq = max(s.ring.seq, s.roi_ring.seq) + 1
                 ts = s.clock.now() + 0.01
-                w, h = 992, 640
-                img = _jpeg_bytes(_noisy_rgb(w, h, seed=61, scale=2), quality=90, subsampling=0)
+                cropped = "region" in msg["data"]
+                w, h, img = (992, 640, crop_jpg) if cropped else (1024, 640, full_jpg)
                 meta_data = {
                     "seq": seq,
                     "width": w,
@@ -1228,8 +1231,9 @@ def test_roi_step_suppresses_conflicting_fullscreen_hints_and_global_review(monk
                     "display": 1,
                     "scale": 2,
                     "captured": ts,
-                    "crop_region": [500.0, 400.0, 332.0, 332.0],
                 }
+                if cropped:
+                    meta_data["crop_region"] = [500.0, 400.0, 332.0, 332.0]
                 loop.call_soon(s.media, HEADER.pack(1, ts, seq) + img)
                 meta = json.dumps(
                     {"type": "media.frame.meta", "id": f"m_{seq}", "session": s.id, "ts": ts, "data": meta_data}
@@ -1272,8 +1276,7 @@ def test_roi_step_suppresses_conflicting_fullscreen_hints_and_global_review(monk
         )
         s.live = agent
         await agent.start()
-        init_jpg = _jpeg_bytes(_noisy_rgb(1024, 640, seed=13, scale=2), quality=85)
-        s.media(HEADER.pack(1, 0.1, 1) + init_jpg)
+        s.media(HEADER.pack(1, 0.1, 1) + full_jpg)
         await s.receive(
             json.dumps(
                 {
@@ -1296,6 +1299,8 @@ def test_roi_step_suppresses_conflicting_fullscreen_hints_and_global_review(monk
     assert "在整屏坐标" not in ad.texts[1]
     assert "全屏高清图" not in ad.texts[1]
     assert "局部高清聚焦" in ad.texts[1]
+    # Step 3 must consume the requested full frame, not fall back to the first one after a timeout.
+    assert ad.frames[2].seq == 3 and ad.frames[2].crop_region is None
     # Step 4 (auto-focus ROI while click_zones has hits==3 & zone.prompted==False) must strip global-coord review lines.
     assert ad.frames[3].crop_region is not None
     assert "在整屏坐标" not in ad.texts[3]
