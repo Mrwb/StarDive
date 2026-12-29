@@ -2654,21 +2654,33 @@ mod tests {
         let mut keys = BTreeMap::new();
         keys.insert("ARK_API_KEY".into(), "saved-user-ark-key".into());
 
-        // Official build MUST strip third-party keys and custom base URLs even if passed.
+        // Official build MUST strip third-party keys and custom base URLs even if passed,
+        // while retaining safe non-secret budget controls like FREEFALL_LIVE_MAX_TOKENS.
         let mut fp_official = BrainFingerprint::new("ark:coze-2-2-turbo-261215", false);
         fp_official.base_url = Some("https://custom.example/v1".into());
+        fp_official
+            .extra_env
+            .insert("FREEFALL_LIVE_MAX_TOKENS".into(), "1000000".into());
         let env_off = build_child_env(&inherited, &paths, &fp_official, &t1, &keys, true);
         assert_eq!(env_off.get("STARDIVE_EDITION").map(String::as_str), Some("official"));
         assert_eq!(env_off.get(EXIT_WITH_APP_ENV).map(String::as_str), Some("1"));
         assert_eq!(env_off.get(OWNER_TOKEN_ENV).map(String::as_str), Some(t1.as_str()));
+        assert_eq!(
+            env_off.get("FREEFALL_LIVE_MAX_TOKENS").map(String::as_str),
+            Some("1000000")
+        );
         assert!(!env_off.contains_key("ARK_API_KEY"));
         assert!(!env_off.contains_key("FREEFALL_ARK_BASE_URL"));
         assert!(!env_off.contains_key("FREEFALL_APP_BASE_URLS"));
         assert!(!env_off.contains_key("PYTHONPATH"));
 
-        // Open-source build injects explicit key & custom base URL, never inherited shell leaks.
+        // Open-source build injects explicit key, custom base URL, and token budget, never inherited shell leaks.
         let env_oss = build_child_env(&inherited, &paths, &fp_official, &t2, &keys, false);
         assert!(!env_oss.contains_key("STARDIVE_EDITION"));
+        assert_eq!(
+            env_oss.get("FREEFALL_LIVE_MAX_TOKENS").map(String::as_str),
+            Some("1000000")
+        );
         assert_eq!(
             env_oss.get("ARK_API_KEY").map(String::as_str),
             Some("saved-user-ark-key")

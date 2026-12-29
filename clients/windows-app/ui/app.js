@@ -18,8 +18,19 @@ function normalizeIdlePauseMinutes(value){
   const n=Number(value);
   return IDLE_PAUSE_OPTIONS.includes(n)?n:DEFAULT_IDLE_PAUSE_MINUTES;
 }
+const DEFAULT_TASK_TOKEN_LIMIT=0;
+const TASK_TOKEN_LIMIT_OPTIONS=[0,1000000,2000000,5000000];
+const TASK_TOKEN_LIMIT_BUSY_KEY="task-token-limit-busy";
+function normalizeTaskTokenLimit(value){
+  const n=Number(value);
+  return Number.isInteger(n)&&TASK_TOKEN_LIMIT_OPTIONS.includes(n)?n:DEFAULT_TASK_TOKEN_LIMIT;
+}
+function showsTaskTokenLimitSetting(p){
+  return official||p?.provider==="raixis";
+}
 const DEFAULT_VOICE_SHORTCUT="LeftShift+Z";
 const DEFAULT_TASK_SHORTCUT="LeftShift+X";
+const RAIXIS_AUTH_STATE_KEY="raixis-auth-state";
 const SHORTCUT_KEY_NAMES={
   Space:"Space",Enter:"Enter",Tab:"Tab",Backspace:"Backspace",Delete:"Delete",
   Home:"Home",End:"End",PageUp:"PageUp",PageDown:"PageDown",
@@ -155,7 +166,7 @@ let official=true;
 const voiceSectionTitle=()=>official?"账号与语音":"模型与语音";
 const prefKey=()=>official?"prefs":"prefs-oss";
 const defaults = {mode:"drive",scope:"screen",target:"pointer",label:"开始共享时鼠标所在屏幕",
-  confirmRisky:true,confirmTimeout:3,pace:1,tolerance:"standard",pointer:true,drawingOn:true,read:false,speaker:"off",speech:"raixis-live",provider:"raixis",providerModels:{},providerBaseUrls:{},uiLanguage:"system",dailyUpdates:false,overlayVisible:false,voiceShortcut:DEFAULT_VOICE_SHORTCUT,taskShortcut:DEFAULT_TASK_SHORTCUT,idlePauseMinutes:DEFAULT_IDLE_PAUSE_MINUTES};
+  confirmRisky:true,confirmTimeout:3,pace:1,tolerance:"standard",pointer:true,drawingOn:true,read:false,speaker:"off",speech:"raixis-live",provider:"raixis",providerModels:{},providerBaseUrls:{},uiLanguage:"system",dailyUpdates:false,overlayVisible:false,voiceShortcut:DEFAULT_VOICE_SHORTCUT,taskShortcut:DEFAULT_TASK_SHORTCUT,idlePauseMinutes:DEFAULT_IDLE_PAUSE_MINUTES,taskTokenLimit:DEFAULT_TASK_TOKEN_LIMIT};
 function storedPrefs(raw){
   try{
     const value=JSON.parse((raw===undefined?localStorage.getItem(prefKey()):raw)||"{}");
@@ -185,6 +196,7 @@ function prefs(raw) {
     p.taskShortcut=p.voiceShortcut===DEFAULT_TASK_SHORTCUT?"":DEFAULT_TASK_SHORTCUT;
   }
   p.idlePauseMinutes=normalizeIdlePauseMinutes(p.idlePauseMinutes);
+  p.taskTokenLimit=normalizeTaskTokenLimit(p.taskTokenLimit);
   p.confirmTimeout=Number.isInteger(p.confirmTimeout)?Math.max(1,Math.min(10,p.confirmTimeout)):defaults.confirmTimeout;
   if(!["system","zh-Hans","en"].includes(p.uiLanguage))p.uiLanguage="system";
   p.voiceName=typeof p.voiceName==="string"?p.voiceName:"";
@@ -1321,6 +1333,14 @@ function settings(){
     $("hint").textContent={
       drive:"使用真实键鼠，按回车直接执行。移动鼠标即可接管。",
       background:"在所选屏幕内后台操作，鼠标留给你。"}[p.mode];
+    if($("taskTokenLimitSection")){
+      const showLimit=showsTaskTokenLimitSetting(p);
+      $("taskTokenLimitSection").hidden=!showLimit;
+      if($("taskTokenLimit")){
+        $("taskTokenLimit").value=String(p.taskTokenLimit);
+        $("taskTokenLimit").disabled=!showLimit||localStorage.getItem(TASK_TOKEN_LIMIT_BUSY_KEY)==="1";
+      }
+    }
     [...$("uiLanguage").children].forEach(b=>b.classList.toggle("active",b.dataset.lang===p.uiLanguage));
     $("confirmRisky").checked=p.confirmRisky;
     $("countdownValue").textContent=p.confirmTimeout+" 秒";
@@ -1373,6 +1393,21 @@ function settings(){
   if($("idlePause")){
     $("idlePause").onchange=()=>{
       p.idlePauseMinutes=normalizeIdlePauseMinutes(Number($("idlePause").value));
+      save(p);render();
+    };
+  }
+  if($("taskTokenLimit")){
+    $("taskTokenLimit").onchange=()=>{
+      if(!showsTaskTokenLimitSetting(p)||localStorage.getItem(TASK_TOKEN_LIMIT_BUSY_KEY)==="1"){
+        $("taskTokenLimit").value=String(p.taskTokenLimit);
+        return;
+      }
+      const next=normalizeTaskTokenLimit(Number($("taskTokenLimit").value));
+      if(next===p.taskTokenLimit){
+        $("taskTokenLimit").value=String(p.taskTokenLimit);
+        return;
+      }
+      p.taskTokenLimit=next;
       save(p);render();
     };
   }
@@ -1887,7 +1922,8 @@ function settings(){
     if(!$("memoryOn").closest("section").hidden)memoryAction("read");
   });
   const buttons=official?["login","whoami","logout","recharge"].map($):[];
-  let accountBusy=false,lowCredits=false;
+  let accountBusy=false,accountOp=null,accountToken=0,lowCredits=false;
+  try{if(localStorage.getItem(RAIXIS_AUTH_STATE_KEY)==="signing_in")localStorage.removeItem(RAIXIS_AUTH_STATE_KEY);}catch{}
   const balanceRefresh=$("balanceRefresh"),balanceError=$("balanceError");
   async function recharge(){
     if(!official)return;
@@ -1901,8 +1937,23 @@ function settings(){
     }
   }
   async function accountAction(op){
-    if(!official||accountBusy)return;
+    if(!official){
+      if(op==="login"){
+        try{if(localStorage.getItem(RAIXIS_AUTH_STATE_KEY)==="signing_in")localStorage.removeItem(RAIXIS_AUTH_STATE_KEY);}catch{}
+      }
+      return;
+    }
+    if(accountBusy){
+      if(!(op==="login"&&accountOp==="whoami")){
+        if(op==="login"&&accountOp!=="login"){
+          try{if(localStorage.getItem(RAIXIS_AUTH_STATE_KEY)==="signing_in")localStorage.removeItem(RAIXIS_AUTH_STATE_KEY);}catch{}
+        }
+        return;
+      }
+    }
+    const myToken=++accountToken;
     accountBusy=true;
+    accountOp=op;
     balanceRefresh.disabled=true;
     balanceRefresh.textContent="刷新中…";
     balanceError.hidden=true;
@@ -1911,9 +1962,15 @@ function settings(){
     $("cancelLogin").hidden=op!=="login";
     buttons.forEach(x=>x.disabled=true);
     $("accountNote").textContent=op==="whoami"?"正在同步账号…":op==="login"?"请在浏览器中完成登录授权…":"正在退出…";
+    if(op==="login"){try{localStorage.setItem(RAIXIS_AUTH_STATE_KEY,"signing_in");}catch{}}
     try{
       const a=await request(op);
+      if(myToken!==accountToken)return;
       signedIn=a.signed===true;
+      try{
+        if(signedIn)localStorage.setItem(RAIXIS_AUTH_STATE_KEY,"signed_in");
+        else localStorage.removeItem(RAIXIS_AUTH_STATE_KEY);
+      }catch{}
       lowCredits=signedIn&&(a.debt>0||a.credits<=0);
       balanceRefresh.hidden=!official||!lowCredits;
       $("accountDescription").hidden=signedIn;
@@ -1992,6 +2049,7 @@ function settings(){
       }
       render();
     }catch(e){
+      if(myToken!==accountToken)return;
       if(op==="whoami"&&lowCredits){
         // Keep the last known balance until the server confirms recovery or sign-out.
         balanceError.textContent="刷新失败，显示上次余额。请检查网络后重试。";
@@ -2007,20 +2065,29 @@ function settings(){
         $("login").hidden=false;
         $("logout").hidden=true;
       }
+      if(op==="login"){
+        try{
+          if(/已取消登录/.test(String(e||"")))localStorage.removeItem(RAIXIS_AUTH_STATE_KEY);
+          else localStorage.setItem(RAIXIS_AUTH_STATE_KEY,"signin_failed");
+        }catch{}
+      }
       $("accountNote").textContent=String(e);
     }finally{
-      accountBusy=false;
-      balanceRefresh.disabled=false;
-      balanceRefresh.textContent="刷新余额";
-      $("accountBannerAction").disabled=false;
-      $("cancelLogin").hidden=true;
-      buttons.forEach(x=>x.disabled=false);
-      if(op==="login"&&signedIn)loginPending=true;
-      if(!signedIn)loginPending=false;
-      updateFeedbackUiVisibility?.();
-      syncSetup();
-      checkVoiceGuide();
-      globalThis.StarDiveI18n?.applyDocument?.(document,p.uiLanguage);
+      if(myToken===accountToken){
+        accountBusy=false;
+        accountOp=null;
+        balanceRefresh.disabled=false;
+        balanceRefresh.textContent="刷新余额";
+        $("accountBannerAction").disabled=false;
+        $("cancelLogin").hidden=true;
+        buttons.forEach(x=>x.disabled=false);
+        if(op==="login"&&signedIn)loginPending=true;
+        if(!signedIn)loginPending=false;
+        updateFeedbackUiVisibility?.();
+        syncSetup();
+        checkVoiceGuide();
+        globalThis.StarDiveI18n?.applyDocument?.(document,p.uiLanguage);
+      }
     }
   }
   if(official){
@@ -2903,9 +2970,13 @@ function settings(){
   listen("refresh-account",()=>{closeQuickGuide();page(2);accountAction("whoami");});
   listen("open-guide",openQuickGuide);
   addEventListener("storage",e=>{
+    if(e.key===TASK_TOKEN_LIMIT_BUSY_KEY){render();return;}
     if(e.key!==prefKey())return;
-    const {mode}=prefs();
-    if(p.mode!==mode){p.mode=mode;render();}
+    const {mode,taskTokenLimit}=prefs();
+    let changed=false;
+    if(p.mode!==mode){p.mode=mode;changed=true;}
+    if(p.taskTokenLimit!==taskTokenLimit){p.taskTokenLimit=taskTokenLimit;changed=true;}
+    if(changed)render();
   });
   function setServiceBadge(text,tone){
     const el=$("service");
@@ -3039,6 +3110,24 @@ function island(){
   // and returns the ID of an actually displayed option, never a new command.
   let cornerEnabled=false,cornerChecked=false,pendingCornerCard=undefined,islandSurfaceStore=null;
   let corner=null,underApproval=null,choiceHandler=null,lastFailedTask="";
+  let raixisProblemState=(()=>{
+    try{
+      const v=localStorage.getItem(RAIXIS_AUTH_STATE_KEY);
+      return v==="signing_in"||v==="signin_failed"?v:undefined;
+    }catch{return undefined;}
+  })();
+  function syncSigninProblemState(rawState){
+    if(rawState==="signed_in"){
+      raixisProblemState=undefined;
+      if(corner?.kind==="problem"&&corner.problemKind==="raixis_signin")dismissOutput();
+      return;
+    }
+    const next=rawState==="signing_in"||rawState==="signin_failed"?rawState:undefined;
+    raixisProblemState=next;
+    if(corner?.kind==="problem"&&corner.problemKind==="raixis_signin"&&corner.problemState!==next){
+      present({...corner,problemState:next,seq:(corner.seq||0)+1});
+    }
+  }
   let pausedByIdleSilence=false,listeningPaused=false,liveConfirmationNote=false;
   let answerRevision=0,lastOutput=null,dismissedOutput=null;
   const bumpAnswerRevision=()=>++answerRevision;
@@ -3112,11 +3201,13 @@ function island(){
       pendingCornerCard=next;
       corner=next;
       view?.render();
+      syncTaskTokenLimitBusy();
       return;
     }
     if(!cornerEnabled)return;
     corner=next;
     view?.render();
+    syncTaskTokenLimitBusy();
     Promise.resolve(invoke("answer_publish",{card:next})).catch(()=>{
       if(corner!==next||!next)return;
       if(attempt<1){
@@ -3145,18 +3236,19 @@ function island(){
     if(!stripped.text)return false;
     const options=kind==="reply"?stripped.options:[];
     question=question||options.length>0;
+    const problemKind=kind==="problem"?classifyProblem(stripped.text):undefined;
+    const problemState=problemKind==="raixis_signin"?raixisProblemState:undefined;
     if(dismissedOutput&&dismissedOutput.revision===revision&&dismissedOutput.kind===kind&&dismissedOutput.text===stripped.text)return true;
     const same=corner&&lastOutput?.revision===revision&&lastOutput.text===stripped.text&&lastOutput.kind===kind;
-    if(same&&corner.question===question&&corner.note===note&&(corner.options||[]).join("\n")===options.join("\n"))return true;
+    if(same&&corner.question===question&&corner.note===note&&corner.problemState===problemState&&(corner.options||[]).join("\n")===options.join("\n"))return true;
     // Streaming reply on the same revision keeps stable card id + monotonic seq so CornerAnswer
     // updates text in-place without destroying scroll position or text selection.
     const sameStream=Boolean(corner&&kind==="reply"&&corner.kind==="reply"&&lastOutput?.revision===revision);
     dismissedOutput=null;
     lastOutput={revision,text:stripped.text,kind};
-    const problemKind=kind==="problem"?classifyProblem(stripped.text):undefined;
     const cardId=sameStream?corner.id:crypto.randomUUID();
     const seq=sameStream?(corner.seq||0)+1:1;
-    present({kind,text:stripped.text,question,options,note,problemKind,id:cardId,seq});
+    present({kind,text:stripped.text,question,options,note,problemKind,problemState,id:cardId,seq});
     if(!editing){
       if(live?.connected)view?.render();
       else ready();
@@ -3198,9 +3290,24 @@ function island(){
     if(m.action==="settings"&&corner.kind==="problem")panel(/权限|共享范围|录屏/.test(corner.text)?"privacy-settings":"settings");
     if(m.action==="privacy-settings"&&corner.kind==="problem"){dismissOutput();panel("privacy-settings");}
     if(m.action==="account-settings"&&corner.kind==="problem"){dismissOutput();panel("account-settings");}
-    if(m.action==="login"&&corner.kind==="problem"){dismissOutput();panel("login-account");}
-    if(m.action==="cancel-login"&&corner.kind==="problem"){dismissOutput();panel("cancel-login");}
-    if(m.action==="refresh-account"&&corner.kind==="problem"){dismissOutput();panel("refresh-account");}
+    if(m.action==="login"&&corner.kind==="problem"){
+      if(corner.problemKind==="raixis_signin"){
+        try{localStorage.setItem(RAIXIS_AUTH_STATE_KEY,"signing_in");}catch{}
+        syncSigninProblemState("signing_in");
+      }else dismissOutput();
+      panel("login-account");
+    }
+    if(m.action==="cancel-login"&&corner.kind==="problem"){
+      if(corner.problemKind==="raixis_signin"){
+        try{localStorage.removeItem(RAIXIS_AUTH_STATE_KEY);}catch{}
+        syncSigninProblemState(undefined);
+      }else dismissOutput();
+      panel("cancel-login");
+    }
+    if(m.action==="refresh-account"&&corner.kind==="problem"){
+      if(corner.problemKind!=="raixis_signin")dismissOutput();
+      panel("refresh-account");
+    }
     if(m.action==="reconnect"&&corner.kind==="problem"){
       dismissOutput();
       const cur=prefs();
@@ -3232,7 +3339,10 @@ function island(){
       declineActiveConfirm(activeConfirmId);
     }
   },true);
-  addEventListener("pagehide",()=>{if(corner)present(null);});
+  addEventListener("pagehide",()=>{
+    try{localStorage.setItem(TASK_TOKEN_LIMIT_BUSY_KEY,"0");}catch{}
+    if(corner)present(null);
+  });
   const say=(title,note,stage="",question=false)=>{
     if(activeConfirmId)return; // Keep task progress from replacing the confirmation heading.
     if(stage==="answer_visible"&&showOutput("reply",note,question))return;
@@ -3359,6 +3469,7 @@ function island(){
       underApproval=null;
     }
     view?.render();
+    syncTaskTokenLimitBusy();
     if(islandSurfaceStore?.ephemeral&&surfaceSlot?.hidden)renderIslandSurface();
   }
   function showConfirm(m){
@@ -3383,6 +3494,7 @@ function island(){
     const question=/[?？]$/.test(summary)?summary:(en?trimmedBase+". Should I continue?":trimmedBase+"。确定要继续吗？");
     activeConfirmId=id;
     view?.render();
+    syncTaskTokenLimitBusy();
     if(cornerEnabled||!cornerChecked){
       underApproval=corner?.question?null:corner;
       present({kind:"approval",text:question,id:crypto.randomUUID()});
@@ -3718,6 +3830,7 @@ function island(){
       $("mic").classList.remove("listening");
       if(!submitted||finished){live=null;state(false);}
       else{$("mic").disabled=true;}
+      syncTaskTokenLimitBusy();
     }
     function finishGatewayTurn(turnState){
       if(live.problem){reply="";return;}
@@ -3748,6 +3861,7 @@ function island(){
     }
     function receive({payload:m}){
       if(!current()||m.stream!==id)return;
+      try{
       if(m.kind==="route"){
         gateway=m.hosted!==true;
         live.gateway=gateway;
@@ -3902,6 +4016,9 @@ function island(){
         s.onended=()=>{sources.delete(s);s.disconnect();};
         cursor=Math.max(cursor,ctx.currentTime+.025);s.start(cursor);cursor+=buffer.duration;
       }
+      }finally{
+        syncTaskTokenLimitBusy();
+      }
     }
     live=call;state(true);panel("clear");stopSpeech();
     voiceSignal("loading");view?.status("正在连接，麦克风未开","","waking");
@@ -3980,11 +4097,39 @@ function island(){
       .catch(()=>{});
     if(open)input.focus();
   }
+  let lastTaskTokenLimitBusy=null, pendingTaskTokenLimitRestart=false;
+  function isTaskTokenLimitBusy(){
+    return Boolean(
+      recording
+      || activeConfirmId
+      || corner?.question
+      || live?.working
+      || live?.planning
+      || live?.hearing
+      || (live&&!live.connected&&!live.closing)
+      || (busy&&!live&&!cancellingTask)
+    );
+  }
+  function syncTaskTokenLimitBusy(){
+    const busyNow=isTaskTokenLimitBusy();
+    const next=busyNow?"1":"0";
+    if(lastTaskTokenLimitBusy!==next){
+      lastTaskTokenLimitBusy=next;
+      try{localStorage.setItem(TASK_TOKEN_LIMIT_BUSY_KEY,next);}catch{}
+    }
+    if(!busyNow&&pendingTaskTokenLimitRestart){
+      pendingTaskTokenLimitRestart=false;
+      if(live){panel("stop");return;}
+      if(!busy){if(editing)edit(false);ready();}
+    }
+  }
+  syncTaskTokenLimitBusy();
   function publishActivity(){
     view?.render();
     const active=busy||!!recording;
     Promise.resolve(invoke("island_activity",{active})).catch(()=>{});
     localStorage.setItem("state",active?"处理中":"待命");
+    syncTaskTokenLimitBusy();
   }
   function state(value){
     if(busy!==value)resetEscape();
@@ -4092,7 +4237,14 @@ function island(){
       say("设置已变化","设置已变化，请重新打开指令框（指令已保留）。","failure_visible");return;
     }
     if(live?.connected){
-      if([...text].length>200){input.setCustomValidity("连续语音中每条指令最多 200 字");input.reportValidity();return;}
+      if([...text].length>2000){
+        const limitMsg=globalThis.StarDiveI18n?.t
+          ?globalThis.StarDiveI18n.t("连续语音中每条指令最多 2000 字","Each live voice message is limited to 2000 characters",p.uiLanguage)
+          :"连续语音中每条指令最多 2000 字";
+        input.setCustomValidity(limitMsg);
+        input.reportValidity();
+        return;
+      }
       const call=live;
       call.lastAnswer="";call.lastQuestion=false;call.replyRevision=0;call.replyDone=false;
       clearOutput();clearChoices();edit(false);
@@ -4126,8 +4278,15 @@ function island(){
     if(m.event==="step"){
       clearChoices();
       if(live?.connected)live.working=true;
+      syncTaskTokenLimitBusy();
+      // Per #819 parity: never display in-flight failed single steps on the pill while the task continues.
+      const rawStepText=String(m.text||"");
+      if(m.ok===false||/^失败\s*·|^Failed\s*·/i.test(rawStepText)){
+        view?.status("正在理解","","thinking");
+        return;
+      }
       const verb=String(m.verb||"").toLowerCase();
-      say("正在执行",m.text||verbs[verb]||"","step");
+      say("正在执行",rawStepText||verbs[verb]||"","step");
       return;
     }
     if(m.event==="error"){
@@ -4238,10 +4397,18 @@ function island(){
     if(!after.read)stopSpeech();
     if(before.read!==after.read)live?.syncPlayback?.();
     if(before.voiceShortcut!==after.voiceShortcut||before.taskShortcut!==after.taskShortcut)view?.render();
-    if(e.newValue&&JSON.stringify(sessionOptions(before))===JSON.stringify(sessionOptions(after))){
-      if(before.idlePauseMinutes!==after.idlePauseMinutes)live?.rescheduleIdlePause?.();
+    const beforeOpts=sessionOptions(before), afterOpts=sessionOptions(after);
+    if(e.newValue&&before.idlePauseMinutes!==after.idlePauseMinutes)live?.rescheduleIdlePause?.();
+    if(e.newValue&&JSON.stringify(beforeOpts)===JSON.stringify(afterOpts))return;
+    const {taskTokenLimit:_bLimit,...beforeOther}=beforeOpts;
+    const {taskTokenLimit:_aLimit,...afterOther}=afterOpts;
+    const onlyTokenLimitChanged=beforeOpts.taskTokenLimit!==afterOpts.taskTokenLimit
+      &&JSON.stringify(beforeOther)===JSON.stringify(afterOther);
+    if(onlyTokenLimitChanged&&isTaskTokenLimitBusy()){
+      pendingTaskTokenLimitRestart=true;
       return;
     }
+    pendingTaskTokenLimitRestart=false;
     if(live){panel("stop");return;}
     if(!busy){if(editing)edit(false);ready();}
   });
@@ -4266,7 +4433,10 @@ function island(){
       }
     }
   });
-  addEventListener("storage",e=>{if(e.key?.startsWith(prefKey()+"-"))view?.render();});
+  addEventListener("storage",e=>{
+    if(e.key===RAIXIS_AUTH_STATE_KEY){syncSigninProblemState(e.newValue);return;}
+    if(e.key?.startsWith(prefKey()+"-"))view?.render();
+  });
   input.addEventListener?.("input",()=>input.setCustomValidity(""));
   if(!view)$("more").onclick=()=>panel("settings");
   $("keyboard").onclick=e=>input.hidden?openInput():view?edit(false):send(e);
