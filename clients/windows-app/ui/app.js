@@ -2272,8 +2272,9 @@ function settings(){
           (official?"支持在客户端内断点续传下载，安装前验证数字签名。":"官方安装包需要登录锐识账号；如需继续使用自备密钥或本机模型，请更新源码后重新构建。");
         try{localStorage.setItem(prefKey()+"-update-note",r.version);}catch{}
         syncUpdateNotesUI("发现新版本 "+r.version,false);
-      }else if(!silent&&r.status==="up_to_date"){
+      }else if(r.status==="up_to_date"){
         try{localStorage.removeItem(prefKey()+"-update-note");}catch{}
+        if(silent)return;
         const msg="已是最新版本（"+(r.current||$("appVersion").textContent)+"）。";
         $("updateNote").textContent=msg;
         syncUpdateNotesUI(msg,false);

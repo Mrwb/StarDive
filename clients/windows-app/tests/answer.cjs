@@ -203,6 +203,10 @@ const {chromium}=require("playwright");
     // Hovering island pauses CornerAnswer 14s timeout (Mac parity); leaving both island & card arms dismissal.
     await island.mouse.move(0,0);
     await answer.mouse.move(528,350);
+    // Release native hover as well. A synthetic storage event alone does not
+    // update the shared flag that arm() checks before starting the timer.
+    await send("island-hover",false);
+    await answer.waitForFunction(()=>localStorage.getItem("island-hold-corner")==="0"&&!document.querySelector("#card").matches(":hover"));
     await answer.evaluate(()=>dispatchEvent(new StorageEvent("storage",{key:"island-hold-corner",newValue:"0"})));
     // Changing an unrelated preference must not replace the reply or restart its 14 s timeout.
     await answer.clock.fastForward(7000);
