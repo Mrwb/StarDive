@@ -1,38 +1,23 @@
 Unicode True
 RequestExecutionLevel user
 ManifestDPIAware true
-!ifdef CAPTION_STAGE
- SetCompressor /SOLID zlib
-!else
- SetCompressor /SOLID lzma
-!endif
+SetCompressor /SOLID zlib
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
 !include "x64.nsh"
 !include "nsDialogs.nsh"
 !include "WordFunc.nsh"
-!ifdef CAPTION_STAGE
- !define APP "StarDive"
- !define APP_DIR "StarDiveDesktop"
- !ifndef CAPTION_VERSION
-  !define CAPTION_VERSION "0.0.26.0"
- !endif
- !define APP_VERSION "${CAPTION_VERSION}"
- !define APP_STAGE "${CAPTION_STAGE}"
- !define MANIFESTS "${CAPTION_MANIFESTS}"
- !define INSTALL_NOTE "为当前用户安装，需要 Windows x64 和 WebView2 运行时。"
- !define FINISH_NOTE "启动前请从托盘退出其他版本的 StarDive。登录和偏好设置沿用当前 Windows 用户的配置。"
- OutFile "${CAPTION_OUTPUT}"
-!else
- !define APP "StarDive 智能助手"
- !define APP_DIR "StarDiveIsland"
- !define APP_VERSION "0.0.6.0"
- !define APP_STAGE "..\clients\windows\packaging\out\stage"
- !define MANIFESTS "..\clients\windows\packaging\out\ui-temp"
- !define INSTALL_NOTE "为当前用户安装，无需单独安装运行环境。"
- !define FINISH_NOTE "点击“完成”进入首次设置。设置完成后，屏幕顶部会出现深色小岛。"
- OutFile "..\dist\StarDive-windows-x64.exe"
+!define APP "StarDive"
+!define APP_DIR "StarDiveDesktop"
+!ifndef CAPTION_VERSION
+ !define CAPTION_VERSION "0.0.29.0"
 !endif
+!define APP_VERSION "${CAPTION_VERSION}"
+!define APP_STAGE "${CAPTION_STAGE}"
+!define MANIFESTS "${CAPTION_MANIFESTS}"
+!define INSTALL_NOTE "为当前用户安装，需要 Windows x64 和 WebView2 运行时。"
+!define FINISH_NOTE "启动前请从托盘退出其他版本的 StarDive。登录和偏好设置沿用当前 Windows 用户的配置。"
+OutFile "${CAPTION_OUTPUT}"
 !define REG "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_DIR}Local"
 !define ICON "..\clients\windows\packaging\StarDive.ico"
 !define MUI_ICON "${ICON}"
@@ -88,8 +73,10 @@ Function CheckFolder
  MessageBox MB_ICONEXCLAMATION "更新时请保留原安装目录 $Previous。如需更换目录，请先卸载已有版本。" /SD IDOK
  Abort
  reuse:
- IfFileExists "$INSTDIR\.stardive-rollback" 0 done
- MessageBox MB_ICONSTOP "此目录中有上次中断的安装备份。请先检查并恢复备份，避免覆盖文件。" /SD IDOK
+ ; Safely remove an empty leftover rollback directory so it never blocks future upgrades.
+ RMDir "$INSTDIR\.stardive-rollback"
+ IfFileExists "$INSTDIR\.stardive-rollback\*.*" 0 done
+ MessageBox MB_ICONSTOP "此目录中有上次中断的安装备份（$INSTDIR\.stardive-rollback）。请先退出 StarDive，对照备份目录中的 manifest.txt 核对并恢复文件，或将备份目录移走后再重试。" /SD IDOK
  Abort
  fresh:
  StrLen $0 $INSTDIR
@@ -151,6 +138,9 @@ Section
  ClearErrors
  CreateDirectory "$INSTDIR\.stardive-rollback"
  IfErrors report
+ SetOverwrite on
+ File "/oname=$INSTDIR\.stardive-rollback\manifest.txt" "${MANIFESTS}\rollback-manifest.txt"
+ IfErrors report
  !include "${MANIFESTS}\save.nsh"
  extract:
  SetOverwrite off
@@ -172,13 +162,21 @@ Section
  IfErrors failed
  StrCmp $Previous "" done
  !include "${MANIFESTS}\discard.nsh"
+ Delete "$INSTDIR\.stardive-rollback\manifest.txt"
  RMDir "$INSTDIR\.stardive-rollback"
  Goto done
  failed:
  StrCmp $Previous "" report
  restore:
+ ClearErrors
  !include "${MANIFESTS}\restore.nsh"
+ IfErrors restore_failed
+ Delete "$INSTDIR\.stardive-rollback\manifest.txt"
  RMDir "$INSTDIR\.stardive-rollback"
+ Goto report
+ restore_failed:
+ MessageBox MB_ICONSTOP "安装中断且自动回滚未能完全恢复。请先退出 StarDive，参考 $INSTDIR\.stardive-rollback\manifest.txt 恢复备份文件，或卸载后重新安装。" /SD IDOK
+ Abort
  report:
  MessageBox MB_ICONSTOP "未能完成安装。请先退出 StarDive，再检查目录权限和磁盘空间后重试。" /SD IDOK
  Abort
@@ -201,6 +199,12 @@ Section "Uninstall"
  Delete "$DESKTOP\${APP}.lnk"
  Delete "$SMPROGRAMS\${APP}.lnk"
  DeleteRegKey HKCU "${REG}"
+ ReadRegStr $1 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "StarDiveIslandTest007"
+ StrCmp $1 '"$INSTDIR\StarDiveDesktop.exe"' 0 +2
+ DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "StarDiveIslandTest007"
+ ReadRegStr $1 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "StarDive"
+ StrCmp $1 '"$INSTDIR\StarDiveDesktop.exe"' 0 +2
+ DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "StarDive"
  ReadRegStr $1 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP_DIR}"
  StrCmp $1 '"$INSTDIR\StarDiveDesktop.exe"' 0 +2
  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "${APP_DIR}"

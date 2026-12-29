@@ -13,16 +13,22 @@
 
 use std::sync::{
     Mutex, OnceLock,
+    atomic::{AtomicBool, AtomicU32, Ordering},
     mpsc::{self, Sender},
 };
+use std::thread::JoinHandle;
 
-pub use freefall_windows::voice_shortcut::{HookAction, PendingShortcutConfig, ShortcutBinding, ShortcutMatcher};
+pub use freefall_windows::voice_shortcut::{
+    MultiHookAction, PendingShortcutConfig, ShortcutBinding, ShortcutMatcher, TriggerKind, note_drive_exempt_triggered,
+    set_drive_exempt_bindings,
+};
 use windows::Win32::{
     Foundation::{LPARAM, LRESULT, WPARAM},
+    System::Threading::GetCurrentThreadId,
     UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetMessageW, KBDLLHOOKSTRUCT, LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, MSG,
-        SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN,
-        WM_SYSKEYUP,
+        PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
+        WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
     },
 };
 
@@ -38,13 +44,55 @@ fn async_key_down(vk: u32) -> bool {
 
 struct HookState {
     matcher: ShortcutMatcher,
-    tx: Sender<()>,
+    tx: Sender<TriggerKind>,
 }
 
 static HOOK_STATE: OnceLock<Mutex<HookState>> = OnceLock::new();
-/// Stages `set_binding` / `set_suspended` calls arriving before `start()` installs
-/// `HOOK_STATE` so startup IPC races never drop user-configured shortcuts.
+/// Tracks effective voice/task bindings across both pre-start staged configuration and live hook
+/// state under a single lock so conflict checks work unconditionally before and after `start()`.
+static BINDING_REGISTRY: OnceLock<Mutex<(Option<ShortcutBinding>, Option<ShortcutBinding>)>> = OnceLock::new();
+/// Stages `set_binding` / `set_task_binding` / `set_suspended` calls arriving before
+/// `start()` installs `HOOK_STATE` so startup IPC races never drop user shortcuts.
 static PENDING_CONFIG: PendingShortcutConfig = PendingShortcutConfig::new();
+
+fn binding_registry() -> &'static Mutex<(Option<ShortcutBinding>, Option<ShortcutBinding>)> {
+    BINDING_REGISTRY.get_or_init(|| {
+        Mutex::new((
+            Some(ShortcutBinding::default()),
+            Some(ShortcutBinding::default_stop_task()),
+        ))
+    })
+}
+static HOOK_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static HOOK_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+static HOOK_THREAD: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+
+fn try_handle_hook_key<F>(
+    lock: &Mutex<HookState>,
+    vk: u32,
+    is_down: bool,
+    injected: bool,
+    query_async: F,
+) -> MultiHookAction
+where
+    F: Fn(u32) -> Option<bool>,
+{
+    // Never block inside a Win32 WH_KEYBOARD_LL callback: blocking causes Windows
+    // to silently uninstall the hook after LowLevelHooksTimeout (~300 ms).
+    let Ok(mut st) = lock.try_lock() else {
+        return MultiHookAction::PassThrough;
+    };
+    let action = st
+        .matcher
+        .handle_multi_with_async_state(vk, is_down, injected, query_async);
+    if let MultiHookAction::TriggerAndSwallow(kind) = action {
+        // Arm Drive takeover exemption synchronously inside the hook callback so
+        // releasing LeftShift after LeftShift+Z / LeftShift+X never NACKs Drive.
+        note_drive_exempt_triggered();
+        let _ = st.tx.send(kind);
+    }
+    action
+}
 
 unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
@@ -54,21 +102,10 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
         if is_down || is_up {
             let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
             let injected = (kb.flags.0 & (LLKHF_INJECTED.0 | LLKHF_LOWER_IL_INJECTED.0)) != 0;
-            if let Some(lock) = HOOK_STATE.get()
-                && let Ok(mut st) = lock.lock()
-            {
-                match st
-                    .matcher
-                    .handle_with_async_state(kb.vkCode, is_down, injected, |vk| Some(async_key_down(vk)))
-                {
-                    HookAction::TriggerAndSwallow => {
-                        let _ = st.tx.send(());
-                        return LRESULT(1);
-                    }
-                    HookAction::Swallow => {
-                        return LRESULT(1);
-                    }
-                    HookAction::PassThrough => {}
+            if let Some(lock) = HOOK_STATE.get() {
+                match try_handle_hook_key(lock, kb.vkCode, is_down, injected, |vk| Some(async_key_down(vk))) {
+                    MultiHookAction::TriggerAndSwallow(_) | MultiHookAction::Swallow => return LRESULT(1),
+                    MultiHookAction::PassThrough => {}
                 }
             }
         }
@@ -80,12 +117,53 @@ unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LP
 /// (or stage it atomically if `start()` has not yet installed `HOOK_STATE`).
 pub fn set_binding(spec: &str) -> Result<String, String> {
     let parsed = ShortcutBinding::parse(spec)?;
+    let mut reg = binding_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let peer_task = HOOK_STATE
+        .get()
+        .and_then(|lock| lock.lock().ok().map(|st| st.matcher.task_binding()))
+        .unwrap_or(reg.1);
+    if let Some(target) = parsed
+        && peer_task == Some(target)
+    {
+        return Err("与「停止当前任务」快捷键冲突".into());
+    }
     let normalized = parsed.map(|b| b.canonical()).unwrap_or_default();
+    reg.0 = parsed;
     PENDING_CONFIG.set_or_stage_binding(parsed, |binding| {
         if let Some(lock) = HOOK_STATE.get()
             && let Ok(mut st) = lock.lock()
         {
             st.matcher.set_binding(binding);
+            set_drive_exempt_bindings(st.matcher.binding(), st.matcher.task_binding());
+            true
+        } else {
+            false
+        }
+    });
+    Ok(normalized)
+}
+
+/// Update the active global task-stop shortcut binding (`LeftShift+X` by default).
+pub fn set_task_binding(spec: &str) -> Result<String, String> {
+    let parsed = ShortcutBinding::parse(spec)?;
+    let mut reg = binding_registry().lock().unwrap_or_else(|e| e.into_inner());
+    let peer_voice = HOOK_STATE
+        .get()
+        .and_then(|lock| lock.lock().ok().map(|st| st.matcher.binding()))
+        .unwrap_or(reg.0);
+    if let Some(target) = parsed
+        && peer_voice == Some(target)
+    {
+        return Err("与「连续语音开关」快捷键冲突".into());
+    }
+    let normalized = parsed.map(|b| b.canonical()).unwrap_or_default();
+    reg.1 = parsed;
+    PENDING_CONFIG.set_or_stage_task_binding(parsed, |binding| {
+        if let Some(lock) = HOOK_STATE.get()
+            && let Ok(mut st) = lock.lock()
+        {
+            st.matcher.set_task_binding(binding);
+            set_drive_exempt_bindings(st.matcher.binding(), st.matcher.task_binding());
             true
         } else {
             false
@@ -111,59 +189,121 @@ pub fn set_suspended(suspended: bool) {
 /// Start the background `WH_KEYBOARD_LL` listener and dispatch `on_trigger` off-hook.
 pub fn start<F>(on_trigger: F)
 where
-    F: Fn() + Send + 'static,
+    F: Fn(TriggerKind) + Send + 'static,
 {
-    let (tx, rx) = mpsc::channel::<()>();
-    let installed =
-        PENDING_CONFIG.init_matcher(|matcher| HOOK_STATE.set(Mutex::new(HookState { matcher, tx })).is_ok());
+    let (tx, rx) = mpsc::channel::<TriggerKind>();
+    let installed = PENDING_CONFIG.init_matcher(|matcher| {
+        let voice = matcher.binding();
+        let task = matcher.task_binding();
+        if HOOK_STATE.set(Mutex::new(HookState { matcher, tx })).is_ok() {
+            set_drive_exempt_bindings(voice, task);
+            true
+        } else {
+            false
+        }
+    });
     if !installed {
         return;
     }
+    HOOK_SHUTDOWN.store(false, Ordering::Release);
 
     std::thread::Builder::new()
         .name("stardive-voice-shortcut-dispatch".into())
         .spawn(move || {
-            while rx.recv().is_ok() {
-                on_trigger();
+            while let Ok(kind) = rx.recv() {
+                if HOOK_SHUTDOWN.load(Ordering::Acquire) {
+                    break;
+                }
+                on_trigger(kind);
             }
         })
         .expect("spawn stardive-voice-shortcut-dispatch");
 
-    std::thread::Builder::new()
+    let hook_handle = std::thread::Builder::new()
         .name("stardive-voice-shortcut-hook".into())
         .spawn(move || unsafe {
+            if HOOK_SHUTDOWN.load(Ordering::Acquire) {
+                return;
+            }
+            // Force thread message queue creation before publishing our thread ID
+            // so `shutdown()`'s `PostThreadMessageW(WM_QUIT)` is never dropped.
+            let mut msg = MSG::default();
+            let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+            let tid = GetCurrentThreadId();
             let Ok(hook) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), None, 0) else {
                 return;
             };
-            let mut msg = MSG::default();
-            loop {
-                let ret = GetMessageW(&mut msg, None, 0, 0);
-                if ret.0 <= 0 {
-                    if ret.0 < 0 {
-                        crate::log_bridge_error(
-                            "voice_shortcut_getmessage",
-                            None,
-                            std::io::Error::last_os_error().raw_os_error(),
-                            None,
-                        );
+            HOOK_THREAD_ID.store(tid, Ordering::Release);
+            if !HOOK_SHUTDOWN.load(Ordering::Acquire) {
+                loop {
+                    let ret = GetMessageW(&mut msg, None, 0, 0);
+                    if ret.0 <= 0 {
+                        if ret.0 < 0 {
+                            crate::log_bridge_error(
+                                "voice_shortcut_getmessage",
+                                None,
+                                std::io::Error::last_os_error().raw_os_error(),
+                                None,
+                            );
+                        }
+                        break;
                     }
-                    break;
+                    if HOOK_SHUTDOWN.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
                 }
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
             }
+            HOOK_THREAD_ID.store(0, Ordering::Release);
             let _ = UnhookWindowsHookEx(hook);
         })
         .expect("spawn stardive-voice-shortcut-hook");
+
+    if let Ok(mut slot) = HOOK_THREAD.lock() {
+        *slot = Some(hook_handle);
+    }
+}
+
+/// Signal the low-level hook thread to quit and unhook cleanly on app exit.
+pub fn shutdown() {
+    HOOK_SHUTDOWN.store(true, Ordering::Release);
+    let tid = HOOK_THREAD_ID.swap(0, Ordering::AcqRel);
+    if tid != 0 {
+        // SAFETY: sends WM_QUIT only to our own hook message-loop thread.
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+        }
+    }
+    if let Ok(mut slot) = HOOK_THREAD.lock()
+        && let Some(handle) = slot.take()
+    {
+        let _ = handle.join();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use freefall_windows::voice_shortcut::{VK_F1, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RSHIFT};
+    use freefall_windows::voice_shortcut::{
+        HookAction, VK_F1, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_RCONTROL, VK_RSHIFT,
+    };
 
     const VK_Z: u32 = b'Z' as u32;
     const VK_V: u32 = b'V' as u32;
+
+    #[test]
+    fn ll_hook_passes_through_without_blocking_when_state_mutex_is_contended() {
+        let (tx, rx) = mpsc::channel::<TriggerKind>();
+        let lock = Mutex::new(HookState {
+            matcher: ShortcutMatcher::default(),
+            tx,
+        });
+        let _held = lock.lock().unwrap();
+        let action = try_handle_hook_key(&lock, VK_Z, true, false, |vk| Some(vk == VK_LSHIFT));
+        assert_eq!(action, MultiHookAction::PassThrough);
+        assert!(rx.try_recv().is_err());
+    }
 
     #[test]
     fn parse_validates_and_normalizes_bindings_and_blocks_reserved_combos() {
@@ -308,5 +448,20 @@ mod tests {
         assert_eq!(m.handle(VK_Z, true, false), HookAction::TriggerAndSwallow);
         assert_eq!(m.handle(VK_Z, false, false), HookAction::Swallow);
         assert_eq!(m.handle(VK_LSHIFT, false, false), HookAction::PassThrough);
+    }
+
+    #[test]
+    fn pre_start_conflict_checks_reject_colliding_voice_and_task_bindings() {
+        // Default task binding is LeftShift+X; voice binding must reject colliding with it
+        // even before `start()` initializes `HOOK_STATE`.
+        assert!(set_binding("LeftShift+X").is_err());
+        assert!(set_task_binding("LeftShift+Z").is_err());
+        // Changing task binding frees LeftShift+X and blocks the new task key.
+        assert_eq!(set_task_binding("F9").unwrap(), "F9");
+        assert!(set_binding("F9").is_err());
+        assert_eq!(set_binding("LeftShift+X").unwrap(), "LeftShift+X");
+        // Restore defaults cleanly so sibling tests observe default bindings.
+        assert_eq!(set_binding("LeftShift+Z").unwrap(), "LeftShift+Z");
+        assert_eq!(set_task_binding("LeftShift+X").unwrap(), "LeftShift+X");
     }
 }

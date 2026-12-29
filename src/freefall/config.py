@@ -32,7 +32,7 @@ RAIXIS_API = "https://test-api.raixis.com" if RAIXIS_TEST else "https://api.raix
 RAIXIS_SEED = "raixis:doubao-seed-2-2-turbo"
 SEED_REALTIME = "seed-realtime:1.3.0.0"
 RAIXIS_REALTIME = "raixis-realtime:1.3.0.0"
-RAIXIS_SKYDIVE = "raixis-realtime:qwen3.8-omni-flash-realtime"
+RAIXIS_STARDIVE = "raixis-realtime:qwen3.8-omni-flash-realtime"
 REALTIME_SPECS = (SEED_REALTIME, RAIXIS_REALTIME)
 
 
@@ -170,6 +170,13 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         "max_tokens",
         "max_turns",
         "max_seconds",
+        "live_max_tokens",
+        "live_max_steps",
+        "live_max_seconds",
+        "live_checkpoint_tokens",
+        "live_checkpoint_seconds",
+        "live_stall_limit",
+        "live_milestone_interval",
         "ring_size",
         "fps",
         "max_edge",
@@ -238,11 +245,14 @@ DRIVE_MAX_TURNS_HARD = 16
 
 # Fast-brain progress-driven autonomy guardrails (invisible to model prompts;
 # stall/oscillation detection halts real loops early while allowing long
-# multi-step research/production workflows to proceed uninterrupted).
-LIVE_DEFAULT_MAX_STEPS = 64
+# multi-step workflows and games to run without a default total-token/step/time cap;
+# users may opt into a finite cumulative token budget via live_max_tokens).
+LIVE_DEFAULT_MAX_STEPS = 0
 LIVE_DEFAULT_STALL_LIMIT = 5.0
-LIVE_DEFAULT_MAX_SECONDS = 300.0
-LIVE_DEFAULT_MAX_TOKENS = 250_000
+LIVE_DEFAULT_MAX_SECONDS = 0.0
+LIVE_DEFAULT_MAX_TOKENS = 0
+LIVE_DEFAULT_CHECKPOINT_TOKENS = 1_000_000
+LIVE_DEFAULT_CHECKPOINT_SECONDS = 900.0
 LIVE_DEFAULT_MILESTONE_INTERVAL = 12
 
 
@@ -332,6 +342,8 @@ class Config:
     live_stall_limit: float = LIVE_DEFAULT_STALL_LIMIT
     live_max_seconds: float = LIVE_DEFAULT_MAX_SECONDS
     live_max_tokens: int = LIVE_DEFAULT_MAX_TOKENS
+    live_checkpoint_tokens: int = LIVE_DEFAULT_CHECKPOINT_TOKENS
+    live_checkpoint_seconds: float = LIVE_DEFAULT_CHECKPOINT_SECONDS
     live_milestone_interval: int = LIVE_DEFAULT_MILESTONE_INTERVAL
 
     # ChatGPT plan (provider "chatgpt:"): runs the user's own Codex CLI. Off
@@ -452,14 +464,8 @@ class Config:
                 return env.rstrip("/")
         if vendor == "bailian":
             return f"https://{self.qwen_host()}/compatible-mode/v1"
-        if vendor == "ark" and os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
-            return DEFAULT_BASE_URLS["ark"]
-        if (
-            vendor == "deepseek"
-            and os.environ.get("FREEFALL_EXIT_WITH_APP") == "1"
-            and os.environ.get("STARDIVE_DESKTOP_UI") == "1"
-        ):
-            return DEFAULT_BASE_URLS["deepseek"]
+        if vendor in ("ark", "deepseek") and os.environ.get("FREEFALL_EXIT_WITH_APP") == "1":
+            return DEFAULT_BASE_URLS[vendor]
         env = os.environ.get(f"FREEFALL_{vendor.upper().replace('-', '_')}_BASE_URL")
         url = env or self.base_urls.get(vendor) or ""
         # The compatible planner trims the path itself. A final slash can be part of a query value.
@@ -744,14 +750,22 @@ def load_config(
             "max_turns must be 0 (the mode's default) or more "
             "(check --max-turns, FREEFALL_MAX_TURNS or the config file)"
         )
-    if cfg.live_max_steps < 1:
-        raise ConfigError("live_max_steps must be at least 1 (check FREEFALL_LIVE_MAX_STEPS or the config file)")
+    if cfg.live_max_steps < 0:
+        raise ConfigError("live_max_steps must be 0 or more (check FREEFALL_LIVE_MAX_STEPS or the config file)")
     if cfg.live_stall_limit < 0:
         raise ConfigError("live_stall_limit must be 0 or more (check FREEFALL_LIVE_STALL_LIMIT or the config file)")
     if cfg.live_max_seconds < 0:
         raise ConfigError("live_max_seconds must be 0 or more (check FREEFALL_LIVE_MAX_SECONDS or the config file)")
     if cfg.live_max_tokens < 0:
         raise ConfigError("live_max_tokens must be 0 or more (check FREEFALL_LIVE_MAX_TOKENS or the config file)")
+    if cfg.live_checkpoint_tokens < 0:
+        raise ConfigError(
+            "live_checkpoint_tokens must be 0 or more (check FREEFALL_LIVE_CHECKPOINT_TOKENS or the config file)"
+        )
+    if cfg.live_checkpoint_seconds < 0:
+        raise ConfigError(
+            "live_checkpoint_seconds must be 0 or more (check FREEFALL_LIVE_CHECKPOINT_SECONDS or the config file)"
+        )
     if cfg.live_milestone_interval < 0:
         raise ConfigError(
             "live_milestone_interval must be 0 or more (check FREEFALL_LIVE_MILESTONE_INTERVAL or the config file)"

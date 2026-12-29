@@ -483,7 +483,12 @@ public final class OverlayController {
     public func show() {
         drawing.show()
         rebuild()
-        model.onNeedsDisplay = { [weak self] in self?.schedule(interval: 1.0 / 60) }
+        model.onNeedsDisplay = { [weak self] in
+            guard let self, self.timer != nil else { return }
+            self.schedule(interval: 1.0 / 60)
+        }
+        // Answer cards and drawings can arrive without a companion state change.
+        drawing.store.onFirstItem = model.onNeedsDisplay
         lastPointer = Displays.pointer
         lastPointerMovedAt = BuddyModel.now
         schedule(interval: 1.0 / 60)

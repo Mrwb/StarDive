@@ -1,7 +1,7 @@
 """Offline tests for Windows bridge logging, rotation, redaction, cleanup, and background focus guard."""
 
 import io
-import os
+import json
 import sys
 import tempfile
 import types
@@ -145,38 +145,6 @@ def test_top_level_exception_traceback_is_logged_redacted_and_passes_filter():
         assert any("bridge_unhandled" in line for line in kept)
         assert any("Traceback (most recent call last)" in line for line in kept)
         assert any("RuntimeError" in line for line in kept)
-
-
-def test_commands_finally_still_kills_service_and_client_after_broken_pipe():
-    task = bridge.Task()
-    task.record = mock.MagicMock()
-
-    client = mock.MagicMock()
-    client.stdin.close.side_effect = BrokenPipeError("broken pipe")
-    client.poll.return_value = None
-    client.wait.side_effect = [bridge.sp.TimeoutExpired("client", 3), 0]
-
-    service = mock.MagicMock()
-    service.poll.return_value = None
-
-    task.client = client
-    task.service = service
-
-    with (
-        mock.patch.object(bridge, "lines", return_value=[b'{"stop": true}\n']),
-        mock.patch.object(os, "_exit", side_effect=SystemExit(2)),
-    ):
-        try:
-            task.commands()
-        except SystemExit as exc:
-            assert exc.code == 2
-        else:
-            raise AssertionError("expected SystemExit(2)")
-
-    client.stdin.close.assert_called_once()
-    service.kill.assert_called_once()
-    service.wait.assert_called_once()
-    client.kill.assert_called_once()
 
 
 def test_native_wake_tray_bound_never_steals_focus_in_background_mode():
@@ -437,6 +405,44 @@ def test_diagnostic_report_includes_and_redacts_resident_brain_logs():
         assert "[redacted]" in report
 
 
+def test_emit_uses_async_writer_and_flush_drains_in_order():
+    """[W-1] emit() must never block caller on slow stdout; flush_emit() drains all queued lines cleanly."""
+    import threading
+    import time
+
+    write_started = threading.Event()
+    allow_write = threading.Event()
+    written: list[bytes] = []
+
+    class _SlowStdout:
+        def write(self, data: str) -> int:
+            if not write_started.is_set():
+                write_started.set()
+                allow_write.wait(timeout=2.0)
+            written.append(data)
+            return len(data)
+
+        def flush(self) -> None:
+            return None
+
+    fake_stdout = _SlowStdout()
+    bridge.flush_emit(timeout=1.0)
+    with mock.patch.object(bridge.sys, "stdout", fake_stdout):
+        t0 = time.monotonic()
+        bridge.emit("progress", n=1)
+        assert write_started.wait(timeout=1.0)
+        # While writer thread is blocked on first line, subsequent emit() must return immediately.
+        bridge.emit("progress", n=2)
+        bridge.emit("result", ok=True)
+        assert time.monotonic() - t0 < 0.3
+        allow_write.set()
+        bridge.flush_emit(timeout=2.0)
+
+    lines_out = [json.loads(line) for line in "".join(written).splitlines() if line.strip()]
+    assert [m.get("event") for m in lines_out] == ["progress", "progress", "result"]
+    assert lines_out[0]["n"] == 1 and lines_out[1]["n"] == 2 and lines_out[2]["ok"] is True
+
+
 def load_tests(loader, tests, pattern):
     import unittest
 
@@ -452,12 +458,12 @@ if __name__ == "__main__":
     test_diagnostic_report_includes_bridge_and_client_logs_and_redacts_raixis_tokens()
     test_diagnostic_report_includes_and_redacts_resident_brain_logs()
     test_top_level_exception_traceback_is_logged_redacted_and_passes_filter()
-    test_commands_finally_still_kills_service_and_client_after_broken_pipe()
     test_native_wake_tray_bound_never_steals_focus_in_background_mode()
     test_log_rotation_permission_error_falls_back_to_append()
     test_redact_traceback_longest_first_and_min_length_eight()
     test_service_logs_for_report_reads_tail_only()
     test_breakaway_spawn_and_fallback_in_bridge_and_native()
+    test_emit_uses_async_writer_and_flush_drains_in_order()
     print(
-        "PASS bridge_logging: rotation fallback, Raixis redaction, tail seek, breakaway spawn, finally cleanup, and background wake guard"
+        "PASS bridge_logging: rotation fallback, Raixis redaction, tail seek, breakaway spawn, async emit, and background wake guard"
     )

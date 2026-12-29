@@ -18,13 +18,33 @@
     "Stopwatch", "Checklist", "KeyValue", "ChoiceList", "Button",
   ]);
   const LOCAL_OPS = new Set(["toggle_pause", "reset", "dismiss"]);
+  const FORBIDDEN_KEYS = new Set(["__proto__", "prototype", "constructor"]);
+  const ALLOWED_GAPS = new Set(["xs", "sm", "md", "lg"]);
+  const ALLOWED_JUSTIFY = new Set(["start", "center", "end", "between"]);
+  const ALLOWED_TEXT_STYLES = new Set(["title", "subtitle", "body", "caption", "mono"]);
+  const ALLOWED_BADGE_TONES = new Set(["neutral", "info", "success", "warning", "danger"]);
+  const ALLOWED_BTN_TONES = new Set(["primary", "secondary", "danger", "ghost"]);
+
+  function isSafeKey(k){
+    return typeof k === "string" && k.length > 0 && !FORBIDDEN_KEYS.has(k) && !(k in Object.prototype);
+  }
+  function isPlainObject(v){
+    return Boolean(v && typeof v === "object" && !Array.isArray(v));
+  }
+  function isTextValue(v){
+    return typeof v === "string" || (isPlainObject(v) && typeof v["@path"] === "string" && v["@path"].startsWith("/"));
+  }
+  function ownGet(obj, key){
+    return obj && Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined;
+  }
 
   function resolvePointer(path, data){
     if (typeof path !== "string" || !path.startsWith("/") || !data || typeof data !== "object") return undefined;
     const parts = path.slice(1).split("/").map(s => s.replace(/~1/g, "/").replace(/~0/g, "~"));
     let cur = data;
     for (const part of parts){
-      if (!cur || typeof cur !== "object" || !(part in cur)) return undefined;
+      if (!part || FORBIDDEN_KEYS.has(part)) return undefined;
+      if (!cur || typeof cur !== "object" || !Object.prototype.hasOwnProperty.call(cur, part)) return undefined;
       cur = cur[part];
     }
     return cur;
@@ -32,10 +52,18 @@
 
   function mergeData(base, patch){
     if (!patch || typeof patch !== "object" || Array.isArray(patch)) return base;
-    const out = (base && typeof base === "object" && !Array.isArray(base)) ? { ...base } : {};
+    const out = Object.create(null);
+    if (base && typeof base === "object" && !Array.isArray(base)){
+      for (const [k, v] of Object.entries(base)){
+        if (FORBIDDEN_KEYS.has(k)) continue;
+        out[k] = v;
+      }
+    }
     for (const [k, v] of Object.entries(patch)){
-      if (v && typeof v === "object" && !Array.isArray(v) && out[k] && typeof out[k] === "object" && !Array.isArray(out[k])){
-        out[k] = mergeData(out[k], v);
+      if (FORBIDDEN_KEYS.has(k)) continue;
+      if (v && typeof v === "object" && !Array.isArray(v)){
+        const prev = Object.prototype.hasOwnProperty.call(out, k) ? out[k] : null;
+        out[k] = mergeData(prev && typeof prev === "object" && !Array.isArray(prev) ? prev : Object.create(null), v);
       } else {
         out[k] = v;
       }
@@ -56,6 +84,7 @@
     if (!ctx || typeof ctx !== "object" || Array.isArray(ctx)) return undefined;
     const out = {};
     for (const [k, v] of Object.entries(ctx)){
+      if (FORBIDDEN_KEYS.has(k)) continue;
       if (v && typeof v === "object" && Object.keys(v).length === 1 && typeof v["@path"] === "string"){
         const r = resolvePointer(v["@path"], data);
         if (r !== undefined) out[k] = r;
@@ -64,6 +93,19 @@
       }
     }
     return Object.keys(out).length ? out : undefined;
+  }
+
+  function storedTranslation(zh, en){
+    try {
+      const key = globalThis.__STARDIVE_PREF_KEY__;
+      const raw = (key ? globalThis.localStorage?.getItem(key) : null)
+        || globalThis.localStorage?.getItem("prefs")
+        || globalThis.localStorage?.getItem("prefs-oss")
+        || "{}";
+      const pref = JSON.parse(raw)?.uiLanguage || "system";
+      if (globalThis.StarDiveI18n?.t) return globalThis.StarDiveI18n.t(zh, en, pref);
+    } catch {}
+    return zh;
   }
 
   function formatClock(totalSeconds){
@@ -84,32 +126,54 @@
     const nodes = Object.create(null);
     let firstId = "";
     for (const raw of comps){
-      if (!raw || typeof raw !== "object") return null;
+      if (!isPlainObject(raw)) return null;
       const id = raw.id, type = raw.type;
-      if (typeof id !== "string" || !id || typeof type !== "string" || !CATALOG.has(type)) return null;
-      if (nodes[id]) return null;
+      if (!isSafeKey(id) || typeof type !== "string" || !CATALOG.has(type)) return null;
+      if (ownGet(nodes, id)) return null;
       if (!firstId) firstId = id;
 
       if ((type === "Column" || type === "Row") && (!Array.isArray(raw.children) || !raw.children.length)) return null;
-      if (type === "Countdown" && !(typeof raw.duration_ms === "number" || typeof raw.end_ts === "number")) return null;
-      if (type === "Checklist" && (!Array.isArray(raw.items) || !raw.items.length || raw.items.length > 12)) return null;
-      if (type === "KeyValue" && (!Array.isArray(raw.items) || !raw.items.length || raw.items.length > 12)) return null;
-      if (type === "ChoiceList" && (!Array.isArray(raw.items) || !raw.items.length || raw.items.length > 8 || typeof raw.action !== "string" || !raw.action)) return null;
+      if (type === "Countdown"){
+        const hasDur = typeof raw.duration_ms === "number" && Number.isFinite(raw.duration_ms) && raw.duration_ms >= 1000 && raw.duration_ms <= 86400000;
+        const hasEnd = typeof raw.end_ts === "number" && Number.isFinite(raw.end_ts) && raw.end_ts > 0;
+        if (!hasDur && !hasEnd) return null;
+        if (raw.on_finish !== undefined && (!isPlainObject(raw.on_finish) || typeof raw.on_finish.name !== "string" || !raw.on_finish.name.trim())) return null;
+      }
+      if (type === "Checklist"){
+        if (!Array.isArray(raw.items) || !raw.items.length || raw.items.length > 12) return null;
+        for (const it of raw.items){
+          if (!isPlainObject(it) || typeof it.text !== "string") return null;
+          if (it.id !== undefined && !isSafeKey(it.id)) return null;
+        }
+      }
+      if (type === "KeyValue"){
+        if (!Array.isArray(raw.items) || !raw.items.length || raw.items.length > 12) return null;
+        for (const it of raw.items){
+          if (!isPlainObject(it) || typeof it.label !== "string" || !isTextValue(it.value)) return null;
+        }
+      }
+      if (type === "ChoiceList"){
+        if (!Array.isArray(raw.items) || !raw.items.length || raw.items.length > 8 || typeof raw.action !== "string" || !raw.action) return null;
+        for (const it of raw.items){
+          if (!isPlainObject(it) || typeof it.title !== "string") return null;
+        }
+      }
       if (type === "Button"){
         if (typeof raw.label !== "string" || !raw.label) return null;
-        const hasLocal = Boolean(raw.local_op && typeof raw.local_op === "object" && LOCAL_OPS.has(raw.local_op.op));
-        const hasAction = Boolean(raw.action && typeof raw.action === "object" && typeof raw.action.name === "string" && raw.action.name);
+        const hasLocal = Boolean(isPlainObject(raw.local_op) && LOCAL_OPS.has(raw.local_op.op));
+        const hasAction = Boolean(isPlainObject(raw.action) && typeof raw.action.name === "string" && raw.action.name);
         if (hasLocal === hasAction) return null;
+        if (hasLocal && raw.local_op.op !== "dismiss" && !isSafeKey(raw.local_op.target)) return null;
       }
       nodes[id] = raw;
     }
 
-    const rootId = nodes["root"] ? "root" : firstId;
+    const rootId = ownGet(nodes, "root") ? "root" : firstId;
     const visiting = new Set(), visited = new Set();
     function walk(nid, depth){
-      if (depth > MAX_DEPTH || visiting.has(nid) || visited.has(nid) || !nodes[nid]) return false;
+      if (depth > MAX_DEPTH || !isSafeKey(nid) || visiting.has(nid) || visited.has(nid) || !ownGet(nodes, nid)) return false;
       visiting.add(nid);
-      const node = nodes[nid];
+      const node = ownGet(nodes, nid);
       if (node.type === "Column" || node.type === "Row"){
         for (const cid of node.children){
           if (typeof cid !== "string" || !walk(cid, depth + 1)) return false;
@@ -125,12 +189,14 @@
       surfaceId: wire.surface_id,
       placement: wire.placement === "corner_pill" ? "corner_pill" : "island",
       lifecycle: wire.lifecycle === "pinned" ? "pinned" : "ephemeral",
-      epoch: typeof wire.epoch === "number" ? wire.epoch : undefined,
-      ttlMs: typeof wire.ttl_ms === "number" ? wire.ttl_ms : undefined,
+      epoch: typeof wire.epoch === "number" && Number.isFinite(wire.epoch) ? wire.epoch : undefined,
+      ttlMs: typeof wire.ttl_ms === "number" && Number.isFinite(wire.ttl_ms) ? wire.ttl_ms : undefined,
       fallbackText: String(wire.fallback_text || ""),
       rootId,
       nodes,
-      data: wire.data && typeof wire.data === "object" ? { ...wire.data } : {},
+      data: wire.data && typeof wire.data === "object" && !Array.isArray(wire.data)
+        ? mergeData(Object.create(null), wire.data)
+        : Object.create(null),
     };
   }
 
@@ -162,6 +228,7 @@
       try { globalThis.navigator?.clipboard?.writeText?.(text).catch?.(() => {}); } catch {}
     });
     const onChange = (opts && opts.onChange) || (() => {});
+    const onTick = opts?.onTick || onChange;
 
     let ephemeral = null;
     let pinned = [];
@@ -213,9 +280,9 @@
       for (const [cid, node] of Object.entries(parsed.nodes)){
         if (node.type === "Countdown"){
           let rem = 10;
-          if (typeof node.duration_ms === "number"){
-            rem = Math.max(1, Math.min(86400, node.duration_ms / 1000));
-          } else if (typeof node.end_ts === "number"){
+          if (typeof node.duration_ms === "number" && Number.isFinite(node.duration_ms) && node.duration_ms >= 1000 && node.duration_ms <= 86400000){
+            rem = node.duration_ms / 1000;
+          } else if (typeof node.end_ts === "number" && Number.isFinite(node.end_ts) && node.end_ts > 0){
             rem = Math.max(0, node.end_ts - Date.now() / 1000);
           }
           const finished = rem <= 0;
@@ -453,7 +520,7 @@
         if (item.cb) onAction(item.cb);
       }
       syncTickTimer();
-      if (dirty) onChange();
+      if (dirty) onTick();
     }
 
     function dispose(){
@@ -474,6 +541,8 @@
 
   function renderEntryDom(doc, entry, store, opts){
     const compact = Boolean(opts && opts.compact);
+    // Pinned widgets re-render on language change. Reuse that language across timer ticks.
+    const sfTr = opts?.lang ? (zh, en) => globalThis.StarDiveI18n?.t?.(zh, en, opts.lang) ?? zh : storedTranslation;
     const data = entry.surface.data;
     const el = (tag, cls, text) => {
       const n = doc.createElement(tag);
@@ -482,40 +551,63 @@
       return n;
     };
 
+    // A running timer must not replace a button between pointerdown and pointerup.
+    function bindTimer(update){
+      update();
+      opts?.timerUpdates?.push(update);
+    }
+
+    function setText(node, value){
+      if (node.textContent !== value) node.textContent = value;
+    }
+
     function renderNode(id){
-      const node = entry.surface.nodes[id];
+      const node = ownGet(entry.surface.nodes, id);
       if (!node) return el("span");
 
       if (node.type === "Column" || node.type === "Row"){
+        const gap = ALLOWED_GAPS.has(node.gap) ? node.gap : "sm";
+        const justify = ALLOWED_JUSTIFY.has(node.justify) ? node.justify : "start";
         const cls = node.type === "Column"
-          ? `sf-col sf-gap-${node.gap || "sm"}`
-          : `sf-row sf-gap-${node.gap || "sm"} sf-justify-${node.justify || "start"}`;
+          ? `sf-col sf-gap-${gap}`
+          : `sf-row sf-gap-${gap} sf-justify-${justify}`;
         const box = el("div", cls);
         for (const cid of node.children) box.appendChild(renderNode(cid));
         return box;
       }
 
       if (node.type === "Text"){
-        return el("div", `sf-text sf-text-${node.style || "body"}`, resolveText(node.text, data));
+        const textStyle = ALLOWED_TEXT_STYLES.has(node.style) ? node.style : "body";
+        return el("div", `sf-text sf-text-${textStyle}`, resolveText(node.text, data));
       }
 
       if (node.type === "Badge"){
-        return el("span", `sf-badge sf-tone-${node.tone || "neutral"}`, resolveText(node.text, data));
+        const tone = ALLOWED_BADGE_TONES.has(node.tone) ? node.tone : "neutral";
+        return el("span", `sf-badge sf-tone-${tone}`, resolveText(node.text, data));
       }
 
       if (node.type === "Countdown"){
-        const cd = entry.countdowns[id];
-        const finished = Boolean(cd && cd.isFinished);
-        const paused = Boolean(cd && cd.isPaused);
-        const displaySec = finished ? 0 : Math.ceil(cd ? cd.remaining : 0);
-        const ratio = finished ? 1 : (cd && cd.total > 0 ? Math.max(0, Math.min(1, cd.remaining / cd.total)) : 0);
-        const wrap = el("div", `sf-countdown${finished ? " is-finished" : ""}${paused ? " is-paused" : ""}`);
+        const cd = ownGet(entry.countdowns, id);
+        if (!cd) return el("span");
+        const wrap = el("div", "sf-countdown");
         const head = el("div", "sf-countdown-head");
-        head.appendChild(el("span", "sf-clock", formatClock(displaySec)));
-        head.appendChild(el("span", "sf-label", finished ? "时间到" : (node.label || "倒计时")));
+        const clock = el("span", "sf-clock");
+        const label = el("span", "sf-label");
+        head.appendChild(clock);
+        head.appendChild(label);
         const track = el("div", "sf-progress-track");
         const fill = el("div", "sf-progress-fill");
-        fill.style.width = `${Math.round(ratio * 100)}%`;
+        bindTimer(() => {
+          const finished = cd.isFinished;
+          const remaining = finished ? 0 : Math.ceil(cd.remaining);
+          const ratio = finished ? 1 : Math.max(0, Math.min(1, cd.remaining / cd.total));
+          setText(clock, formatClock(remaining));
+          setText(label, finished ? sfTr("时间到", "Time's up") : (node.label || sfTr("倒计时", "Countdown")));
+          const classes = "sf-countdown" + (finished ? " is-finished" : "") + (cd.isPaused ? " is-paused" : "");
+          if (wrap.className !== classes) wrap.className = classes;
+          const width = Math.round(ratio * 100) + "%";
+          if (fill.style.width !== width) fill.style.width = width;
+        });
         track.appendChild(fill);
         wrap.appendChild(head);
         wrap.appendChild(track);
@@ -523,17 +615,20 @@
       }
 
       if (node.type === "Stopwatch"){
-        const sw = entry.stopwatches[id];
-        const paused = Boolean(sw && sw.isPaused);
+        const sw = ownGet(entry.stopwatches, id);
+        if (!sw) return el("span");
+        const paused = Boolean(sw.isPaused);
         const wrap = el("div", `sf-stopwatch${paused ? " is-paused" : ""}`);
-        wrap.appendChild(el("span", "sf-clock", formatClock(sw ? sw.elapsed : 0)));
-        wrap.appendChild(el("span", "sf-label", node.label || "计时"));
+        const clock = el("span", "sf-clock");
+        wrap.appendChild(clock);
+        bindTimer(() => setText(clock, formatClock(sw.elapsed)));
+        wrap.appendChild(el("span", "sf-label", node.label || sfTr("计时", "Stopwatch")));
         return wrap;
       }
 
       if (node.type === "Checklist"){
-        const checkedMap = entry.checklistChecked[id] || {};
-        const doneCount = node.items.filter((it, idx) => Boolean(checkedMap[it.id || `item_${idx + 1}`])).length;
+        const checkedMap = ownGet(entry.checklistChecked, id) || Object.create(null);
+        const doneCount = node.items.filter((it, idx) => Boolean(ownGet(checkedMap, it.id || `item_${idx + 1}`))).length;
         const wrap = el("div", "sf-checklist");
         const head = el("div", "sf-checklist-head");
         if (node.title) head.appendChild(el("span", "sf-text sf-text-title", node.title));
@@ -542,7 +637,7 @@
         for (let i = 0; i < node.items.length; i++){
           const item = node.items[i];
           const itemId = item.id || `item_${i + 1}`;
-          const isDone = Boolean(checkedMap[itemId]);
+          const isDone = Boolean(ownGet(checkedMap, itemId));
           const btn = el("button", `sf-check-item${isDone ? " is-done" : ""}`);
           btn.type = "button";
           btn.appendChild(el("span", "sf-check-box", isDone ? "✓" : ""));
@@ -563,17 +658,17 @@
           meta.appendChild(el("span", "sf-kv-value", val));
           const acts = el("div", "sf-kv-actions");
           if (item.copyable !== false){
-            const cbtn = el("button", "sf-btn sf-btn-secondary sf-btn-xs", "复制");
+            const cbtn = el("button", "sf-btn sf-btn-secondary sf-btn-xs", sfTr("复制", "Copy"));
             cbtn.type = "button";
             cbtn.onclick = () => {
               store.copyValue(val);
-              cbtn.textContent = "已复制";
-              if (typeof setTimeout === "function") setTimeout(() => { cbtn.textContent = "复制"; }, 1200);
+              cbtn.textContent = sfTr("已复制", "Copied");
+              if (typeof setTimeout === "function") setTimeout(() => { cbtn.textContent = sfTr("复制", "Copy"); }, 1200);
             };
             acts.appendChild(cbtn);
           }
           if (item.insertable === true){
-            const ibtn = el("button", "sf-btn sf-btn-primary sf-btn-xs", "填入");
+            const ibtn = el("button", "sf-btn sf-btn-primary sf-btn-xs", sfTr("填入", "Insert"));
             ibtn.type = "button";
             ibtn.onclick = () => store.insertValue(val);
             acts.appendChild(ibtn);
@@ -603,17 +698,18 @@
       }
 
       if (node.type === "Button"){
-        let label = node.label;
-        if (node.local_op && node.local_op.op === "toggle_pause"){
-          const cd = entry.countdowns[node.local_op.target];
-          const sw = entry.stopwatches[node.local_op.target];
-          if (cd) label = cd.isFinished ? "重来" : (cd.isPaused ? "继续" : label);
-          else if (sw) label = sw.isPaused ? "继续" : label;
-        }
-        if (compact && node.local_op && node.local_op.op === "dismiss") label = "×";
-        const btn = el("button", `sf-btn sf-btn-${node.tone || "secondary"}${compact ? " sf-btn-compact" : ""}`, label);
+        const label = compact && node.local_op?.op === "dismiss" ? "×" : node.label;
+        const btnTone = ALLOWED_BTN_TONES.has(node.tone) ? node.tone : "secondary";
+        const btn = el("button", `sf-btn sf-btn-${btnTone}${compact ? " sf-btn-compact" : ""}`, label);
         btn.type = "button";
         btn.title = node.label;
+        if (node.local_op?.op === "toggle_pause"){
+          const target = node.local_op.target;
+          const timer = ownGet(entry.countdowns, target) || ownGet(entry.stopwatches, target);
+          if (timer) bindTimer(() => {
+            setText(btn, timer.isFinished ? sfTr("重来", "Restart") : (timer.isPaused ? sfTr("继续", "Resume") : label));
+          });
+        }
         btn.onclick = () => {
           if (node.local_op) store.performLocalOp(entry.surface.surfaceId, node.local_op);
           else if (node.action) store.triggerAction(entry.surface.surfaceId, node.action);
@@ -624,8 +720,13 @@
       return el("span");
     }
 
-    const finished = Object.values(entry.countdowns).some(cd => cd.isFinished);
-    const card = el("div", `sf-card${compact ? " sf-card-pinned" : " sf-card-island"}${finished ? " is-finished" : ""}`);
+    const cardClass = compact ? "sf-card sf-card-pinned" : "sf-card sf-card-island";
+    const card = el("div", cardClass);
+    const timers = Object.values(entry.countdowns);
+    if (timers.length) bindTimer(() => {
+      const classes = cardClass + (timers.some(cd => cd.isFinished) ? " is-finished" : "");
+      if (card.className !== classes) card.className = classes;
+    });
     if (compact) card.setAttribute("data-tauri-drag-region", "");
     card.appendChild(renderNode(entry.surface.rootId));
     return card;
