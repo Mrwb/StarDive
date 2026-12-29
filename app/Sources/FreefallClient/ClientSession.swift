@@ -494,7 +494,7 @@ public final class ClientSession {
         if config.onDeviceSpeech != nil { c.append("audio.fallback_id") }
         if supportsSingleWindow { c.append("input.single_window") }
         if supportsScreenDirectory { c += ["ax.directory", "ax.directory.local", "ax.directory.window"] }
-        if config.captureEnabled && config.linkedDisplays == nil { c += ["frame.inspect", "frame.inspect.region", "vision.tile_grid"] }
+        if config.captureEnabled && config.linkedDisplays == nil { c += ["frame.inspect", "frame.inspect.region", "frame.inspect.id", "vision.tile_grid"] }
         if config.seedDirect { c.append("seed.direct") }
         if config.seedJev { c.append("seed.jev") }
         if linkedSelection != nil { c += ["live.shared-displays", "screen.segments.v1"] }
@@ -2235,7 +2235,7 @@ public final class ClientSession {
         case EventType.frameRequest:
             if !stopped, !closed, framesHeld == nil, config.linkedDisplays == nil,
                let req = try? env.payload(FrameRequest.self) {
-                capturer?.requestInspectSnapshot(maxEdge: req.max_edge, region: req.region)
+                capturer?.requestInspectSnapshot(maxEdge: req.max_edge, region: req.region, inspectID: req.inspect_id)
             }
         case EventType.liveState:
             if let l = try? env.payload(LiveState.self) {

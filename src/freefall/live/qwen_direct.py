@@ -1287,7 +1287,6 @@ class QwenDirectLiveAgent:
         self._replay_lock = ReplayLockState()
         self._pending_tile_meta: OrderedDict[int, bool] = OrderedDict()
         self._pending_roi_requests: int = 0
-        self._stale_roi_timeouts: int = 0
         self._uncommitted_inspect_seqs: deque[int] = deque(maxlen=32)
         self._pending_roi_deferred: OrderedDict[int, Frame] = OrderedDict()
         self._last_reported_goal: tuple[int, str] | None = None
@@ -6862,6 +6861,8 @@ class QwenDirectLiveAgent:
     def _can_native_roi(self) -> bool:
         return (
             "frame.inspect.region" in getattr(self.s, "capabilities", ())
+            and not self.s.legacy_roi_outstanding
+            and self.s.inspect_serial < 0xFFFFFFFF
             and getattr(self.s, "display_inbox", None) is None
             and getattr(self.s, "frame_guard", None) is None
         )
@@ -6904,21 +6905,21 @@ class QwenDirectLiveAgent:
         try:
             min_seq = max(prev_frame.seq, self.s.ring.seq, self.s.roi_ring.seq)
             req_sent_at = self.s.clock.now()
-            rx, ry, rw, rh = region_norm
-
-            def _roi_region_plausible(crop: list[Any]) -> bool:
-                if self._stale_roi_timeouts <= 0:
-                    return True
-                cx, cy, cw, ch = float(crop[0]), float(crop[1]), float(crop[2]), float(crop[3])
-                tol = 100.0
-                return (
-                    (rx - tol) <= (cx + cw)
-                    and cx <= (rx + rw + tol)
-                    and (ry - tol) <= (cy + ch)
-                    and cy <= (ry + rh + tol)
-                )
-
-            await self.s.emit("frame.request", max_edge=INSPECT_CAPTURE_MAX_EDGE, region=list(region_norm))
+            generation = self.s._frame_generation
+            inspect_id = None
+            if "frame.inspect.id" in self.s.capabilities:
+                self.s.inspect_serial += 1
+                inspect_id = self.s.inspect_serial
+            else:
+                # An interrupted untagged capture could arrive during any later turn,
+                # even for exactly the same rectangle. Only a reply clears this fence.
+                self.s.legacy_roi_outstanding = True
+            await self.s.emit(
+                "frame.request",
+                max_edge=INSPECT_CAPTURE_MAX_EDGE,
+                region=list(region_norm),
+                **({"inspect_id": inspect_id} if inspect_id is not None else {}),
+            )
             wait_task = asyncio.create_task(
                 self.s.roi_ring.wait_for(
                     lambda f: (
@@ -6927,7 +6928,7 @@ class QwenDirectLiveAgent:
                         and f.meta.get("meta_received") is True
                         and isinstance(f.meta.get("crop_region"), list)
                         and len(f.meta["crop_region"]) == 4
-                        and _roi_region_plausible(f.meta["crop_region"])
+                        and f.meta.get("inspect_id") == inspect_id
                     ),
                     INSPECT_FRAME_WAIT_S,
                 )
@@ -6951,12 +6952,12 @@ class QwenDirectLiveAgent:
                 return None, prev_frame
             roi_frame = wait_task.result()
             if roi_frame is None:
-                self._stale_roi_timeouts += 1
                 self._last_hires_status = "timeout"
                 self.stats["hires_miss"] += 1
                 return None, prev_frame
-            self._stale_roi_timeouts = 0
-            if self.s.frame_hold(roi_frame) is not None:
+            if inspect_id is None:
+                self.s.legacy_roi_outstanding = False
+            if self.s._frame_generation != generation or self.s.frame_hold(roi_frame) is not None:
                 self._last_hires_status = "blocked"
                 self.stats["hires_miss"] += 1
                 return None, prev_frame

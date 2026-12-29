@@ -557,6 +557,9 @@ class Session:
         self.clock = SessionClock()
         self.ring = FrameRing(cfg.ring_size)
         self.roi_ring = FrameRing(4)
+        # Request identity must outlive individual voice/text agents on this socket.
+        self.inspect_serial = 0
+        self.legacy_roi_outstanding = False
         self._pending_meta_frames: dict[int, tuple[float, int, bytes, int, int, float]] = {}
         self.click_history = None
         self._validated_jpeg: tuple[bytes, int, int] | None = None
@@ -1646,7 +1649,14 @@ class Session:
                 staged = pending_meta.pop(d["seq"], None) if pending_meta is not None else None
                 has_crop_region = "crop_region" in d and d["crop_region"] is not None
                 crop_region = _validate_crop_region(d["crop_region"]) if has_crop_region else None
-                if has_crop_region and crop_region is None:
+                inspect_id = d.get("inspect_id")
+                invalid_id = "inspect_id" in d and (
+                    type(inspect_id) is not int
+                    or not 1 <= inspect_id <= 0xFFFFFFFF
+                    or crop_region is None
+                    or "frame.inspect.id" not in self.capabilities
+                )
+                if invalid_id or (has_crop_region and crop_region is None):
                     if staged is None:
                         dropped = self.ring.pop_seq(d["seq"])
                         if dropped is not None:
@@ -1686,6 +1696,8 @@ class Session:
                             and cap <= ts
                         ):
                             roi_frame.meta["captured"] = float(cap)
+                        if inspect_id is not None:
+                            roi_frame.meta["inspect_id"] = inspect_id
                         roi_frame.meta["crop_region"] = crop_region
                         roi_frame.meta["meta_received"] = True
                         if (roi_ring := getattr(self, "roi_ring", None)) is not None:
