@@ -257,6 +257,12 @@ def test_malformed_speech_never_starts_a_job(session, monkeypatch, data):
         ("direct", 503, "Transcription failed (HTTP 503)."),
         ("hosted", 429, "锐识实时语音请求过多，请稍后重试"),
         ("windows_unverified", 429, None),
+        ("macos_unverified", 429, None),
+        ("macos_legacy", 429, None),
+        ("macos_no_live", 429, None),
+        ("macos_hosted", 429, "锐识实时语音请求过多，请稍后重试"),
+        ("macos_hosted", 503, "锐识实时服务暂不可用，请稍后重试。"),
+        ("macos_upstream", 502, "锐识上游语音服务认证失败，请稍后重试。"),
         ("hosted", 503, "锐识实时服务暂不可用，请稍后重试。"),
         ("upstream", 502, "锐识上游语音服务认证失败，请稍后重试。"),
         ("mismatch", 404, None),
@@ -274,14 +280,16 @@ def test_ark_recognition_notice_belongs_to_the_current_phrase(session, monkeypat
 
     s = session
     live = s.live = ark.ArkConversation(s, ARK_SEED)
-    hosted = route in ("hosted", "upstream", "windows_unverified")
+    hosted = route.startswith("macos_") or route in ("hosted", "upstream", "windows_unverified")
     if hosted:
-        s.platform = "windows"
+        s.platform = "macos" if route.startswith("macos_") else "windows"
         s.owner = True
-        s.owner_proof = route != "windows_unverified"
-        s.capabilities.add("live")
+        s.owner_proof = route not in ("windows_unverified", "macos_unverified", "macos_legacy")
+        s.capabilities = set() if route == "macos_no_live" else {"live"}
+        if route == "macos_legacy":
+            s.capabilities.add("seed.direct")
         s.cfg.provider = "raixis:fixture"
-        assert s.stream_audio_live_client is s.owner_proof
+        assert s.stream_audio_live_client == (notice is not None or route == "macos_legacy")
     live.backend = SimpleNamespace(name="raixis:fixture" if hosted else ARK_SEED, terminal_error=None)
     attempts, stops = [], []
 
@@ -297,7 +305,7 @@ def test_ark_recognition_notice_belongs_to_the_current_phrase(session, monkeypat
                 live.generation += 1
         if route == "pending":
             live.confirmation = object()
-        error_type = UpstreamAuthError if route == "upstream" else ProviderError
+        error_type = UpstreamAuthError if route in ("upstream", "macos_upstream") else ProviderError
         error = error_type(
             "sample quoting HTTP 418", status=status, vendor="raixis" if hosted or route == "mismatch" else None
         )

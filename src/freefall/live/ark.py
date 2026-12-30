@@ -341,7 +341,8 @@ class ArkConversation:
             vendor, _ = split_spec(self.backend.name)
             if vendor == "ark" and exc.vendor in (None, "ark"):
                 raise SpeechGatewayError(exc.status, route="ark") from None
-            if vendor == exc.vendor == "raixis" and self.s.platform == "windows" and self.s.stream_audio_live_client:
+            # Legacy direct clients can stream without proof. Keep their generic notice.
+            if vendor == exc.vendor == "raixis" and self.s.owner_proof and self.s.stream_audio_live_client:
                 raise SpeechGatewayError(
                     exc.status, route="upstream" if isinstance(exc, UpstreamAuthError) else "raixis"
                 ) from None
