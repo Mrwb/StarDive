@@ -1,6 +1,8 @@
 """Each CLI ping owns its asyncio.run loop, including the HTTP client used by Raixis."""
 
 import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -60,5 +62,103 @@ def test_ping_closes_its_raixis_client_before_the_loop_exits(monkeypatch, outcom
             assert ok == (outcome == "ok")
             assert ("first token" if ok else "FAIL") in message
         assert closed == [("body", loop), ("client", loop)]
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("startup,reply", [(7.5, 0.25), (0.25, 6.0), (None, 6.0)])
+def test_ping_times_the_first_chunk_after_startup_and_keeps_the_total(monkeypatch, startup, reply):
+    from freefall import providers
+
+    elapsed = 0.0
+    events = []
+
+    async def warm():
+        nonlocal elapsed
+        events.append("warm")
+        elapsed += startup
+
+    async def stream(messages, *, max_tokens):
+        nonlocal elapsed
+        assert len(messages) == 1 and max_tokens == 20
+        if startup is not None and not events:
+            await warm()  # A cold provider would otherwise start inside stream.
+        events.append("stream")
+        elapsed += reply
+        yield "ok"
+        elapsed += 0.5
+
+    provider = SimpleNamespace(stream=stream)
+    if startup is not None:
+        provider.warm = warm
+    monkeypatch.setattr(providers, "get_provider", lambda *_: provider)
+    monkeypatch.setattr(cli, "time", SimpleNamespace(perf_counter=lambda: elapsed))
+    ok, message = asyncio.run(cli._ping("fake:fixture", Config()))
+    assert ok and events == (["stream"] if startup is None else ["warm", "stream"])
+    prefix = "" if startup is None else f"warm-up {startup * 1000:.0f} ms\n    "
+    assert message == f"{prefix}ok  first token {reply * 1000:.0f} ms, total {elapsed * 1000:.0f} ms, reply 'ok'"
+
+
+@pytest.mark.parametrize("outcome", ["timeout", "error", "cancel", "ok", "stream-error", "cancel-close"])
+def test_ping_only_closes_its_private_client(monkeypatch, outcome):
+    from freefall import providers
+    from freefall.providers import chatgpt
+
+    async def run():
+        key = ("fixture",)
+        calls = []
+        peer = SimpleNamespace(close=AsyncMock())
+        shared = {}
+        locks = {}
+        monkeypatch.setattr(chatgpt, "_CLIENTS", shared)
+        monkeypatch.setattr(chatgpt, "_LOCKS", locks)
+        monkeypatch.setattr(cli, "PING_WARM_TIMEOUT_S", 0.01, raising=False)
+
+        async def start():
+            calls.append("warm")
+            assert not shared and not locks
+            shared[key] = peer  # A separate consumer arrived during startup.
+            if outcome == "timeout":
+                await asyncio.Event().wait()
+            if outcome == "error":
+                raise ValueError("failed at https://example.invalid/private?token=synthetic")
+            if outcome == "cancel":
+                raise asyncio.CancelledError
+
+        closed = []
+
+        async def close():
+            if outcome == "cancel-close":
+                task.cancel()
+                await asyncio.sleep(0)
+            closed.append(True)
+
+        client = SimpleNamespace(
+            t=object(), start=start, close=close, account=True, request=AsyncMock(return_value={"data": []})
+        )
+        monkeypatch.setattr(chatgpt, "CodexClient", lambda transport: client)
+
+        class Probe(chatgpt.ChatGPTProvider):
+            async def stream(self, *args, **kwargs):
+                calls.append("stream")
+                assert await self._client() is client
+                if outcome == "stream-error":
+                    raise ValueError("stream failed")
+                yield "ok"
+
+        probe = Probe(argv=list(key), transport_factory=lambda *_: object())
+        monkeypatch.setattr(providers, "get_provider", lambda *_: probe)
+        task = asyncio.create_task(cli._ping("chatgpt:fixture", Config()))
+        if outcome in ("cancel", "cancel-close"):
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            ok, message = await task
+            assert ok == (outcome == "ok")
+            assert "warm-up" in message and "private" not in message and "synthetic" not in message
+        assert calls == (["warm", "stream"] if outcome in ("ok", "stream-error", "cancel-close") else ["warm"])
+        assert closed == [True]
+        peer.close.assert_not_awaited()
+        assert shared == {key: peer} and not locks
 
     asyncio.run(run())
