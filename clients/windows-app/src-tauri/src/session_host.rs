@@ -2091,7 +2091,7 @@ fn run_session_worker(
                         if let Some(ref mut s) = session {
                             s.client.stop_capture();
                         }
-                        overlay.clear();
+                        overlay.clear_pointer();
                         if let Err(err) = res {
                             crate::log_bridge_note("WARNING", "idle_ui_action_failed", None, None, None);
                             let _ = app.emit("progress", json!({"idleUi": true, "event": "error", "text": err}));
@@ -2141,7 +2141,7 @@ fn run_session_worker(
                         if let Some(ref mut s) = session {
                             s.client.stop_capture();
                         }
-                        overlay.clear();
+                        overlay.clear_pointer();
                         if let Err(err) = res {
                             crate::log_bridge_note("WARNING", "idle_answer_insert_failed", None, None, None);
                             let _ = app.emit("progress", json!({"idleUi": true, "event": "error", "text": err}));
@@ -2222,7 +2222,7 @@ fn run_session_worker(
                 if let Some(ref mut s) = session {
                     s.client.stop_capture();
                 }
-                overlay.clear();
+                overlay.clear_pointer();
                 let (status_str, result_str) = match &res {
                     Ok(val) => (
                         if val["stopped"] == true {
@@ -2290,7 +2290,7 @@ fn run_session_worker(
                 if let Some(ref mut s) = session {
                     s.client.stop_capture();
                 }
-                overlay.clear();
+                overlay.clear_pointer();
                 if let Ok(mut g) = live_audio.lock() {
                     *g = None;
                 }
