@@ -3155,6 +3155,8 @@ class Brain:
     @staticmethod
     def _has_capture_time(frame: Frame) -> bool:
         stamp = frame.meta.get("captured")
+        if stamp is None:
+            return False
         return type(stamp) in (int, float) and -sys.float_info.max <= stamp <= sys.float_info.max
 
     def _unseen_typing(self, frame: Frame | None) -> bool:
