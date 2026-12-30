@@ -79,6 +79,64 @@ import Testing
         #expect(received.count == 11)
     }
 
+    @Test func questionOwnershipFollowsTaskUpdates() throws {
+        struct Fixture: Decodable {
+            struct Event: Decodable {
+                let active: JSONValue?
+                let done: JSONValue?
+                let ask: Bool?
+            }
+
+            struct Case: Decodable {
+                let id: String
+                let events: [Event]
+                let done: Bool
+            }
+
+            let schema: Int
+            let cases: [Case]
+        }
+
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let path = root.appendingPathComponent("protocol/client-contract/task_reply_cases.json")
+        let fixture = try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: path))
+        #expect(fixture.schema == 1 && !fixture.cases.isEmpty)
+        for c in fixture.cases {
+            var config = SessionConfig()
+            config.mode = .drive
+            config.recordInputOnly = true
+            config.inputTap = false
+            config.captureEnabled = false
+            let model = BuddyModel(initialPointer: .zero)
+            var announcements = 0
+            model.announceStatus = { _, _ in announcements += 1 }
+            let s = ClientSession(config: config, overlay: OverlayController(model: model))
+            var received = 0
+            s.events.task = { _ in received += 1 }
+            var sent = 0
+            for event in c.events {
+                guard let id = event.active ?? event.done else { continue }
+                if event.active != nil { model.state = .working }
+                var payload: [String: JSONValue] = [
+                    "task_id": id, "title": .string("Test"), "origin": .string("user"),
+                    "state": .string(event.active != nil ? "active" : "done"),
+                ]
+                if event.ask == true { payload["needs_input"] = .bool(true) }
+                let frame = Envelope(type: EventType.taskUpdated, ts: 1, data: .object(payload))
+                let update = try frame.payload(TaskUpdated.self)
+                let completed = update.state == "done" && update.needs_input != true && update.task_id == s.activeTaskID
+                let expected = announcements + (completed ? 1 : 0)
+                s.handle(frame)
+                #expect(announcements == expected, "Unexpected status feedback in \(c.id)")
+                sent += 1
+            }
+            #expect(received == sent)
+            #expect((model.state == .done) == c.done, "Wrong task feedback in \(c.id)")
+        }
+    }
+
     /// Esc twice stops input locally. The brain may send Paused later or already be paused.
     @Test func escapeTwiceShowsHowToStartANewRequest() throws {
         let s = session()

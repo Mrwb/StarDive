@@ -499,6 +499,31 @@ const {chromium}=require("playwright");
     await send("answer_action",{id:dismissedHint.id,action:"dismiss"});
     await voice({kind:"task",state:"done",taskId:"fb_73",needs_input:true});
     assert.equal(await island.evaluate(()=>card),null);
+    const replyCases=require("node:fs").readFileSync(
+      path.join(__dirname,"../../../protocol/client-contract/task_reply_cases.json"),"utf8");
+    const fixture=JSON.parse(replyCases);
+    assert.equal(fixture.schema,1);
+    assert.ok(fixture.cases.length);
+    for(const hosted of [false,true]){
+      for(const sample of fixture.cases){
+        await island.goto("https://island.invalid/island.html");
+        await island.click("#mic");
+        await island.waitForFunction(()=>window.stream);
+        await voice({kind:"route",hosted});
+        await voice({kind:"state",on:true});
+        for(const step of sample.events){
+          if(step.reply!=null)await voice({kind:"transcript",role:"agent",final:true,
+            text:step.reply,question:Boolean(step.options?.length),options:step.options||[]});
+          else if(step.working)await voice({kind:"status",label:"Working"});
+          else await voice({kind:"task",state:step.active!=null?"active":"done",
+            taskId:step.active??step.done,needs_input:step.ask===true});
+        }
+        const card=await island.evaluate(()=>window.card);
+        if(sample.text===null){assert.equal(card,null,sample.id);continue;}
+        assert.equal(card?.text,sample.text,sample.id);
+        assert.equal(Boolean(card?.question),sample.question,sample.id);
+      }
+    }
     // P1-1: Muting after a turn_error must not overwrite the newer problem card with an earlier reply.
     await island.goto("https://island.invalid/island.html");
     await island.click("#mic");

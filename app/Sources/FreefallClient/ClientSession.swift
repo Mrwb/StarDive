@@ -1,3 +1,4 @@
+// @contract: docs/design/client-contract.md (§2,§4-§6) & protocol/client-contract/error_codes.json,parity_matrix.json — keep macOS/Windows symmetric
 import AppKit
 import Foundation
 import FreefallCore
@@ -131,6 +132,7 @@ public struct SessionEvents {
     public var liveState: (LiveState) -> Void = { _ in }
     public var stardiveStopped: () -> Void = {}
     public var drainingTaskChanged: (Bool) -> Void = { _ in }
+    public var drainingLiveChanged: (Bool) -> Void = { _ in }
     public var liveTranscript: (LiveTranscript) -> Void = { _ in }
     public var liveActivity: (LiveActivity) -> Void = { _ in }
     public var axQuery: (AXQuery, Int, Double) -> Void = { _, _, _ in }  // (query, elements, ms)
@@ -301,11 +303,16 @@ public final class ClientSession {
     public var hasExplicitDrainingTask: Bool { drainingLiveProvider != nil && drainingExplicit }
 
     private func setDraining(provider: String?, explicit: Bool) {
+        let wasDraining = hasDrainingLive
         let wasExplicit = hasExplicitDrainingTask
         drainingLiveProvider = provider
         drainingExplicit = provider != nil && explicit
         syncStarDiveSampling()
+        let isDraining = hasDrainingLive
         let isExplicit = hasExplicitDrainingTask
+        if isDraining != wasDraining {
+            events.drainingLiveChanged(isDraining)
+        }
         if isExplicit != wasExplicit {
             events.drainingTaskChanged(isExplicit)
         }
@@ -1038,16 +1045,22 @@ public final class ClientSession {
     }
 
     /// Displays or the Mac entered sleep, screen lock, or inactive session:
-    /// drop late frames, halt any in-flight input commands so held keys/buttons
-    /// are released, and defer any pending capture restart until all gates clear.
+    /// drop late frames, halt any active task or in-flight input commands so
+    /// held keys/buttons are released and the brain stops planning while the
+    /// screen is unavailable, and defer any pending capture restart until all
+    /// gates clear.
     private func pauseForScreenUnavailable() {
         wakeRestartScheduled = false
         if captureRestart != nil {
             cancelCaptureRestart()
             capturing = false
         }
-        if inFlight != nil || !queue.isEmpty || !executor.held.isEmpty {
-            halt(nack: .userInput)
+        let hasActiveWork = inFlight != nil || !queue.isEmpty || !executor.held.isEmpty
+            || planning || seedResponding || busy || activeTaskID != nil
+            || initialRequest != nil
+            || overlay?.model.confirm != nil || pendingConfirmApproval != nil
+        if hasActiveWork {
+            halt(nack: .userInput, forceNack: true)
         }
     }
 
@@ -1968,6 +1981,14 @@ public final class ClientSession {
                     if c.sensitive_intent == true { w.sensitive_intent = true }
                     return w
                 }
+                if screensAsleep {
+                    let fresh = prepared.filter { seenCmds.take($0.cmd_id) }
+                    if !fresh.isEmpty {
+                        let refused = ExecOutcome(ok: false, error: "screen_unavailable", via: "none")
+                        send(EventType.commandResults, CommandResults(results: fresh.map { commandResult($0, refused) }))
+                    }
+                    return
+                }
                 if ordinaryTakeover {
                     let direct = prepared.filter { needsDirectReview($0) && seenCmds.take($0.cmd_id) }
                     if !direct.isEmpty {
@@ -2029,6 +2050,7 @@ public final class ClientSession {
             readingAnswerID = nil
             if let t = try? env.payload(TaskUpdated.self) {
                 if t.state == "active" {
+                    questionStatusTaskID = nil
                     if t.task_id != activeTaskID {
                         screenDirectory = nil
                         directoryHint = nil
@@ -2036,10 +2058,14 @@ public final class ClientSession {
                     userDirectoryTask = t.startedByUser
                     activeTaskID = t.task_id
                 } else if activeTaskID == t.task_id {
+                    if t.state == "done", t.needs_input == true { questionStatusTaskID = t.task_id }
                     activeTaskID = nil
                     userDirectoryTask = false
                     screenDirectory = nil
                     directoryHint = nil
+                }
+                if t.task_id == questionStatusTaskID, t.state != "done" || t.needs_input != true {
+                    questionStatusTaskID = nil
                 }
                 // A matching task cleared activeTaskID above. Notes can replay a
                 // previous task's completion while a different task is still active.
@@ -2047,7 +2073,7 @@ public final class ClientSession {
                     if t.needs_input == true {
                         // Leaving the waiting state must still decline any pending confirmation.
                         model.answerConfirm(false)
-                    } else {
+                    } else if questionStatusTaskID == nil {
                         model.set(state: .done)
                     }
                 }
@@ -2553,6 +2579,8 @@ public final class ClientSession {
     }
 
     private var readingAnswerID: String?
+    // Presentation only. The answer may still be waiting after activeTaskID clears.
+    private var questionStatusTaskID: String?
 
     /// A draw line: place it, check it (drawing paused, password fields,
     /// limits), show it, then acknowledge. A refusal is an ordinary error
@@ -2695,7 +2723,7 @@ public final class ClientSession {
                                              mapping: Mapping, history: FrameHistory, afterMove: Bool) -> Bool {
         guard let point = command.point else { return false }
         var targets = [point]
-        if case .drag(_, _, let x, let y) = command { targets.append((x, y)) }
+        if case .drag(_, _, let x, let y, _) = command { targets.append((x, y)) }
         let entries = history.entries
         guard let first = entries.firstIndex(where: { $0.seq == seq }),
               mapping.shotW > 0, mapping.shotH > 0 else { return false }
@@ -2741,7 +2769,7 @@ public final class ClientSession {
 
     /// Run queued commands one at a time; acknowledge each.
     func pump() {
-        guard inFlight == nil, !queue.isEmpty, !muteModifierHoldActive, !stopped, !hasPendingTakeoverStop else { return }
+        guard inFlight == nil, !queue.isEmpty, !muteModifierHoldActive, !stopped, !hasPendingTakeoverStop, !screensAsleep else { return }
         let cmd = queue.removeFirst()
         inFlight = cmd
         overlay?.model.cancelPreview(commandID: cmd.cmd_id)
@@ -2977,7 +3005,7 @@ public final class ClientSession {
             }
         }()
         let dragDropPoint: CGPoint? = {
-            guard clickTargetCommand, case .drag(_, _, let x2, let y2) = command, let m = mapping else { return nil }
+            guard clickTargetCommand, case .drag(_, _, let x2, let y2, _) = command, let m = mapping else { return nil }
             let g = m.toGlobal(Double(x2), Double(y2))
             return CGPoint(x: g.x, y: g.y)
         }()

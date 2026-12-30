@@ -1,3 +1,4 @@
+//! @contract: docs/design/client-contract.md (§1.2,§5-§6) & protocol/client-contract/budget_params.json,parity_matrix.json — keep Windows/macOS symmetric
 //! Embedded Rust Core session host for Windows Tauri (`StarDiveDesktop.exe`).
 //!
 //! Runs `Client<PrioritizedWsTransport>` on a dedicated worker thread connected
@@ -2892,6 +2893,7 @@ fn ensure_connected_session<'a>(
     // and per-mic DPAPI speaker verification work in OSS/single-shot mode too, while typed
     // turns (`op == "task"`) omit them and `BrainFingerprint::can_serve()` reuses the Brain.
     populate_turn_mic_env(&mut fp, req)?;
+    populate_task_token_limit_env(&mut fp, req);
     if !official && let Some(lang) = allowed_speech_language(req["speechLanguage"].as_str()) {
         fp.extra_env.insert("STARDIVE_SPEECH_LANGUAGE".into(), lang.to_string());
     }
@@ -3077,6 +3079,31 @@ fn ensure_connected_session<'a>(
 // Only a completed task can be saved as a successful interaction.
 fn task_completed(state: Option<&str>, needs_input: bool) -> bool {
     state == Some("done") && !needs_input
+}
+
+const ALLOWED_TASK_TOKEN_LIMITS: [u64; 4] = [0, 1_000_000, 2_000_000, 5_000_000];
+
+fn normalized_task_token_limit(raw: Option<&Value>) -> Option<u64> {
+    let value = raw?;
+    if value.is_null() {
+        return None;
+    }
+    let parsed = value.as_u64()?;
+    ALLOWED_TASK_TOKEN_LIMITS.contains(&parsed).then_some(parsed)
+}
+
+fn populate_task_token_limit_env(fp: &mut BrainFingerprint, req: &Value) {
+    let Some(limit) = normalized_task_token_limit(req.get("taskTokenLimit")) else {
+        return;
+    };
+    // Leave FREEFALL_LIVE_MAX_TOKENS unset for the untouched Unlimited (0) default
+    // so user config.toml `live_max_tokens` is preserved (macOS AppState.swift parity);
+    // export "0" only when the user explicitly chose Unlimited in Settings.
+    let explicit = req["taskTokenLimitExplicit"].as_bool().unwrap_or(false);
+    if limit > 0 || explicit {
+        fp.extra_env
+            .insert("FREEFALL_LIVE_MAX_TOKENS".into(), limit.to_string());
+    }
 }
 
 fn populate_turn_mic_env(fp: &mut BrainFingerprint, req: &Value) -> Result<(), String> {
@@ -4948,18 +4975,7 @@ fn resolve_oss_service(provider: &str, req: &Value, service_home: &Path) -> Resu
     }
 
     if provider == "chatgpt" {
-        let raw_model = req["model"].as_str().unwrap_or("").trim();
-        let spec = if raw_model.is_empty() {
-            "chatgpt:".to_string()
-        } else {
-            format!("chatgpt:{}", validate_model_id("chatgpt", raw_model)?)
-        };
-        return Ok(ResolvedService {
-            provider: "chatgpt".into(),
-            spec,
-            base_url: None,
-            keys: BTreeMap::new(),
-        });
+        return Err("Windows 版本暂不支持 ChatGPT 订阅（Codex CLI），请改选其他模型服务。".into());
     }
 
     if provider == "fake" {
@@ -6550,6 +6566,71 @@ mod tests {
     }
 
     #[test]
+    fn task_token_limit_normalizes_allowlist_and_restarts_brain_when_changed() {
+        assert_eq!(normalized_task_token_limit(None), None);
+        assert_eq!(normalized_task_token_limit(Some(&Value::Null)), None);
+        assert_eq!(normalized_task_token_limit(Some(&json!(0))), Some(0));
+        assert_eq!(normalized_task_token_limit(Some(&json!(1_000_000))), Some(1_000_000));
+        assert_eq!(normalized_task_token_limit(Some(&json!(2_000_000))), Some(2_000_000));
+        assert_eq!(normalized_task_token_limit(Some(&json!(5_000_000))), Some(5_000_000));
+        assert_eq!(normalized_task_token_limit(Some(&json!(-99))), None);
+        assert_eq!(normalized_task_token_limit(Some(&json!(250_000))), None);
+        assert_eq!(normalized_task_token_limit(Some(&json!("1000000"))), None);
+
+        // Untouched default (omitted or taskTokenLimit: 0 without explicit flag) must NOT
+        // export FREEFALL_LIVE_MAX_TOKENS=0 so user config.toml is preserved.
+        let mut fp_live_default = BrainFingerprint::new(RAIXIS_SEED, true);
+        populate_turn_mic_env(
+            &mut fp_live_default,
+            &json!({"op": "live", "micProfile": "default", "speaker": "off"}),
+        )
+        .unwrap();
+        populate_task_token_limit_env(&mut fp_live_default, &json!({"taskTokenLimit": 0}));
+        assert_eq!(fp_live_default.extra_env.get("FREEFALL_LIVE_MAX_TOKENS"), None);
+
+        let mut fp_invalid = BrainFingerprint::new(RAIXIS_SEED, true);
+        populate_task_token_limit_env(
+            &mut fp_invalid,
+            &json!({"taskTokenLimit": -99, "taskTokenLimitExplicit": true}),
+        );
+        assert_eq!(fp_invalid.extra_env.get("FREEFALL_LIVE_MAX_TOKENS"), None);
+
+        // Matching typed task reuses the warm live Brain.
+        let mut fp_task_default = BrainFingerprint::new(RAIXIS_SEED, true);
+        populate_task_token_limit_env(&mut fp_task_default, &json!({}));
+        assert!(fp_live_default.can_serve(&fp_task_default));
+
+        // Setting a finite budget invalidates the Brain fingerprint so the resident
+        // Python Brain restarts cleanly with the updated FREEFALL_LIVE_MAX_TOKENS value.
+        let mut fp_task_capped = BrainFingerprint::new(RAIXIS_SEED, true);
+        populate_task_token_limit_env(&mut fp_task_capped, &json!({"taskTokenLimit": 2_000_000}));
+        assert_eq!(
+            fp_task_capped
+                .extra_env
+                .get("FREEFALL_LIVE_MAX_TOKENS")
+                .map(String::as_str),
+            Some("2000000")
+        );
+        assert!(!fp_live_default.can_serve(&fp_task_capped));
+
+        // Explicitly choosing Unlimited (0) in UI exports "0" and restarts away from a finite cap.
+        let mut fp_task_explicit_zero = BrainFingerprint::new(RAIXIS_SEED, true);
+        populate_task_token_limit_env(
+            &mut fp_task_explicit_zero,
+            &json!({"taskTokenLimit": 0, "taskTokenLimitExplicit": true}),
+        );
+        assert_eq!(
+            fp_task_explicit_zero
+                .extra_env
+                .get("FREEFALL_LIVE_MAX_TOKENS")
+                .map(String::as_str),
+            Some("0")
+        );
+        assert!(!fp_task_capped.can_serve(&fp_task_explicit_zero));
+        assert!(!fp_live_default.can_serve(&fp_task_explicit_zero));
+    }
+
+    #[test]
     fn recorded_audio_precedes_end_without_realtime_drops() {
         use freefall_client_core::media::{self, MediaKind};
         use freefall_client_core::transport::{Incoming, Transport, mem_pair};
@@ -6705,11 +6786,17 @@ mod tests {
         .unwrap();
         assert_eq!(ollama.spec, "ollama:qwen3-vl:4b-instruct");
         assert_eq!(ollama.base_url.as_deref(), Some("http://127.0.0.1:11434/v1"));
-        let chatgpt = resolve_oss_service("chatgpt", &json!({}), &temp).unwrap();
-        assert_eq!(chatgpt.spec, "chatgpt:");
-        assert!(chatgpt.keys.is_empty());
-        let chatgpt_custom = resolve_oss_service("chatgpt", &json!({"model": "gpt-5.4"}), &temp).unwrap();
-        assert_eq!(chatgpt_custom.spec, "chatgpt:gpt-5.4");
+        let Err(chatgpt_err) = resolve_oss_service("chatgpt", &json!({}), &temp) else {
+            panic!("Windows unexpectedly accepted ChatGPT");
+        };
+        assert!(
+            chatgpt_err.contains("Windows") && chatgpt_err.contains("ChatGPT"),
+            "{chatgpt_err}"
+        );
+        let Err(chatgpt_custom_err) = resolve_oss_service("chatgpt", &json!({"model": "gpt-5.4"}), &temp) else {
+            panic!("Windows unexpectedly accepted ChatGPT with a custom model");
+        };
+        assert!(chatgpt_custom_err.contains("ChatGPT"), "{chatgpt_custom_err}");
         let fake = resolve_oss_service("fake", &json!({}), &temp).unwrap();
         assert_eq!(fake.spec, "fake");
         assert!(fake.keys.is_empty());
