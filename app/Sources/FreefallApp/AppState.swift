@@ -454,7 +454,9 @@ final class AppState: ObservableObject {
     }
     /// Live was asked for, but its company is not accepted yet: the
     /// disclosure names it, and accepting turns Live on.
-    @Published var wantsLive = false
+    @Published var wantsLive = false {
+        didSet { flushPendingTaskTokenLimitApply() }
+    }
     /// Who receives data right now (with the Live model while Live is on or asked for).
     var recipientNames: String {
         let recipients = shownRecipients
@@ -818,6 +820,7 @@ final class AppState: ObservableObject {
             session?.confirmCountdown = confirmationWait
             if live { pausedByIdleSilence = false }
             refreshIdleSilenceTimer()
+            flushPendingTaskTokenLimitApply()
         }
     }
     @Published var liveDetail: String?
@@ -989,6 +992,7 @@ final class AppState: ObservableObject {
     }
 
     private var pendingTaskTokenLimitApply = false
+    private var taskTokenLimitFlushSuppressionDepth = 0
     private var lastCommittedTaskTokenLimit: Int
 
     var showsTaskTokenLimitSetting: Bool {
@@ -1004,12 +1008,16 @@ final class AppState: ObservableObject {
         !hasActiveTask
             && turnProgress != .question
             && !listening
+            && !live
+            && !wantsLive
             && !awaitingLiveStart
             && !isPendingLiveConfirmation
+            && !hasDrainingLiveSession
+            && session?.hasDrainingLive != true
     }
 
     func flushPendingTaskTokenLimitApply() {
-        guard pendingTaskTokenLimitApply, canApplyTaskTokenLimitNow else { return }
+        guard taskTokenLimitFlushSuppressionDepth == 0, pendingTaskTokenLimitApply, canApplyTaskTokenLimitNow else { return }
         pendingTaskTokenLimitApply = false
         applyBrainSettings()
     }
@@ -1293,6 +1301,9 @@ final class AppState: ObservableObject {
         didSet { refreshIdleSilenceTimer(forceReset: liveReady) }
     }
     @Published private(set) var drainingLiveTask = false {
+        didSet { flushPendingTaskTokenLimitApply() }
+    }
+    @Published private(set) var hasDrainingLiveSession = false {
         didSet { flushPendingTaskTokenLimitApply() }
     }
     @Published var micBars: Int?
@@ -1607,7 +1618,11 @@ final class AppState: ObservableObject {
                 }
             }
             if oldValue !== session, oldValue != nil { replay.disconnected() }
-            if oldValue !== session && drainingLiveTask { drainingLiveTask = false }
+            if oldValue !== session {
+                if drainingLiveTask { drainingLiveTask = false }
+                let drainingNow = session?.hasDrainingLive == true
+                if hasDrainingLiveSession != drainingNow { hasDrainingLiveSession = drainingNow }
+            }
             if oldValue !== session && brainReportsTranscriptionOff { brainReportsTranscriptionOff = false }
             if oldValue !== session, live, usesStarDive {
                 // Keep a cold start's first words. A replacement session gets
@@ -1617,6 +1632,7 @@ final class AppState: ObservableObject {
                     audioWatchLock.withLock { qwenOpeningAudio = Data() }
                 }
             }
+            flushPendingTaskTokenLimitApply()
         }
     }
     var clientLogs: ClientLogStore = .shared
@@ -2241,6 +2257,16 @@ final class AppState: ObservableObject {
     func acceptDisclosure(connectIfNeeded: Bool = true) {
         let wanted = needsDisclosure  // something tried to connect before
         let liveWanted = wantsLive
+        let deferFlush = liveWanted && connectIfNeeded
+        if deferFlush { taskTokenLimitFlushSuppressionDepth += 1 }
+        defer {
+            if deferFlush {
+                taskTokenLimitFlushSuppressionDepth -= 1
+                if taskTokenLimitFlushSuppressionDepth == 0 {
+                    flushPendingTaskTokenLimitApply()
+                }
+            }
+        }
         consent.accept(shownRecipients)
         needsDisclosure = false
         wantsLive = false
@@ -2509,6 +2535,7 @@ final class AppState: ObservableObject {
 
     /// A key or the model changed: restart the brain we started so it picks them up.
     func brainSettingsChanged() {
+        pendingTaskTokenLimitApply = false
         endDoubaoLive()
         // Before the consent (a brain left from the first look), never connect:
         // connect() would ask for the disclosure, and accepting it would start
@@ -2833,6 +2860,16 @@ final class AppState: ObservableObject {
             guard let self, let s, self.session === s, case .closing = self.replay else { return }
             self.replay.stop(waitForReply: false)
         }
+        let drainingLiveNow = s.hasDrainingLive
+        if hasDrainingLiveSession != drainingLiveNow {
+            hasDrainingLiveSession = drainingLiveNow
+        }
+        s.events.drainingLiveChanged = { [weak self, weak s] active in
+            guard let self, let s, self.session === s else { return }
+            if self.hasDrainingLiveSession != active {
+                self.hasDrainingLiveSession = active
+            }
+        }
         s.events.drainingTaskChanged = { [weak self, weak s] active in
             guard let self, let s, self.session === s else { return }
             if self.drainingLiveTask != active {
@@ -2913,6 +2950,7 @@ final class AppState: ObservableObject {
                 self.progress(.idle)
                 if self.answer == nil { self.showProblem(Self.localizeLiveError(reason), pane: .models) }
             }
+            self.flushPendingTaskTokenLimitApply()
         }
         var writtenTask: String?
         s.events.overlayMark = { [weak self, weak s] mark in
@@ -3943,9 +3981,17 @@ final class AppState: ObservableObject {
             if notify { session?.stopLive(keepTask: false) }
             if label == .working || label == .thinking { label = .paused }
             progress(.idle)
+            flushPendingTaskTokenLimitApply()
             return
         }
         let preserveTask = keepTask && hasActiveTask
+        taskTokenLimitFlushSuppressionDepth += 1
+        defer {
+            taskTokenLimitFlushSuppressionDepth -= 1
+            if taskTokenLimitFlushSuppressionDepth == 0 {
+                flushPendingTaskTokenLimitApply()
+            }
+        }
         voiceRetry?.cancel()
         voiceRetry = nil
         voiceRetryCount = 0
