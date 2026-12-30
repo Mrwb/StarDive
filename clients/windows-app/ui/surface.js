@@ -395,10 +395,12 @@
       onChange();
     }
 
-    function performLocalOp(surfaceId, localOp){
+    function performLocalOp(surfaceId, localOp, renderedEntry){
       if (!localOp) return;
-      if (localOp.op === "dismiss"){ dismiss(surfaceId); return; }
       const entry = findEntry(surfaceId);
+      // A clock tick keeps this entry. An upsert replaces it, even with the same ID.
+      if (renderedEntry && entry !== renderedEntry) return;
+      if (localOp.op === "dismiss"){ dismiss(surfaceId); return; }
       if (!entry) return;
       const now = nowFn();
       const cd = entry.countdowns[localOp.target];
@@ -761,7 +763,7 @@
           });
         }
         btn.onclick = () => {
-          if (node.local_op) store.performLocalOp(entry.surface.surfaceId, node.local_op);
+          if (node.local_op) store.performLocalOp(entry.surface.surfaceId, node.local_op, entry);
           else if (node.action) store.triggerAction(entry.surface.surfaceId, node.action);
         };
         return btn;

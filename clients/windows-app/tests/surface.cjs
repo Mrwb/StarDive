@@ -43,6 +43,55 @@ for (const file of ["surface.js", "pinned.js"]){
   assert.equal(/\beval\s*\(/.test(src), false, `${file} must not call eval`);
 }
 
+// Retained local button callbacks belong to a specific card, even if its public ID is reused.
+{
+  const fixture = JSON.parse(fs.readFileSync(path.join(__dirname, "../../../protocol/client-contract/surface_dismiss_cases.json"), "utf8"));
+  assert.equal(fixture.schema, 1);
+  assert.ok(fixture.cases.length > 0);
+  for (const c of fixture.cases){
+    let now = 1;
+    const doc = makeFakeDoc();
+    const store = Surface.createStore({ now: () => now, onAction: () => assert.fail(c.id) });
+    const entry = () => c.pinned ? store.pinned[0] : store.ephemeral;
+    const button = label => {
+      const dom = Surface.renderEntryDom(doc, entry(), store, { compact: c.pinned });
+      return collect(dom, n => n.tagName === "BUTTON" && n.title === label)[0];
+    };
+    const apply = epoch => assert.equal(store.apply({
+      op: "upsert", surface_id: "timer", epoch, fallback_text: "计时",
+      placement: c.pinned ? "corner_pill" : "island", lifecycle: c.pinned ? "pinned" : "ephemeral",
+      components: [
+        { id: "root", type: "Row", children: ["clock", "pause", "reset", "close"] },
+        { id: "clock", type: "Countdown", duration_ms: 10000, sound_on_end: false },
+        { id: "pause", type: "Button", label: "暂停", local_op: { target: "clock", op: "toggle_pause" } },
+        { id: "reset", type: "Button", label: "重置", local_op: { target: "clock", op: "reset" } },
+        { id: "close", type: "Button", label: "关闭", local_op: { target: "surface", op: "dismiss" } },
+      ],
+    }), true, c.id);
+    try {
+      apply(c.epoch);
+      const oldButton = button("关闭"), oldPause = button("暂停"), oldReset = button("重置");
+      if (c.tick){ now += 0.2; store.tickNow(); }
+      if (c.replace) apply(c.next_epoch);
+      const current = entry();
+      oldPause.click();
+      assert.equal(current.countdowns.clock.isPaused, !c.replace, c.id);
+      if (c.replace) button("暂停").click();
+      oldReset.click();
+      assert.equal(current.countdowns.clock.isPaused, c.replace, c.id);
+      if (c.replace) button("重置").click();
+      assert.equal(current.countdowns.clock.isPaused, false, c.id);
+      oldButton.click();
+      assert.equal(Boolean(entry()), c.expect_present, c.id);
+      if (c.expect_present){
+        assert.equal(entry(), current, c.id);
+        button("关闭").click();
+        assert.ok(!entry(), c.id);
+      }
+    } finally { store.dispose(); }
+  }
+}
+
 // 2. Parser rejects unknown components, cycles, and malformed nodes.
 assert.equal(Surface.parseSurface({
   surface_id: "bad", op: "upsert", placement: "island", lifecycle: "ephemeral", fallback_text: "x",

@@ -459,4 +459,63 @@ import Testing
         store.tickNow()
         #expect(store.isCurrent(timer))
     }
+
+    @MainActor
+    @Test func localDismissOnlyAppliesToTheRenderedInstance() throws {
+        struct Fixture: Decodable {
+            struct Case: Decodable {
+                let id: String
+                let pinned: Bool
+                let epoch: Int?
+                let replace: Bool
+                let next_epoch: Int?
+                let tick: Bool
+                let expect_present: Bool
+            }
+
+            let schema: Int
+            let cases: [Case]
+        }
+
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+        let path = root.appendingPathComponent("protocol/client-contract/surface_dismiss_cases.json")
+        let fixture = try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: path))
+        #expect(fixture.schema == 1 && !fixture.cases.isEmpty)
+        for c in fixture.cases {
+            var now = 1.0
+            let store = SurfaceStore(monotonicNow: { now }, playChime: {})
+            var actions = 0
+            store.onAction = { _ in actions += 1 }
+            var card = Self.countdownWire(id: "timer")
+            card.epoch = c.epoch
+            if !c.pinned {
+                card.lifecycle = "ephemeral"
+                card.placement = "island"
+            }
+            store.apply(card)
+            let first = try #require(c.pinned ? store.pinnedSurfaces.first : store.ephemeralSurface)
+            let dismiss = SurfaceLocalOp(target: "surface", op: .dismiss)
+            if c.tick {
+                now += 0.2
+                store.tickNow()
+            }
+            if c.replace {
+                card.epoch = c.next_epoch
+                store.apply(card)
+            }
+            let latest = try #require(c.pinned ? store.pinnedSurfaces.first : store.ephemeralSurface)
+            // The same condition as SurfaceRenderer's local button callback.
+            if store.isCurrent(first) {
+                store.performLocalOp(dismiss, surfaceID: first.id)
+            }
+            #expect(store.isCurrent(latest) == c.expect_present, "Unexpected dismissal in \(c.id)")
+            if c.expect_present {
+                store.performLocalOp(dismiss, surfaceID: latest.id)
+                #expect(!store.isCurrent(latest))
+            }
+            #expect(actions == 0)
+        }
+    }
 }
