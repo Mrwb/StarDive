@@ -151,6 +151,8 @@ Shared cases live in [`arbiter_cases.json`](../../protocol/client-contract/arbit
 
 ## 5. Session Lifecycle, `client.state`, Pacing & Product UX (`R-SESS`, `R-STATE`, `R-TIME`, `R-PROD`)
 
+The planner may include an earlier result only under the existing memory and session rules. Within the same mode it retains at most six tasks for 30 minutes. For a long user-task summary, keep the beginning and end within 400 characters, including the omission marker. If the task or result is sensitive, do not add a tail. This does not add answer-card content, pointer labels, screen coordinates or new data sources.
+
 ### 5.1 Session Handshake & Three-Stop Semantics (`R-SESS-01..13`)
 
 - **Capabilities**: `frame.inspect`, `frame.inspect.region`, `vision.tile_grid`, `live`, `voice.out`, `ui.surface.v1`, `ui.pinned.v1`, plus eligible `seed.direct`, `input.local_confirm`, `input.open_app`, `draw`, `ink.norm1000`. `seed.jev` is strictly explicit opt-in. `seed.direct` follows one rule on both clients (`provider != "raixis" || qwen_realtime`).
