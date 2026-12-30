@@ -1,10 +1,14 @@
 <p align="center">
-  <img src="assets/social-preview-en.png" width="100%" alt="StarDive · Open-source alternative to OpenAI Skydive for macOS & Windows" />
+  <img src="assets/social-preview-en.png" width="100%" alt="StarDive · Open-source OpenAI Skydive &amp; Freefall alternative for macOS &amp; Windows" />
 </p>
 
 <p align="center"><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/globe.svg" width="14" height="14" valign="middle" alt="" /> <b>English</b> · <a href="README.zh-CN.md">简体中文</a></p>
 
-<p align="center">Open-source alternative to <b>OpenAI Skydive</b> for <b>macOS &amp; Windows</b> — native voice &amp; screen desktop AI agent (English &amp; Mandarin)<br />Source builds run with BYOK &amp; local Ollama without sign-in · <a href="#why-stardive">Why StarDive</a> · <a href="#editions">Editions</a> · <a href="#modes">Modes</a> · <a href="#install">Install</a> · <a href="#community">Community</a></p>
+<h1 align="center">StarDive — Open-Source OpenAI Skydive &amp; Freefall Alternative</h1>
+
+<p align="center"><b>One sentence. Hands free.</b><br />Cross-platform <b>Skydive</b> &amp; <b>Freefall</b> desktop voice agent for <b>macOS &amp; Windows</b> — control your screen by voice or text (English &amp; Mandarin).<br />Runs silently in the background without hijacking your cursor, or takes over with your permission and stops on double-<code>Esc</code>.</p>
+
+<p align="center"><b><a href="https://www.starixs.com/downloads/stardive/en">Open the Official StarDive Download Page</a></b> · <a href="#demos">Live Demos</a> · <a href="#why-stardive">Why StarDive</a> · <a href="#editions">Compare Editions</a> · <a href="#modes">How It Works</a> · <a href="#install">Download Guide</a> · <a href="#community">Community</a></p>
 
 <p align="center"><a href="https://github.com/starixs/StarDive/stargazers"><img src="https://img.shields.io/github/stars/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Stars&color=1D4ED8&labelColor=18181B" alt="GitHub Stars" /></a> <a href="https://github.com/starixs/StarDive/network/members"><img src="https://img.shields.io/github/forks/starixs/StarDive?style=flat-square&logo=git&logoColor=white&label=Forks&color=334155&labelColor=18181B" alt="GitHub Forks" /></a> <a href="https://github.com/starixs/StarDive/graphs/contributors"><img src="https://img.shields.io/github/contributors/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Contributors&color=0F766E&labelColor=18181B" alt="Contributors" /></a> <a href="https://github.com/starixs/StarDive/commits/main"><img src="https://img.shields.io/github/commit-activity/w/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Commits&color=0F766E&labelColor=18181B" alt="Commit Activity" /></a> <a href="https://github.com/starixs/StarDive/commits/main"><img src="https://img.shields.io/github/last-commit/starixs/StarDive?style=flat-square&logo=git&logoColor=white&label=Last%20Commit&color=334155&labelColor=18181B" alt="Last Commit" /></a></p>
 
@@ -12,7 +16,52 @@
 
 <p align="center"><a href="https://www.starixs.com/downloads/stardive/en"><img src="https://img.shields.io/badge/Download-macOS%20%C2%B7%20Windows-1D4ED8?style=for-the-badge&logo=apple&logoColor=white&labelColor=111827" height="34" alt="Download Desktop App" /></a> <a href="#quick-start"><img src="https://img.shields.io/badge/Quick%20Start-Setup%20Guide-18181B?style=for-the-badge&logo=readthedocs&logoColor=white&labelColor=334155" height="34" alt="Quick Start" /></a> <a href="https://github.com/starixs/StarDive/discussions"><img src="https://img.shields.io/badge/GitHub-Discussions-0F766E?style=for-the-badge&logo=github&logoColor=white&labelColor=18181B" height="34" alt="GitHub Discussions" /></a> <a href="#community"><img src="https://img.shields.io/badge/QQ-Community-12B7F5?style=for-the-badge&logo=tencentqq&logoColor=white&labelColor=18181B" height="34" alt="QQ Community" /></a> <a href="https://github.com/starixs/StarDive/stargazers"><img src="https://img.shields.io/github/stars/starixs/StarDive?style=for-the-badge&logo=github&logoColor=white&label=GitHub%20Stars&color=1D4ED8&labelColor=18181B" height="34" alt="Star on GitHub" /></a></p>
 
-<p align="center"><sub>macOS Apple Silicon DMG · Windows EXE / MSI · Intel Mac support starting Jan 2027</sub></p>
+<p align="center"><sub>Mac v0.0.30 · macOS 14+ (Apple silicon) · Windows 10 / 11 x64 (v0.0.29) · Separate release<br />macOS Apple Silicon DMG · Windows EXE / MSI · Intel Mac support starting Jan 2027</sub></p>
+
+<a id="demos"></a>
+
+<p align="center">
+  <a href="assets/readme/demo-keynote.mp4">
+    <img src="assets/readme/demo-keynote.webp" width="820" alt="StarDive voice control demo on macOS Keynote: reorder slides, edit title, and start presentation" />
+  </a><br />
+  <sub><b>Voice-Controlled Keynote (20s):</b> "Move the aurora slide to the front" → "Change the title to 'Chasing the Light', then play" · <a href="assets/readme/demo-keynote.mp4">720p MP4</a></sub>
+</p>
+
+<p align="center">
+  <a href="assets/readme/demo-notes.mp4">
+    <img src="assets/readme/demo-notes.webp" width="820" alt="StarDive 6-step end-to-end desktop workflow demo: turn notes into a checklist by voice" />
+  </a><br />
+  <sub><b>6-Step End-to-End Flow (38s):</b> Select shared scope → voice instruction → convert notes into a checklist → follow up &amp; stop anytime · <a href="assets/readme/demo-notes.mp4">720p MP4</a></sub>
+</p>
+
+<details>
+<summary>Preview StarDive General &amp; Shortcuts settings</summary>
+<p align="center">
+  <img src="assets/readme-introduction/general-settings.png" width="760" alt="StarDive General and Shortcuts settings" /><br />
+  <sub>StarDive Agent Island and input settings</sub>
+</p>
+</details>
+
+<br />
+
+<a id="contribute"></a>
+
+## Four Commitments to Developers
+
+1. **Keep the source code public**  
+   We commit to keeping the entire StarDive source code publicly available in perpetuity.
+2. **Maintain the project for the long term**  
+   We will continue to dedicate people and resources to maintaining, updating, and improving StarDive.
+3. **Review every pull request carefully**  
+   We will provide timely feedback and continue to merge valuable improvements.
+4. **Continue supporting domestic &amp; global models**  
+   We will improve speech recognition, screen understanding, and the reliability of desktop actions.
+
+### Feedback
+
+A step that blocks installation, an offline test phrase that is often misrecognized, a new model integration, or Intel Mac compatibility could be the focus of your first pull request.
+
+[Read the Contribution Guide](CONTRIBUTING.md) · [GitHub Discussions](https://github.com/starixs/StarDive/discussions) · [Browse Issues](https://github.com/starixs/StarDive/issues) · [Open a Pull Request](https://github.com/starixs/StarDive/compare)
 
 ---
 
@@ -31,38 +80,48 @@ Built on the public history of Freefall and independently engineered as a cross-
 | **Models, Local ASR &amp; Languages** | **English &amp; Mandarin**; BYOK, **Ollama / vLLM**, Codex CLI, on-device **Qwen3-ASR / SenseVoice / Whisper** | OpenAI models only | Global APIs + Ollama |
 | **Coding Agent Integration (MCP)** | **11 stdio MCP tools** for Claude Code, Cursor &amp; Codex + client-enforced single-screen isolation | None | MCP tools |
 
-<br />
+> Looking for **Freefall for Windows** or a self-hosted **OpenAI Skydive** workflow with local models? StarDive ships native macOS (Swift 6) and Windows (Rust + Tauri 2) apps with zero vendor lock-in.
 
-<h3 align="center">Floating Agent Island, natural interruption, 2 control modes</h3>
+---
 
-<p align="center">Speak directly after a shortcut for immediate execution; switch cleanly between <b>Background</b> and <b>Drive</b>.<br />Includes <b>10s voiceprint enrollment</b>, dual-platform disambiguation picker, auto-pause on lock/idle, and double-<code>Esc</code> instant stop.</p>
+## From a Spoken Request to a Desktop Action
+
+<a id="floating-agent-island-natural-interruption-2-control-modes"></a>
+
+<h3 align="center">Say what you want to do</h3>
+
+<p align="center">Use the keyboard shortcut to open the floating panel. A single command runs when you finish speaking.<br />Switch between silent background operation and user-controlled foreground operation. In continuous voice mode, you can add instructions or interrupt at any time.<br />If several targets are available, select one in the floating panel. Audio capture stops automatically when the screen locks.</p>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-voice-dark.webp" />
-    <source media="(prefers-color-scheme: light)" srcset="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-voice-light.webp" />
-    <img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-voice-light.webp" width="100%" alt="Agent Island and Background / Drive operating modes" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/readme-introduction/agent-island.png" />
+    <img src="assets/readme-introduction/agent-island.png" width="100%" alt="Agent Island and Background / Drive operating modes" />
   </picture>
 </p>
 
 <br />
 
-<h3 align="center">Full action audit trail, client-enforced privacy boundaries</h3>
+<a id="full-action-audit-trail-client-enforced-privacy-boundaries"></a>
 
-<p align="center">Every voice request, target app, approved click, and step duration is recorded and searchable under strict single-screen isolation.<br />Explicit voice requests to look/highlight only block real input; 4-table encryption and overlay stealth protect sensitive screens.</p>
+<h3 align="center">Confirm the Sharing Scope and System Permissions</h3>
+
+<p align="center">Choose one screen to share under strict single-screen isolation—all other displays stay untouched.<br />Use Task History to look up commands, the applications used, and the steps you approved.<br />When your wording signals uncertainty, StarDive automatically blocks keyboard and mouse actions.<br />Click Stop in the floating panel or press <code>Esc</code> twice to take control of your computer at any time.</p>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-history-dark.webp" />
-    <img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-history-light.webp" width="100%" alt="StarDive task history in light and dark modes" />
+    <img src="assets/readme-introduction/task-history.png" width="100%" alt="StarDive task history in light and dark modes" />
   </picture>
 </p>
 
 <br />
 
-<h3 align="center">FastBrain local perception × zero model lock-in</h3>
+<a id="fastbrain-local-perception--zero-model-lock-in"></a>
 
-<p align="center">macOS <b>Swift Metal 32×32</b> tile diffing + Windows <b>30fps</b> local sampling, on-demand 2048px frames, and 16px anti-loop memory.<br />Source builds work without sign-in across cloud BYOK (with custom Base URLs), local Ollama/vLLM, and Codex CLI.</p>
+<h3 align="center">Choose Your Model</h3>
+
+<p align="center">The official release uses a Raixis account out of the box.<br />In a source build, use your own cloud model API key, a custom endpoint, local Ollama/vLLM, or the Codex CLI—with no Raixis sign-in required.</p>
 
 <p align="center">
   <picture>
@@ -77,7 +136,7 @@ Built on the public history of Freefall and independently engineered as a cross-
 
 ## Open-Source Build vs Official Release
 
-Both editions share the public core source code. Pick **BYOK / local freedom** or **one-click hosted setup**:
+Both editions share the same public **Skydive**-style desktop control core. Pick **BYOK / local freedom** or **one-click hosted setup**:
 
 | Dimension | Open-Source Build (From Source) | Official Release (Installer) |
 |---|---|---|
@@ -94,6 +153,8 @@ Both editions share the public core source code. Pick **BYOK / local freedom** o
 <a id="modes"></a>
 
 ## Operating Modes
+
+Unlike foreground-only **Skydive** tools that hijack your cursor, StarDive defaults to silent **Background** control and reserves real mouse/keyboard input for explicit **Drive** mode:
 
 | Mode | Example request | Who acts | Real input | Safety &amp; takeover boundary |
 |---|---|---|---|---|
@@ -127,7 +188,7 @@ Both editions share the public core source code. Pick **BYOK / local freedom** o
 
 ## Architecture
 
-Designed around the real-time streaming interaction paradigm popularized by **OpenAI Skydive**, StarDive separates low-latency local perception, full-duplex voice arbitration, and client-side FinalReviewGate execution across macOS, Windows, and Linux:
+Designed around the real-time streaming interaction paradigm popularized by **OpenAI Skydive** and evolved from **Freefall**’s public core, StarDive separates low-latency local perception, full-duplex voice arbitration, and client-side FinalReviewGate execution across macOS, Windows, and Linux:
 
 <p align="center">
   <img src="assets/readme/architecture-en.png" width="100%" alt="StarDive System Architecture" />
@@ -229,7 +290,7 @@ Open [2048 Classic](https://classic.play2048.co/) in a browser window on your sh
 
 <blockquote>
 
-Run `make venv` and launch stdio MCP (source builds accept `FREEFALL_PROVIDER` for Ollama or BYOK; official builds require `.venv/bin/stardive login`):
+Give Claude Code, Cursor, or Codex a local **Skydive**-style computer-use hand via 11 stdio MCP tools (keeping `freefall_*` tool names compatible with upstream **Freefall**). Run `make venv` and launch stdio MCP (source builds accept `FREEFALL_PROVIDER` for Ollama or BYOK; official builds require `.venv/bin/stardive login`):
 
 ```sh
 FREEFALL_PROVIDER=ollama:qwen3-vl:4b-instruct .venv/bin/stardive mcp
@@ -251,19 +312,6 @@ Run `make venv` once, then use offline checks: `make ui-check` (mock window capt
 </blockquote>
 
 </details>
-
----
-
-<a id="contribute"></a>
-
-## Four Commitments to Developers
-
-1. **All StarDive source code will always remain public.**
-2. We dedicate ongoing engineering resources to maintain and improve StarDive for the long term.
-3. We review every pull request carefully, respond promptly, and merge valuable community improvements.
-4. We continue advancing domestic &amp; global model integration, speech recognition, screen understanding, and reliable desktop execution.
-
-[Contributing guide](CONTRIBUTING.md) · [GitHub Discussions](https://github.com/starixs/StarDive/discussions) · [Pick an issue](https://github.com/starixs/StarDive/issues) · **[Open a pull request](https://github.com/starixs/StarDive/compare)**
 
 ---
 
@@ -319,8 +367,8 @@ StarDive additions and modifications by Starixs are licensed under the [PolyForm
 
 </details>
 
-## [Our position on Anthropic](NOTICE.md#anthropic-en)
+## [Starixs’ Position on Anthropic](NOTICE.md#anthropic-en)
 
-We firmly support the “No Claude” initiative and strongly oppose Anthropic’s restrictions on access to technology and its double standards. We expressly prohibit Anthropic and its affiliates from using Starixs’s original code or documentation for any form of model training, fine-tuning, or evaluation.
+We firmly support the “No Claude” initiative and strongly oppose Anthropic’s technology restrictions and double standards. We expressly prohibit Anthropic and its affiliates from using Starixs’ original code and documentation for any form of model training, fine-tuning, or evaluation.
 
-We strongly condemn Anthropic for benefiting from the work of the global open-source community while invoking safety to erect technological barriers, stifle fair competition, and restrict others’ freedom to innovate. We refuse to support its technological monopoly in any way and call on developers worldwide to join us in resisting these practices.
+We strongly condemn Anthropic for benefiting from the work of the global open-source community while invoking safety to erect technical barriers, suppress fair competition, and restrict innovation by others. We refuse to support its technological monopoly in any form and call on developers worldwide to oppose these practices.
