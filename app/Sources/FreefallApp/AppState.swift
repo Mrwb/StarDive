@@ -3116,7 +3116,9 @@ final class AppState: ObservableObject {
             guard let self, let s, self.session === s else { return }
             self.label = BuddyState(label: l.label)
             switch self.label {
-            case .paused: self.progress(.idle)
+            case .paused:
+                self.feedbackSource = nil
+                self.progress(.idle)
             case .thinking: self.progress(.thinking)
             case .working: self.progress(.working)
             case .listening, .idle:
@@ -3213,10 +3215,33 @@ final class AppState: ObservableObject {
         return CompanionNotice(short: short, full: full)
     }
 
+    // A task error can be followed immediately by stopped and then Listening.
+    // Keep only the existing short notice and its original expiry, never the wire message.
+    private struct FeedbackSource {
+        weak var client: ClientSession?
+        let record: String
+        let run: String
+        let revision: UInt64
+    }
+    @Published private var feedbackSource: FeedbackSource?
+    var stoppedTaskFeedback: String? {
+        guard let source = feedbackSource, let client = source.client, session === client,
+              status == .connected, let key = brainSession, !key.isEmpty,
+              label == .idle || label == .listening, turnProgress == .idle, !hasActiveTask,
+              overlay.model.state == .idle || overlay.model.state == .listening,
+              !answerIsProblem, source.revision == answerRevision, questionOptions.isEmpty,
+              !userInitiatedStop, taskFeedbackID != nil,
+              let task = tasks.first(where: { $0.id == source.record }),
+              source.run.hasPrefix(key + "/"), task.run == source.run,
+              task.state == "stopped", task.needsInput != true else { return nil }
+        return taskFeedbackText
+    }
+
     private var taskFeedbackText: String?
     private func clearTaskFeedback() {
         guard let text = taskFeedbackText else { return }
         taskFeedbackID = nil
+        feedbackSource = nil
         taskFeedbackText = nil
         if barDetail == text { barDetail = "" }
         if overlay.model.confirm == nil, overlay.model.state == .error, overlay.model.labelText == text {
@@ -3240,6 +3265,7 @@ final class AppState: ObservableObject {
     private var taskFeedbackID: UUID?
     private func onSessionError(_ e: ErrorEvent) {
         taskFeedbackID = nil
+        feedbackSource = nil
         if usesRaixis && raixisStatus.isSignedIn && testRun == nil && Self.isAuthOrCreditError(code: e.code, message: e.message) {
             lastTaskCreditRefreshAt = creditRefreshClock()
             refreshRaixisAccount(showError: false)
@@ -3249,6 +3275,10 @@ final class AppState: ObservableObject {
             let ticket = UUID()
             taskFeedbackID = ticket
             taskFeedbackText = text
+            if (e.code == "unverified" || e.code == "stopped"), !userInitiatedStop,
+               let row = current, let run = row.run {
+                feedbackSource = FeedbackSource(client: session, record: row.id, run: run, revision: answerRevision)
+            }
             if usesSeedModel { barDetail = text }
             overlay.model.showError(text)
             DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
@@ -3435,6 +3465,7 @@ final class AppState: ObservableObject {
     }
 
     func stop() {
+        feedbackSource = nil
         userInitiatedStop = true
         lastFailedRequest = nil
         cancelCaptureInput(keepingLive: true)
@@ -4275,6 +4306,7 @@ final class AppState: ObservableObject {
 
     // Dismissing a notification must not clear permission, sharing or approval state.
     func dismissProblemNotice() {
+        feedbackSource = nil
         guard answerIsProblem else { return }
         if barDetail == answer { barDetail = "" }
         answerIsProblem = false

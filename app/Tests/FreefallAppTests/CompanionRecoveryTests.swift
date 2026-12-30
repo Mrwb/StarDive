@@ -189,3 +189,59 @@ extension CompanionRecoveryTests {
         #expect(state.answer == near)
     }
 }
+
+extension CompanionRecoveryTests {
+    @Test(arguments: ["stopped", "unverified"])
+    func restingLabelKeepsTheCurrentShortTaskNotice(_ code: String) throws {
+        let (state, _, _) = app()
+        state.onboarded = true
+        state.tasks = []
+        state.brainSession = "fixture"
+        state.status = .connected
+        state.overlay.model.announceStatus = { _, _ in }
+        let client = ClientSession(config: SessionConfig(), overlay: state.overlay)
+        state.session = client
+        state.wire(client)
+        // Retain the real in-memory task book, without publishing tasks to history or memory.
+        client.events.task = { [weak state] update in
+            guard let state else { return }
+            TaskBook.update(update, session: "fixture", mode: "drive", in: &state.tasks)
+            state.progress(update.state == "active" ? .thinking : .idle)
+        }
+        let island = IslandSession(state: state)
+        func task(_ status: String, at time: Double) throws {
+            let update = TaskUpdated(taskID: "1", state: status, title: "Fixture", origin: "user")
+            client.handle(Envelope(type: EventType.taskUpdated, ts: time, data: try JSONValue.from(update)))
+        }
+        try task("active", at: 1)
+        client.handle(Envelope(type: EventType.labelUpdated, ts: 2, data: ["label": "Thinking"]))
+        island.refresh()
+        #expect(island.phase == .processing)
+
+        let message = code == "stopped" ? "Task stopped: command failed or denied"
+            : "Task ended without verification: No new screen frame after the input."
+        let expected = try #require(CompanionNotice.taskFeedback(code: code, message: message))
+        let error = ErrorEvent(code: code, message: message)
+        client.handle(Envelope(type: EventType.error, ts: 3, data: try JSONValue.from(error)))
+        #expect(state.overlay.model.labelText == expected)
+        try task("stopped", at: 4)
+        client.handle(Envelope(type: EventType.labelUpdated, ts: 5, data: ["label": "Listening"]))
+        // Same main-actor batch. No wall time has passed for the four-second notice.
+        island.refresh()
+        #expect(state.current == nil && state.tasks.first?.state == "stopped")
+        #expect(island.corner?.content == .text(expected))
+        #expect(!state.answerIsProblem && state.answer == nil)
+        #expect(state.pendingText.isEmpty && !state.live && !state.listening)
+        var oldRow = try #require(state.tasks.first)
+        let knownRun = oldRow.run
+        oldRow.run = "fixture/2"
+        state.tasks = [oldRow]
+        #expect(state.stoppedTaskFeedback == nil)
+        oldRow.run = knownRun
+        state.tasks = [oldRow]
+        #expect(state.stoppedTaskFeedback == expected)
+        island.closeCorner()
+        island.refresh()
+        #expect(island.corner == nil)
+    }
+}
