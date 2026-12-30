@@ -96,11 +96,13 @@
       if (src && el.getAttribute("src") !== src) el.setAttribute("src", src);
     });
 
-    // Dual-domain compliance footer: show CN ICP line on stardive.cc or Chinese view
+    // Dual-domain compliance footer: show CN copyright on stardive.cc / Chinese view.
+    // Keep #footerIcp hidden until stardive.cc completes its own ICP filing (do not display starixs.com's ICP number on stardive.cc).
     const showCnFooter = region === "cn" || currentLang === "zh";
+    const SHOW_STARDIVE_CC_ICP = false;
     const icpEl = document.getElementById("footerIcp");
     const copyEl = document.getElementById("footerCopyright");
-    if (icpEl) icpEl.hidden = !showCnFooter;
+    if (icpEl) icpEl.hidden = !(showCnFooter && SHOW_STARDIVE_CC_ICP);
     if (copyEl) copyEl.textContent = showCnFooter ? t("footerCopyrightCn") : t("footerCopyrightGlobal");
 
     listeners.forEach((fn) => fn(currentLang, region, detectedOS));
