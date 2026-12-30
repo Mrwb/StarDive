@@ -1,3 +1,4 @@
+// @contract: docs/design/client-contract.md (§4.2 R-HOLD) & protocol/client-contract/parity_matrix.json — keep macOS/Windows symmetric
 import AppKit
 import ApplicationServices
 import Carbon

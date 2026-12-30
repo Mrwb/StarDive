@@ -4,6 +4,19 @@ import FreefallCore
 import Testing
 @testable import FreefallApp
 
+// Synchronous unit-test taps take the ticket that the view would capture when rendering.
+@MainActor
+private extension AppState {
+    func offersHistoryDraft(_ row: TaskRecord) -> Bool {
+        historyDraftTicket(for: row) != nil
+    }
+
+    func editHistoryDraft(_ row: TaskRecord) -> Bool {
+        guard let ticket = historyDraftTicket(for: row) else { return false }
+        return editHistoryDraft(row, ticket: ticket)
+    }
+}
+
 private final class HistoryDraftPasteboard: PasteboardWriting {
     var writes = 0
     func write(_ text: String) -> Bool { writes += 1; return true }
@@ -18,6 +31,88 @@ private func historyDraftState() -> AppState {
     state.brainSession = "local"
     state.openHistoryDraft = {}
     return state
+}
+
+@MainActor
+@Test(arguments: ["done", "stopped"])
+func historyDraftRequiresTheTicketFromTheDisplayedUpdate(_ terminal: String) throws {
+    let state = historyDraftState()
+    var opened = 0
+    state.openHistoryDraft = { opened += 1 }
+    let update = TaskUpdated(taskID: "1", state: terminal, title: "Open Calendar", origin: "user")
+    state.taskUpdated(update)
+    let row = try #require(state.tasks.first)
+    let old = try #require(state.historyDraftTicket(for: row))
+    state.taskUpdated(TaskUpdated(taskID: "1", state: terminal, title: row.title, origin: "model"))
+    #expect(!state.editHistoryDraft(row, ticket: old))
+    state.taskUpdated(update)
+    let same = try #require(state.tasks.first)
+    #expect(same == row)
+    let fresh = try #require(state.historyDraftTicket(for: same))
+    #expect(fresh != old)
+    #expect(!state.editHistoryDraft(row, ticket: old))
+    #expect(opened == 0 && state.draft.isEmpty)
+    state.draft = " "
+    #expect(!state.editHistoryDraft(same, ticket: fresh))
+    #expect(state.draft == " ")
+    state.draft = ""
+    #expect(state.editHistoryDraft(same, ticket: fresh))
+    #expect(opened == 1 && state.draft == row.title && state.pendingText.isEmpty)
+}
+
+@MainActor
+@Test(arguments: ["done", "stopped"])
+func historyDraftCannotCrossClientReplacement(_ terminal: String) throws {
+    let state = historyDraftState()
+    state.session = ClientSession(config: SessionConfig())
+    defer { state.session = nil }
+    state.taskUpdated(TaskUpdated(taskID: "1", state: terminal, title: "Open Calendar", origin: "user"))
+    let row = try #require(state.tasks.first)
+    let ticket = try #require(state.historyDraftTicket(for: row))
+    state.session = ClientSession(config: SessionConfig())
+    #expect(state.historyDraftTicket(for: row) == nil)
+    #expect(!state.editHistoryDraft(row, ticket: ticket))
+    #expect(state.draft.isEmpty && state.pendingText.isEmpty)
+}
+
+@MainActor
+@Test(arguments: ["done", "stopped"])
+func historyDraftRejectsAmbiguousRows(_ terminal: String) throws {
+    let update = TaskUpdated(taskID: "1", state: terminal, title: "Open Calendar", origin: "user")
+    for duplicateID in [true, false] {
+        let state = historyDraftState()
+        var opened = 0
+        state.openHistoryDraft = { opened += 1 }
+        let a = TaskRecord(id: "a", run: "local/1", title: "Open Calendar", state: terminal,
+                           started: Date(timeIntervalSince1970: 1), mode: "drive")
+        var b = a
+        b.id = duplicateID ? "a" : "b"
+        b.run = duplicateID ? "local/2" : "local/1"
+        b.title = "Open Notes"
+        state.tasks = [b, a]
+        state.taskUpdated(update)
+        let visible = try #require(state.tasks.first)
+        #expect(!state.offersHistoryDraft(visible))
+        #expect(!state.editHistoryDraft(visible))
+        #expect(opened == 0 && state.draft.isEmpty && state.pendingText.isEmpty)
+    }
+}
+
+@MainActor
+@Test(arguments: ["done", "stopped"])
+func historyDraftRejectsChangedOrRestoredRows(_ terminal: String) throws {
+    let state = historyDraftState()
+    let update = TaskUpdated(taskID: "1", state: terminal, title: "Open Calendar", origin: "user")
+    state.taskUpdated(update)
+    let original = try #require(state.tasks.first)
+    state.tasks[0].title = "Open Notes"
+    let changed = try #require(state.tasks.first)
+    #expect(!state.offersHistoryDraft(changed))
+    state.tasks = []
+    state.tasks = [original]
+    #expect(!state.offersHistoryDraft(original))
+    #expect(!state.editHistoryDraft(original))
+    #expect(state.draft.isEmpty)
 }
 
 @MainActor

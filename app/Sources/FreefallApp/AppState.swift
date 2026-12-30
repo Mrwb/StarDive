@@ -454,7 +454,9 @@ final class AppState: ObservableObject {
     }
     /// Live was asked for, but its company is not accepted yet: the
     /// disclosure names it, and accepting turns Live on.
-    @Published var wantsLive = false
+    @Published var wantsLive = false {
+        didSet { flushPendingTaskTokenLimitApply() }
+    }
     /// Who receives data right now (with the Live model while Live is on or asked for).
     var recipientNames: String {
         let recipients = shownRecipients
@@ -786,6 +788,7 @@ final class AppState: ObservableObject {
     }
     @Published var tasks: [TaskRecord] = [] {
         didSet {
+            if tasks.isEmpty { historyDrafts.removeAll() }
             if awaitingLiveStart && current != nil { cancelLiveStart() }
             refreshIdleSilenceTimer()
             flushPendingTaskTokenLimitApply()
@@ -818,6 +821,7 @@ final class AppState: ObservableObject {
             session?.confirmCountdown = confirmationWait
             if live { pausedByIdleSilence = false }
             refreshIdleSilenceTimer()
+            flushPendingTaskTokenLimitApply()
         }
     }
     @Published var liveDetail: String?
@@ -989,6 +993,7 @@ final class AppState: ObservableObject {
     }
 
     private var pendingTaskTokenLimitApply = false
+    private var taskTokenLimitFlushSuppressionDepth = 0
     private var lastCommittedTaskTokenLimit: Int
 
     var showsTaskTokenLimitSetting: Bool {
@@ -1004,12 +1009,16 @@ final class AppState: ObservableObject {
         !hasActiveTask
             && turnProgress != .question
             && !listening
+            && !live
+            && !wantsLive
             && !awaitingLiveStart
             && !isPendingLiveConfirmation
+            && !hasDrainingLiveSession
+            && session?.hasDrainingLive != true
     }
 
     func flushPendingTaskTokenLimitApply() {
-        guard pendingTaskTokenLimitApply, canApplyTaskTokenLimitNow else { return }
+        guard taskTokenLimitFlushSuppressionDepth == 0, pendingTaskTokenLimitApply, canApplyTaskTokenLimitNow else { return }
         pendingTaskTokenLimitApply = false
         applyBrainSettings()
     }
@@ -1295,6 +1304,9 @@ final class AppState: ObservableObject {
     @Published private(set) var drainingLiveTask = false {
         didSet { flushPendingTaskTokenLimitApply() }
     }
+    @Published private(set) var hasDrainingLiveSession = false {
+        didSet { flushPendingTaskTokenLimitApply() }
+    }
     @Published var micBars: Int?
     @Published var barDetail = ""
     @Published var settingsPane: SettingsView.Pane? = .general
@@ -1302,7 +1314,13 @@ final class AppState: ObservableObject {
     var showHistory: () -> Void = {}
     var openHistoryDraft: (() -> Void)?
     // History on disk has no origin. Never infer authorship from a saved title.
-    private var draftableHistoryIDs = Set<String>()
+    private struct HistoryDraft {
+        let run: String
+        let title: String
+        let state: String
+        let ticket = UUID()
+    }
+    private var historyDrafts: [String: HistoryDraft] = [:]
     var showGuide: () -> Void = {}
     var showFeedback: (UserFeedback.Context) -> Void = { _ in }
     @Published var feedbackContext = UserFeedback.Context(source: .menuBar)
@@ -1364,19 +1382,25 @@ final class AppState: ObservableObject {
         TaskBook.update(history, session: brainSession, mode: mode.rawValue, in: &tasks)
 
         let run = TaskBook.run(session: brainSession, task: t.task_id)
-        guard let row = tasks.first(where: { $0.run == run }) else { return }
-        draftableHistoryIDs.remove(row.id)
-        guard brainSession != nil, t.startedByUser, t.routine == nil, !firstLook, demo != .running,
+        let rows = tasks.filter { $0.run == run }
+        let ids = Set(tasks.map(\.id))
+        historyDrafts = historyDrafts.filter { ids.contains($0.key) && $0.value.run != run }
+        for row in rows { historyDrafts[row.id] = nil }
+        guard rows.count == 1, let row = rows.first, !row.id.isEmpty, !t.task_id.isEmpty,
+              tasks.filter({ $0.id == row.id }).count == 1,
+              brainSession != nil, t.startedByUser, t.routine == nil, !firstLook, demo != .running,
               t.state == "done" || t.state == "stopped", t.needs_input != true,
               history.title == t.title, HistoryText.draftTitle(t.title) != nil else { return }
-        draftableHistoryIDs.insert(row.id)
-        if draftableHistoryIDs.count > tasks.count { draftableHistoryIDs.formIntersection(tasks.map(\.id)) }
+        historyDrafts[row.id] = HistoryDraft(run: run, title: row.title, state: row.state)
     }
 
-    func offersHistoryDraft(_ task: TaskRecord) -> Bool {
-        guard let session = brainSession, !session.isEmpty else { return false }
-        return task.run?.hasPrefix(session + "/") == true && draftableHistoryIDs.contains(task.id)
-            && (task.state == "done" || task.state == "stopped") && task.needsInput != true
+    func historyDraftTicket(for task: TaskRecord) -> UUID? {
+        guard let session = brainSession, !session.isEmpty, let source = historyDrafts[task.id],
+              source.run.hasPrefix(session + "/"), task.run == source.run, task.title == source.title,
+              task.state == source.state, task.needsInput != true else { return nil }
+        let matches = tasks.filter { $0.id == task.id || $0.run == source.run }
+        guard matches.count == 1, matches.first == task else { return nil }
+        return source.ticket
     }
 
     var canOpenHistoryDraft: Bool {
@@ -1396,9 +1420,8 @@ final class AppState: ObservableObject {
     }
 
     @discardableResult
-    func editHistoryDraft(_ displayed: TaskRecord) -> Bool {
-        guard canOpenHistoryDraft, canRestoreDraft, offersHistoryDraft(displayed),
-              tasks.first(where: { $0.id == displayed.id }) == displayed,
+    func editHistoryDraft(_ displayed: TaskRecord, ticket: UUID) -> Bool {
+        guard canOpenHistoryDraft, canRestoreDraft, historyDraftTicket(for: displayed) == ticket,
               let text = HistoryText.draftTitle(displayed.title), let openHistoryDraft else { return false }
         draft = text
         openHistoryDraft()
@@ -1642,6 +1665,7 @@ final class AppState: ObservableObject {
     }
     var session: ClientSession? {
         didSet {
+            if oldValue !== session { historyDrafts.removeAll() }
             if let prev = oldValue, prev !== session {
                 lastSessionMediaStats = DiagnosticReport.MediaStats(
                     sentFrames: prev.connection.sentFrames,
@@ -1658,7 +1682,11 @@ final class AppState: ObservableObject {
                 }
             }
             if oldValue !== session, oldValue != nil { replay.disconnected() }
-            if oldValue !== session && drainingLiveTask { drainingLiveTask = false }
+            if oldValue !== session {
+                if drainingLiveTask { drainingLiveTask = false }
+                let drainingNow = session?.hasDrainingLive == true
+                if hasDrainingLiveSession != drainingNow { hasDrainingLiveSession = drainingNow }
+            }
             if oldValue !== session && brainReportsTranscriptionOff { brainReportsTranscriptionOff = false }
             if oldValue !== session, live, usesStarDive {
                 // Keep a cold start's first words. A replacement session gets
@@ -1668,6 +1696,7 @@ final class AppState: ObservableObject {
                     audioWatchLock.withLock { qwenOpeningAudio = Data() }
                 }
             }
+            flushPendingTaskTokenLimitApply()
         }
     }
     var clientLogs: ClientLogStore = .shared
@@ -1719,7 +1748,7 @@ final class AppState: ObservableObject {
     /// The brain session task and command ids belong to (set on connect).
     var brainSession: String? {
         didSet {
-            if oldValue != brainSession { draftableHistoryIDs.removeAll() }
+            if oldValue != brainSession { historyDrafts.removeAll() }
             flushPendingTaskTokenLimitApply()
         }
     }
@@ -2295,6 +2324,16 @@ final class AppState: ObservableObject {
     func acceptDisclosure(connectIfNeeded: Bool = true) {
         let wanted = needsDisclosure  // something tried to connect before
         let liveWanted = wantsLive
+        let deferFlush = liveWanted && connectIfNeeded
+        if deferFlush { taskTokenLimitFlushSuppressionDepth += 1 }
+        defer {
+            if deferFlush {
+                taskTokenLimitFlushSuppressionDepth -= 1
+                if taskTokenLimitFlushSuppressionDepth == 0 {
+                    flushPendingTaskTokenLimitApply()
+                }
+            }
+        }
         consent.accept(shownRecipients)
         needsDisclosure = false
         wantsLive = false
@@ -2563,6 +2602,7 @@ final class AppState: ObservableObject {
 
     /// A key or the model changed: restart the brain we started so it picks them up.
     func brainSettingsChanged() {
+        pendingTaskTokenLimitApply = false
         endDoubaoLive()
         // Before the consent (a brain left from the first look), never connect:
         // connect() would ask for the disclosure, and accepting it would start
@@ -2887,6 +2927,16 @@ final class AppState: ObservableObject {
             guard let self, let s, self.session === s, case .closing = self.replay else { return }
             self.replay.stop(waitForReply: false)
         }
+        let drainingLiveNow = s.hasDrainingLive
+        if hasDrainingLiveSession != drainingLiveNow {
+            hasDrainingLiveSession = drainingLiveNow
+        }
+        s.events.drainingLiveChanged = { [weak self, weak s] active in
+            guard let self, let s, self.session === s else { return }
+            if self.hasDrainingLiveSession != active {
+                self.hasDrainingLiveSession = active
+            }
+        }
         s.events.drainingTaskChanged = { [weak self, weak s] active in
             guard let self, let s, self.session === s else { return }
             if self.drainingLiveTask != active {
@@ -2967,6 +3017,7 @@ final class AppState: ObservableObject {
                 self.progress(.idle)
                 if self.answer == nil { self.showProblem(Self.localizeLiveError(reason), pane: .models) }
             }
+            self.flushPendingTaskTokenLimitApply()
         }
         var writtenTask: String?
         s.events.overlayMark = { [weak self, weak s] mark in
@@ -3997,9 +4048,17 @@ final class AppState: ObservableObject {
             if notify { session?.stopLive(keepTask: false) }
             if label == .working || label == .thinking { label = .paused }
             progress(.idle)
+            flushPendingTaskTokenLimitApply()
             return
         }
         let preserveTask = keepTask && hasActiveTask
+        taskTokenLimitFlushSuppressionDepth += 1
+        defer {
+            taskTokenLimitFlushSuppressionDepth -= 1
+            if taskTokenLimitFlushSuppressionDepth == 0 {
+                flushPendingTaskTokenLimitApply()
+            }
+        }
         voiceRetry?.cancel()
         voiceRetry = nil
         voiceRetryCount = 0

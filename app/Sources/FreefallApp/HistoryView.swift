@@ -293,10 +293,10 @@ struct HistoryView: View {
                             }
                         }
                     }
-                    if state.offersHistoryDraft(task) {
+                    if let ticket = state.historyDraftTicket(for: task) {
                         Button {
                             guard Self.detailTask(from: state.tasks, matching: query, selection: selection) == task else { return }
-                            state.editHistoryDraft(task)
+                            state.editHistoryDraft(task, ticket: ticket)
                         } label: {
                             Label(tr("将指令放入草稿", "Edit request as draft"), systemImage: "square.and.pencil")
                         }

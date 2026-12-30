@@ -1,3 +1,4 @@
+//! @contract: docs/design/client-contract.md (§2,§4-§6) & protocol/client-contract/error_codes.json,parity_matrix.json — keep Windows/macOS symmetric
 //! One client session with the brain: send single-screen frames, run the
 //! brain's commands through the mode gate, answer confirmations and queries.
 //!
@@ -2652,14 +2653,6 @@ impl<T: Transport> Client<T> {
                     Some((
                         "local_ax_guard_cancelled",
                         format!("即将执行高风险快捷键「{label}」，确认仅执行本次操作？"),
-                    ))
-                } else if let Some(del_label) = sensitive
-                    .then(|| ax_guard::match_sensitive_delete_key(&line, &held))
-                    .flatten()
-                {
-                    Some((
-                        "local_ax_guard_cancelled",
-                        format!("即将执行删除按键（{del_label}），确认仅执行本次操作？"),
                     ))
                 } else if let Some(label) = send_chord {
                     // Match macOS ClientSession (`sendChordRisk`): Ctrl/Cmd+Return
