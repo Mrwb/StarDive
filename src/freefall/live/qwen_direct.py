@@ -118,7 +118,7 @@ from ..stardive.memory_policy import (
 )
 from ..stardive.pointer_trail import HumanPointerTrail
 from ..stardive.private_replay import PrivateReplay
-from ..stardive.progress import TaskProgress
+from ..stardive.progress import TaskProgress, shortcut_signature
 from freefall.ui_surface import (
     CAP_UI_SURFACE,
     SurfaceValidationError,
@@ -8147,9 +8147,7 @@ class QwenDirectLiveAgent:
                 # Compare only acknowledged inputs locally. Keep arguments out of receipts and traces.
                 if step_inputs is not None and step.sent and not step.not_executed:
                     if parsed.verb == "press":
-                        keys = parsed.args["keys"]
-                        mods = sorted(k for k in keys if k in MODIFIERS)
-                        step_inputs.append("+".join(mods + [k for k in keys if k not in MODIFIERS]))
+                        step_inputs.append(shortcut_signature(parsed.args["keys"]))
                     elif parsed.verb == "drag":
                         # Distinct grid points may round to the same complete path on the client.
                         step_inputs.append(parsed.raw)
