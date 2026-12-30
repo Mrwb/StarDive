@@ -265,11 +265,21 @@ def test_progress_keeps_rgb_shortcut_decode_errors_visible():
             raise OSError("cannot decode prior image")
         return decode(detector, raw)
 
-    with patch.object(TileDiffDetector, "_luma_grid", fail_once), pytest.raises(OSError, match="prior image"):
-        TaskProgress().evaluate_step(
+    def compare(changed_tiles):
+        changed = bytes([88]) * (3 * changed_tiles)
+        return TaskProgress().evaluate_step(
             verbs=["click"],
             before_jpeg=before,
             after_jpeg=after,
             before_rgb=bytes(TILE_GRID_RGB_BYTES),
-            after_rgb=bytes([88]) * TILE_GRID_RGB_BYTES,
+            after_rgb=changed.ljust(TILE_GRID_RGB_BYTES, b"\0"),
         )
+
+    with patch.object(TileDiffDetector, "_luma_grid", fail_once):
+        # A broad RGB change now resolves both progress checks without the prior JPEG.
+        assert compare(TILE_GRID_LUMA_BYTES).progressed
+        assert not failed
+        # Eight tiles trigger the RGB shortcut but still need the local-change check.
+        with pytest.raises(OSError, match="prior image"):
+            compare(8)
+        assert failed
