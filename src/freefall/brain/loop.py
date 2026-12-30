@@ -594,6 +594,7 @@ class Brain:
         self.task_from_partial = False
         self._done_summary: str | None = None
         self._deadline: float | None = None
+        self._last_move_or_release_t: float | None = None  # local screenshot history only
         self._last_dispatch_t: float | None = None
         self._last_dispatch_client_t: float | None = None  # the client's own clock (ack `at`)
         self._last_posted_client_t: float | None = None  # same, for _last_mutating_cmd only
@@ -1689,6 +1690,9 @@ class Brain:
             self._held_at = hold_at if cmd.verb == "hold" else None
         elif cmd.verb == "release" and cmd.args.get("key") == "all" and res.error is None:
             self._held_at = None
+        if cmd.verb in ("move", "release") and res.posted_t is not None:
+            # Keep before/after images without making these lines wait for an app response.
+            self._last_move_or_release_t = res.posted_t
         if cmd.verb in MUTATING:
             # Wait for the last dispatch, including any clipboard preview.
             # The no-change check tracks the last successful app input (#263): its
@@ -2060,7 +2064,9 @@ class Brain:
                 t.feedback_t = request_t
         if len(frames) > 1 and not self.cfg.app_client:
             # Compact only the outgoing screenshots. Keep the ring and all zooms.
-            history = [a for a, b in pairwise(frames) if not _repeated_capture(a, b, self._last_dispatch_t)]
+            boundaries = self._last_dispatch_t, self._last_move_or_release_t
+            last_input = max((t for t in boundaries if t is not None), default=None)
+            history = [a for a, b in pairwise(frames) if not _repeated_capture(a, b, last_input)]
             frames = [*history, frames[-1]]
         coordinate_image = len(frames)
         if self.extra_images:
@@ -3537,11 +3543,16 @@ class Brain:
         cancelled = None
         if self._held_at is not None or self._moving_back:
             cancelled = await self._let_go_bounded(why)
-        released = self.executor.release_all()
-        if released:
-            self.print(f"released held input: {' '.join(e.describe() for e in released)}")
+        self._release_remaining_input()
         if cancelled is not None:
             raise cancelled
+
+    def _release_remaining_input(self) -> None:
+        released = self.executor.release_all()
+        if released:
+            if self.cfg.frames_per_turn > 1 and not self.cfg.app_client:
+                self._last_move_or_release_t = self.clock.now()
+            self.print(f"released held input: {' '.join(e.describe() for e in released)}")
 
     async def run(self, task: str) -> RunResult:
         """Run a task. Held keys and buttons are released however it ends,
@@ -3699,9 +3710,7 @@ class Brain:
                 break
             if self.interrupted.is_set():
                 await self._let_go_before_exit("interrupted")
-                released = self.executor.release_all()
-                if released:
-                    self.print(f"released held input: {' '.join(e.describe() for e in released)}")
+                self._release_remaining_input()
                 self.print("interrupted: waiting for the user to be idle for 1.5 s")
                 while self.user_idle and self.user_idle() < 1.5 and not self.killswitch.stopped:
                     await asyncio.sleep(0.1)

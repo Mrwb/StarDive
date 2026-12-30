@@ -134,3 +134,43 @@ def test_heartbeat_keeps_distinct_observations():
         marked = {"backend": "fixture", key: 1}
         assert not _repeated_capture(replace(first, meta=marked), second, None)
         assert not _repeated_capture(first, replace(second, meta=marked), None)
+
+
+@pytest.mark.parametrize("line", ["move 70 45", "release shift", ""], ids=["move", "release", "takeover"])
+def test_local_heartbeats_do_not_cross_moves_or_key_up(monkeypatch, line):
+    from test_brain import make
+
+    as_brain_host(monkeypatch, "macos")
+    brain, provider, backend, _ = make([f"hold shift\n{line}\n", 'done "OK"\n'], frames_per_turn=3, verify_done=False)
+    brain.ring = FrameRing(3)
+    first = screen(0.5, 80)
+    first.meta = {"backend": "fixture"}
+    brain.ring.push(first)
+    now = first.t
+    monkeypatch.setattr(brain.clock, "now", lambda: now)
+
+    def heartbeat():
+        nonlocal now
+        now += 2
+        brain.ring.push(replace(first, t=now, changed=False))
+        return 2  # user idle after the interrupted turn released Shift
+
+    execute = brain.executor.execute
+
+    async def dispatch(cmd, frame):
+        nonlocal now
+        now += 0.05
+        result = await execute(cmd, frame)
+        if cmd.verb in ("hold", "move", "release"):
+            heartbeat()
+        if cmd.verb == "hold" and not line:
+            brain.interrupt()
+        return result
+
+    brain.user_idle = heartbeat
+    brain.executor.execute = dispatch
+    with closing(brain.tasks):
+        assert asyncio.run(brain.run("Explain the sample")).status == "done"
+    assert [call["images"] for call in provider.calls] == [1, 3]
+    assert [e.kind for e in backend.posted].count("key_up") == 1
+    assert brain._last_dispatch_t == first.t + 0.05
