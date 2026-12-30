@@ -121,7 +121,9 @@ def test_hold_key_release_key_dsl_and_wire_translation():
 
     # Valid modifier keys canonicalize cleanly across aliases.
     assert parse_dsl_line("hold_key ctrl") == ActionCommand("hold_key", {"key": "control"}, raw="hold_key ctrl")
-    assert parse_dsl_line("release_key ctrl") == ActionCommand("release_key", {"key": "control"}, raw="release_key ctrl")
+    assert parse_dsl_line("release_key ctrl") == ActionCommand(
+        "release_key", {"key": "control"}, raw="release_key ctrl"
+    )
     assert parse_dsl_line("hold shift") == ActionCommand("hold_key", {"key": "shift"}, raw="hold shift")
     assert parse_dsl_line("release alt") == ActionCommand("release_key", {"key": "option"}, raw="release alt")
     assert parse_dsl_line("按住 cmd") == ActionCommand("hold_key", {"key": "cmd"}, raw="按住 cmd")
@@ -214,6 +216,12 @@ def test_on_demand_prompt_slimming():
         ("partial", ["release shift"]),
         ("late_held", ["release shift"]),
         ("preexisting", ["release shift"]),
+        ("held_at_send", ["release shift"]),
+        ("client_noop", ["release shift"]),
+        ("unknown_delivery", ["release shift"]),
+        ("held_again", ["release shift"]),
+        ("report_gap", []),
+        ("no_initial_state", ["release shift"]),
         ("switched_during_release", ["release shift"]),
         ("unverified", []),
         ("detached_close", []),
@@ -221,6 +229,7 @@ def test_on_demand_prompt_slimming():
         ("changed_before_send", []),
         ("ended_before_send", []),
         ("paused_before_send", []),
+        ("cleared_before_send", []),
     ],
 )
 def test_only_release_this_turns_acknowledged_modifiers(monkeypatch, platform, channel, case, expected):
@@ -245,6 +254,9 @@ def test_only_release_this_turns_acknowledged_modifiers(monkeypatch, platform, c
         class Client:
             async def send(self, raw):
                 event = json.loads(raw)
+                if case == "held_at_send" and event["type"] == "computer.label.updated" and not held:
+                    held.append("control")
+                    await s.receive(json.dumps({"type": "client.state", "data": {"held": held}}))
                 if event["type"] != "computer.commands":
                     return
                 (item,) = event["data"]["cmds"]
@@ -258,7 +270,12 @@ def test_only_release_this_turns_acknowledged_modifiers(monkeypatch, platform, c
                         s.held.add("control")
                     if case == "switched_during_release":
                         agent._interrupt_seq += 1
-                result = {"cmd_id": item["cmd_id"], "ok": True, "observed": {"via": "hid-events"}}
+                result = {"cmd_id": item["cmd_id"], "ok": True, "at": s.clock.now(), "observed": {"via": "hid-events"}}
+                if item["line"] == "hold control":
+                    if case == "client_noop":
+                        result["observed"] = {"via": "noop"}
+                    elif case == "unknown_delivery":
+                        result.pop("observed")
                 await s.receive(json.dumps({"type": "computer.command.results", "data": {"results": [result]}}))
                 await s.receive(json.dumps({"type": "client.state", "data": {"held": held}}))
 
@@ -275,10 +292,17 @@ def test_only_release_this_turns_acknowledged_modifiers(monkeypatch, platform, c
         else:
             s.live = agent
         try:
-            await s.receive(json.dumps({"type": "client.state", "data": {"held": held}}))
+            if case != "no_initial_state":
+                await s.receive(json.dumps({"type": "client.state", "data": {"held": held}}))
             for key in ("control", "shift"):
                 cmd = parse_dsl_line("hold_key " + key)
                 assert await agent._dispatch_dsl(cmd, frame, time.monotonic()) == ("held", "continue")
+            # The page-progress check needs to see even a modifier we did not acquire.
+            assert agent._held_keys == ["control", "shift"]
+            if case in ("held_again", "report_gap"):
+                interrupted = {"held": ["shift"]} if case == "held_again" else {}
+                await s.receive(json.dumps({"type": "client.state", "data": interrupted}))
+                await s.receive(json.dumps({"type": "client.state", "data": {"held": held}}))
             if case == "partial":
                 await s.receive(json.dumps({"type": "client.state", "data": {"held": ["shift"]}}))
             elif case == "late_held":
@@ -297,6 +321,8 @@ def test_only_release_this_turns_acknowledged_modifiers(monkeypatch, platform, c
                     await fresh()
                     if case == "changed_before_send":
                         agent._interrupt_seq += 1
+                    elif case == "cleared_before_send":
+                        s.held.clear()
                     else:
                         await s.label("Listening" if case == "ended_before_send" else "Paused")
 

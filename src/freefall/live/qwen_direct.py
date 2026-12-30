@@ -1,3 +1,4 @@
+# @contract: docs/design/client-contract.md (§1.2,§5) & protocol/client-contract/budget_params.json,parity_matrix.json — keep Brain/macOS/Windows symmetric
 """Qwen live conversation. Product input uses the shared StarDive session gate."""
 
 from __future__ import annotations
@@ -84,7 +85,6 @@ from freefall.stardive.context import (
     ContextManager,
     KeychainUnavailableError,
     TurnRecord,
-    _contains_sensitive_intent,
     classify_utterance,
     compact_lines_budget,
     contains_sensitive_secret,
@@ -118,7 +118,7 @@ from ..stardive.memory_policy import (
 )
 from ..stardive.pointer_trail import HumanPointerTrail
 from ..stardive.private_replay import PrivateReplay
-from ..stardive.progress import TaskProgress
+from freefall.stardive.progress import TaskProgress, action_command_signature
 from freefall.ui_surface import (
     CAP_UI_SURFACE,
     SurfaceValidationError,
@@ -778,7 +778,7 @@ class _LiveContext(ContextManager):
     def queue_turn(self, turn: TurnRecord, text: str, receipt: str, *, generation: int | None = None) -> None:
         if generation is not None and generation != self._rev:
             return
-        sensitive = _contains_sensitive_intent(turn.user_text) or self._current_turn_sensitive()
+        sensitive = self._current_turn_sensitive(turn)
         scrub = batch_redactor()
         turn.user_text = sanitize_memory_text(turn.user_text, scrub=scrub)
         turn.assistant_text = sanitize_memory_text(text, redact_type_lines=sensitive, scrub=scrub)
@@ -1039,6 +1039,12 @@ class _LiveContext(ContextManager):
             if target_store.path == ":memory:":
                 persist_one()
                 return
+            if step is not None:
+                # Let ready stop/disable callbacks run before dispatching a disk turn.
+                # Check again under the store lock if revocation races the worker.
+                await asyncio.sleep(0)
+                if rev != self._rev:
+                    return
             result = await asyncio.to_thread(persist_one)
             if step is not None and result is not None and rev == self._rev:
                 self._record_archive_id(step, result)
@@ -1277,7 +1283,7 @@ class QwenDirectLiveAgent:
         self._opened: tuple[str, str | None] | None = None
         self._opened_windows_wire: dict[str, Any] | None = None
         self._held_keys: list[str] = []
-        self._held_by: tuple[object, ...] | None = None
+        self._modifier_claims: dict[str, tuple[tuple[object, ...], int]] = {}
         self._custom_system_prompt = system_prompt
         self._memory_revoked = False
         self._closed = False
@@ -1864,24 +1870,82 @@ class QwenDirectLiveAgent:
             return None
         return turn, self._interrupt_seq, s.live is self, s.job, s.current, s.ws, s.owner_proof, authority
 
+    def _observe_modifier_hold(self, key: str, step) -> None:
+        """Only a posted hold on a previously free key can grant cleanup rights."""
+        s = self.s
+        if s.modifier_epochs is None or key in s.held or key in s.state.get("held", ()):
+            return
+        owner = self._modifier_owner()
+        if owner is None:
+            return
+        prior = step.command_observer
+        first_report = None
+
+        def observe(item, reply):
+            nonlocal first_report
+            if prior is not None:
+                prior(item, reply)
+            if item is not None:
+                # A state update may have arrived while awaiting fresh() or the Working label.
+                if s.modifier_epochs is not None and key not in s.state.get("held", ()):
+                    first_report = s.state_seq + 1
+                return
+            observed = reply.get("observed") if reply and reply.get("ok") is True else None
+            if (
+                first_report is not None
+                and isinstance(observed, dict)
+                and observed.get("via") in ("hid-events", "pid-events")
+                and ("posted" not in observed or observed["posted"] == "1")
+                and owner == self._modifier_owner()
+            ):
+                self._modifier_claims[key] = (owner, first_report)
+
+        step.command_observer = observe
+
     async def _release_held_keys(self) -> None:
         """Only the owning turn may unwind modifiers still held by this client."""
-        owner = self._held_by
-        if owner is None or owner[0] is not asyncio.current_task():
+        if not self._held_keys or self._active_turn is not asyncio.current_task():
             return
-        keys, self._held_keys, self._held_by = self._held_keys, [], None
+        keys, self._held_keys = self._held_keys, []
+        claims, self._modifier_claims = self._modifier_claims, {}
+        owner = self._modifier_owner()
+        if owner is None:
+            return
         from ..server.dispatch import LiveStep
 
+        # Keep all acknowledged holds for progress tracking, but never claim a pre-existing one.
         reported = self.s.held.intersection(self.s.state.get("held", ()))
-        for key in reversed(keys):
-            if key not in reported or key not in self.s.held:
+
+        def still_owned(key: str) -> bool:
+            # A later reappearance of the same key is a different hold.
+            epochs = self.s.modifier_epochs
+            return epochs is not None and claims.get(key) == (owner, epochs.get(key))
+
+        owned = {k for k in keys if k in reported and still_owned(k)}
+        if not owned:
+            return
+        pending = self._pending_confirm
+        if pending is not None:
+            # Preserve the dialogue handoff. Never release a different turn's key or a mouse button.
+            if owned != self.s.held:
+                return
+
+        for key in ["all"] if pending is not None else reversed(keys):
+            if key != "all" and (key not in owned or key not in self.s.held):
                 continue
 
             def current(key: str = key) -> bool:
+                held = self.s.state.get("held", ())
+                if key == "all":
+                    # Gate finalization can already have removed this command's keys.
+                    if set(held) != owned or not self.s.held.issubset(owned) or not all(map(still_owned, owned)):
+                        return False
+                elif key not in held or not still_owned(key):
+                    return False
                 return (
                     owner == self._modifier_owner()
+                    and self._pending_confirm is pending
                     and self.s.status in ("Working", "Thinking")
-                    and key in self.s.state.get("held", ())
                     and (not self._opened or self._target_valid())
                     and not (self._opened_windows_wire or {}).get("needs_ax_verify")
                 )
@@ -1899,7 +1963,8 @@ class QwenDirectLiveAgent:
             # On 3.11 wait_for would create a child task, losing the acting turn.
             with suppress(Exception):
                 async with asyncio.timeout(1.5):
-                    await self.s.live_act([f"release {key}"], step=step)
+                    required = owned if key == "all" else {key}
+                    await self.s.live_act([f"release {key}"], step=step, require_held=required)
 
     async def close(self) -> None:
         try:
@@ -4896,6 +4961,7 @@ class QwenDirectLiveAgent:
                 frame_ts = step_t0
                 step_remapped_lines: list[str] = []
                 step_verbs: list[str] = []
+                step_action_sigs: list[str] = []
                 turn_steps += 1
                 scaled: ScaledFrame | None = None
                 if audio_only_confirm_step:
@@ -5493,6 +5559,7 @@ class QwenDirectLiveAgent:
                     turn_rec=turn_rec,
                     executed=executed,
                     step_verbs=step_verbs,
+                    step_action_sigs=step_action_sigs,
                     step_click_points=step_click_points,
                     step_crop_box=step_crop_box,
                     step_crop_region=step_crop_region,
@@ -5707,6 +5774,8 @@ class QwenDirectLiveAgent:
                             **({"action_id": ev.action_id} if self.replay else {}),
                         )
                         step_verbs.append(cmd.verb)
+                        if sig := action_command_signature(cmd):
+                            step_action_sigs.append(sig)
                         turn_verbs.append(cmd.verb)
                         if cmd.verb == "inspect":
                             turn_model_inspect += 1
@@ -6876,6 +6945,7 @@ class QwenDirectLiveAgent:
                 verdict = progress.evaluate_step(
                     verbs=step_verbs,
                     receipts=executed,
+                    action_signatures=step_action_sigs,
                     before_jpeg=raw_frame.jpeg,
                     after_jpeg=after_frame.jpeg if after_frame is not None else None,
                     before_luma=frame_tile_grid_luma(raw_frame),
@@ -8073,13 +8143,8 @@ class QwenDirectLiveAgent:
             pre_open_bundle = raw_pre_bundle if isinstance(raw_pre_bundle, str) and raw_pre_bundle else None
             try:
                 held_key = parsed.args.get("key") if parsed.verb == "hold" else None
-                claim = None
-                if (
-                    held_key in MODIFIERS
-                    and held_key not in self.s.held
-                    and held_key not in self.s.state.get("held", ())
-                ):
-                    claim = self._modifier_owner()
+                if held_key in MODIFIERS and held_key not in self._held_keys:
+                    self._observe_modifier_hold(held_key, step)
                 began_ai = self._begin_ai_pointer_move(parsed.verb, parsed.args, raw_frame)
                 dispatch_t = self.s.clock.now()
                 try:
@@ -8160,18 +8225,13 @@ class QwenDirectLiveAgent:
                     return step.error, "failed"
                 if parsed.verb == "release":
                     rel_key = str(parsed.args.get("key", ""))
-                    if rel_key in self._held_keys and self._held_by == self._modifier_owner():
+                    if rel_key in self._held_keys:
                         self._held_keys.remove(rel_key)
-                        if not self._held_keys:
-                            self._held_by = None
+                        self._modifier_claims.pop(rel_key, None)
                     return "released", "continue"
                 if parsed.verb == "hold":
-                    if step.sent and claim is not None and claim == self._modifier_owner():
-                        if self._held_by != claim:
-                            self._held_keys.clear()
-                            self._held_by = claim
-                        if held_key not in self._held_keys:
-                            self._held_keys.append(held_key)
+                    if held_key and held_key not in self._held_keys:
+                        self._held_keys.append(held_key)
                     return "held", "continue"
                 if parsed.verb not in MUTATING:
                     return "dispatched", "continue"

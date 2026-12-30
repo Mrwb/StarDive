@@ -22,6 +22,7 @@ from io import BytesIO
 from PIL import Image
 
 from .. import draw, instant
+from ..act.keys import MODIFIERS
 from ..app_notes import AppNotes
 from ..instructions import load as load_instructions
 from ..audio import local_speech
@@ -601,6 +602,8 @@ class Session:
         self.serial = 0
         self.sent_cmd_id = None  # the last cmd_id sent in computer.commands (dispatch.py)
         self.pending = {}
+        self._pending_confirms: dict[str, str] = {}
+        self.background_target: dict[str, str] | None = None
         self.audio = bytearray()
         self._talk_seq = 0
         self._last_talk_pcm: float | None = None
@@ -632,6 +635,8 @@ class Session:
         self.focus_moved_t = 0.0
         self.focus_moved_serial = 0
         self.held = set()
+        # Per-modifier continuity, independent of other keys or pointer-only changes.
+        self.modifier_epochs: dict[str, int] | None = None
         # Text typed since the last Return, for the whole session: every task,
         # MCP act and Live act gets a fresh gate, and a command typed in one
         # and run by a Return in the next is still checked (gate.TypedLine).
@@ -796,6 +801,8 @@ class Session:
     async def label(self, value, *, nack_id=None):
         if value in ("Paused", "Listening"):
             self.held.clear()
+            if self.modifier_epochs:
+                self.modifier_epochs = None
         # Two stops can bracket new PCM even when the label has not changed.
         if value != self.status or (value == "Paused" and "audio.fallback_id" in self.capabilities):
             self.status = value
@@ -804,8 +811,9 @@ class Session:
     async def request(self, key, kind, timeout, **data):
         future = self.pending[key] = asyncio.get_running_loop().create_future()
         live = self.live
-        if kind == "confirm.request" and isinstance(live, (ArkConversation, SeedRealtimeAgent)):
-            if live.begin_confirmation(key):
+        if kind == "confirm.request":
+            self._pending_confirms[key] = str(data.get("summary") or "")
+            if isinstance(live, (ArkConversation, SeedRealtimeAgent)) and live.begin_confirmation(key):
                 data["voice"] = True
         try:
             await self.emit(kind, **data)
@@ -815,8 +823,10 @@ class Session:
             return None
         finally:
             self.pending.pop(key, None)
-            if kind == "confirm.request" and isinstance(live, (ArkConversation, SeedRealtimeAgent)):
-                live.end_confirmation(key)
+            if kind == "confirm.request":
+                self._pending_confirms.pop(key, None)
+                if isinstance(live, (ArkConversation, SeedRealtimeAgent)):
+                    live.end_confirmation(key)
 
     def resolve(self, key, value):
         future = self.pending.get(key)
@@ -1715,6 +1725,18 @@ class Session:
                     # brain could not transcribe (`speech_fallback`): handled
                     # as speech, with the pointer from its input.audio.end.
                     await self.heard(d["text"])
+                elif not replay and not required and self._pending_confirms:
+                    from freefall.live import spoken_decision
+
+                    confirm_id, summary = next(reversed(self._pending_confirms.items()))
+                    decision = spoken_decision.decide_confirmation(d["text"], summary)
+                    if decision is not None:
+                        self.resolve(confirm_id, decision)
+                    else:
+                        await self.emit(
+                            "say",
+                            text="当前有待确认操作，请回复「同意」确认，或「取消」拒绝。",
+                        )
                 else:
                     live_provider = d.get("live_provider")
                     if live_provider is not None and not isinstance(live_provider, str):
@@ -1773,6 +1795,12 @@ class Session:
                 self.state.pop("frontmost_bundle", None)
                 # A newer state without coordinates must not refresh an old pointer.
                 self.state.pop("pointer", None)
+                # A missing held report breaks ownership without relaxing the existing gate.
+                if "held" not in d:
+                    self.modifier_epochs = None
+                elif self.modifier_epochs is None or held != self.state.get("held"):
+                    previous = self.modifier_epochs or {}
+                    self.modifier_epochs = {k: previous.get(k, self.state_seq + 1) for k in held if k in MODIFIERS}
                 self.state.update(d)
                 self.state_t = time.monotonic()
                 self.state_seq += 1
@@ -4303,7 +4331,7 @@ class Session:
         finally:
             self.acting, self.acting_owner = False, None
 
-    async def live_act(self, lines, *, step=None):
+    async def live_act(self, lines, *, step=None, require_held: set[str] | None = None):
         """Live tool `act`: the same path as MCP act (safety gate, modes).
 
         Takes the one acting turn before the first await. Otherwise a typed
@@ -4344,6 +4372,8 @@ class Session:
                 if step and (
                     len(lines) != 1
                     or self.local
+                    # Check after fresh() but before the gate removes the keys for the release.
+                    or (require_held is not None and not require_held.issubset(self.held))
                     or not step.valid(
                         self,
                         typing=windows_step and lines[0].startswith("type "),
@@ -4407,6 +4437,7 @@ class Session:
 
     async def stop(self, notify=True, *, nack_id=None):
         async with self._stop_lock:
+            self.background_target = None
             _log.info(
                 "session_stop session_id=%s task_id=%s mode=%s notify=%s nack=%s",
                 self.id,

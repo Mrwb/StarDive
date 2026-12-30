@@ -1732,3 +1732,69 @@ def test_unverified_desktop_effect_preserves_unknown_receipt():
     from freefall.live.seed_trace import error_code
 
     assert error_code("effect_unknown") == "effect_unknown"
+
+
+@pytest.mark.parametrize("foreign", [False, True])
+def test_qwen_direct_release_held_keys_preserves_pending_confirm_token(foreign):
+    from freefall.live.qwen_direct import QwenDirectLiveAgent
+    from test_qwen_direct_session import _StubAdapter
+    from test_qwen_live_control import Client
+
+    async def run():
+        confirmation = "cfm_" + "a" * 16
+
+        class Peer(Client):
+            async def send(self, raw):
+                event = json.loads(raw)
+                if event["type"] == "live.transcript" and event["data"].get("kind") == "question":
+                    self.pending = agent._pending_confirm
+                if event["type"] != "computer.commands":
+                    return await super().send(raw)
+                (item,) = event["data"]["cmds"]
+                if item["line"].startswith("release "):
+                    self.cleanup_fields = set(item)
+                self.commands.append(item["line"])
+                ack = {"cmd_id": item["cmd_id"], "ok": True, "at": s.clock.now(), "observed": {"via": "hid-events"}}
+                if item["line"].startswith("click "):
+                    ack.update(
+                        ok=False,
+                        error="local_ax_guard_confirm",
+                        observed={
+                            "via": "none",
+                            "posted": "0",
+                            "confirm_token": confirmation,
+                            "confirm_summary": "Synthetic confirmation",
+                        },
+                    )
+                if item["line"] == "release all":
+                    held.clear()
+                elif item["line"].startswith("hold "):
+                    held.append(item["line"].split()[1])
+                await s.receive(json.dumps({"type": "computer.command.results", "data": {"results": [ack]}}))
+                await s.receive(json.dumps({"type": "client.state", "data": {"held": held}}))
+
+        peer = Peer("fixture")
+        s = peer.session
+        s.owner, s.owner_proof = True, "fixture"
+        s.capabilities = {"seed.direct"}
+        held = ["option"] if foreign else []
+        adapter = _StubAdapter(["hold_key shift\nhold_key control\nclick 500 500\n"])
+        agent = s.live = QwenDirectLiveAgent(s, adapter=adapter, db_path=":memory:", native_vad=False)
+        try:
+            agent._active_turn = asyncio.current_task()
+            peer.frame(1)
+            await s.receive(json.dumps({"type": "client.state", "data": {"held": held}}))
+            await agent._run_utterance(bytes(640))
+            assert agent._held_keys == []
+            assert agent._pending_confirm is not None and agent._pending_confirm is peer.pending
+            assert agent._pending_confirm.token == confirmation
+            assert peer.commands[:3] == ["hold shift", "hold control", "click 320 200"]
+            assert peer.commands[3:] == ([] if foreign else ["release all"])
+            if not foreign:
+                assert peer.cleanup_fields.isdisjoint({"confirm_token", "confirm_handoff"})
+        finally:
+            agent._active_turn = s.live = None
+            await agent.close()
+            await s.close()
+
+    asyncio.run(run())
