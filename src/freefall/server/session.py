@@ -1297,10 +1297,13 @@ class Session:
             # Check the catalog off the event loop. Automatic selection may
             # skip a failed startup, never a failed decode of this recording.
             excluded = {self.cfg.stt}
+            choose = local_speech.downloaded
+            if automatic and self.cfg.stt_language:
+                choose = partial(choose, language_hint=self.cfg.stt_language)
             while True:
                 check_recording()
                 selection = excluded if automatic else self.cfg.stt
-                spec = await asyncio.to_thread(local_speech.downloaded, exclude=selection)
+                spec = await asyncio.to_thread(choose, exclude=selection)
                 check_recording()
                 if spec is None or spec in excluded or not is_local(spec):
                     raise
