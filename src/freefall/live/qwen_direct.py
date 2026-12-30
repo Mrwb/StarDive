@@ -1,3 +1,4 @@
+# @contract: docs/design/client-contract.md (§1.2,§5) & protocol/client-contract/budget_params.json,parity_matrix.json — keep Brain/macOS/Windows symmetric
 """Qwen live conversation. Product input uses the shared StarDive session gate."""
 
 from __future__ import annotations
@@ -84,7 +85,6 @@ from freefall.stardive.context import (
     ContextManager,
     KeychainUnavailableError,
     TurnRecord,
-    _contains_sensitive_intent,
     classify_utterance,
     compact_lines_budget,
     contains_sensitive_secret,
@@ -118,7 +118,7 @@ from ..stardive.memory_policy import (
 )
 from ..stardive.pointer_trail import HumanPointerTrail
 from ..stardive.private_replay import PrivateReplay
-from ..stardive.progress import TaskProgress
+from freefall.stardive.progress import TaskProgress, action_command_signature
 from freefall.ui_surface import (
     CAP_UI_SURFACE,
     SurfaceValidationError,
@@ -778,7 +778,7 @@ class _LiveContext(ContextManager):
     def queue_turn(self, turn: TurnRecord, text: str, receipt: str, *, generation: int | None = None) -> None:
         if generation is not None and generation != self._rev:
             return
-        sensitive = _contains_sensitive_intent(turn.user_text) or self._current_turn_sensitive()
+        sensitive = self._current_turn_sensitive(turn)
         scrub = batch_redactor()
         turn.user_text = sanitize_memory_text(turn.user_text, scrub=scrub)
         turn.assistant_text = sanitize_memory_text(text, redact_type_lines=sensitive, scrub=scrub)
@@ -1039,6 +1039,12 @@ class _LiveContext(ContextManager):
             if target_store.path == ":memory:":
                 persist_one()
                 return
+            if step is not None:
+                # Let ready stop/disable callbacks run before dispatching a disk turn.
+                # Check again under the store lock if revocation races the worker.
+                await asyncio.sleep(0)
+                if rev != self._rev:
+                    return
             result = await asyncio.to_thread(persist_one)
             if step is not None and result is not None and rev == self._rev:
                 self._record_archive_id(step, result)
@@ -1862,13 +1868,25 @@ class QwenDirectLiveAgent:
             return
         from ..server.dispatch import LiveStep
 
+        if self._pending_confirm is not None:
+            # Release stuck modifiers via `release all` while a Gate 4 confirm_token is
+            # awaiting user verbal approval so client confirmation state is never wiped.
+            parsed = parse_line("release all", width=frame.width, height=frame.height)
+            if isinstance(parsed, Command):
+                with suppress(Exception):
+                    step = LiveStep(frame, self.s.mode, epoch=self._interrupt_seq)
+                    async with asyncio.timeout(1.5):
+                        await self.s.dispatch(parsed, step)
+            return
+
         for k in keys:
             parsed = parse_line(f"release {k}", width=frame.width, height=frame.height)
             if not isinstance(parsed, Command):
                 continue
             with suppress(Exception):
                 step = LiveStep(frame, self.s.mode, epoch=self._interrupt_seq)
-                await asyncio.wait_for(self.s.dispatch(parsed, step), timeout=1.5)
+                async with asyncio.timeout(1.5):
+                    await self.s.dispatch(parsed, step)
 
     async def close(self) -> None:
         try:
@@ -4865,6 +4883,7 @@ class QwenDirectLiveAgent:
                 frame_ts = step_t0
                 step_remapped_lines: list[str] = []
                 step_verbs: list[str] = []
+                step_action_sigs: list[str] = []
                 turn_steps += 1
                 scaled: ScaledFrame | None = None
                 if audio_only_confirm_step:
@@ -5462,6 +5481,7 @@ class QwenDirectLiveAgent:
                     turn_rec=turn_rec,
                     executed=executed,
                     step_verbs=step_verbs,
+                    step_action_sigs=step_action_sigs,
                     step_click_points=step_click_points,
                     step_crop_box=step_crop_box,
                     step_crop_region=step_crop_region,
@@ -5676,6 +5696,8 @@ class QwenDirectLiveAgent:
                             **({"action_id": ev.action_id} if self.replay else {}),
                         )
                         step_verbs.append(cmd.verb)
+                        if sig := action_command_signature(cmd):
+                            step_action_sigs.append(sig)
                         turn_verbs.append(cmd.verb)
                         if cmd.verb == "inspect":
                             turn_model_inspect += 1
@@ -6845,6 +6867,7 @@ class QwenDirectLiveAgent:
                 verdict = progress.evaluate_step(
                     verbs=step_verbs,
                     receipts=executed,
+                    action_signatures=step_action_sigs,
                     before_jpeg=raw_frame.jpeg,
                     after_jpeg=after_frame.jpeg if after_frame is not None else None,
                     before_luma=frame_tile_grid_luma(raw_frame),

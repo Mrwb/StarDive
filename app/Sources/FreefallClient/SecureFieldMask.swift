@@ -1,3 +1,4 @@
+// @contract: docs/design/client-contract.md (§4.2 R-HOLD) & protocol/client-contract/parity_matrix.json — keep macOS/Windows symmetric
 import AppKit
 import ApplicationServices
 import Carbon
@@ -49,6 +50,7 @@ public final class SecureFieldMask: @unchecked Sendable {
         case webFieldUnknown = "frame held: the focused field in a web page could not be checked"
         case webPageTooLarge = "frame held: the web page is too large to check for password fields"
         case webPageHidden = "frame held: the web page shows no content to Accessibility"
+        case windowScanPending = "frame held: scanning a newly visible window for password fields"
 
         /// What the overlay says: "a password field" only when one is focused.
         public var overlayText: String {
@@ -59,6 +61,7 @@ public final class SecureFieldMask: @unchecked Sendable {
             case .webFieldUnknown: return "StarDive can't check this page for password fields. Click into the page to continue."
             case .webPageTooLarge: return "This page is too large to check for password fields. Click into a field to continue."
             case .webPageHidden: return "StarDive can't see this page's content, so it can't check it for password fields."
+            case .windowScanPending: return "Checking a newly visible window for password fields…"
             }
         }
     }
@@ -89,7 +92,17 @@ public final class SecureFieldMask: @unchecked Sendable {
     }
     private var cappedLogged = Set<pid_t>()
     var now: () -> Double = { ProcessInfo.processInfo.systemUptime }
-    var background: (@escaping () -> Void) -> Void = { DispatchQueue.global(qos: .utility).async(execute: $0) }
+    private var customBackground = false
+    var background: (@escaping () -> Void) -> Void = { DispatchQueue.global(qos: .utility).async(execute: $0) } {
+        didSet { customBackground = true }
+    }
+    /// Bounded wait on frame #1 of a newly visible non-own app so password fields are masked
+    /// before the first frame leaves the host. Deferred-queue unit tests automatically skip
+    /// synchronous waiting unless they opt in via `waitForUnseen = true`.
+    var initialScanWait: TimeInterval = 0.08
+    /// Maximum initial-scan hold window per newly seen PID so hung apps never stall capture.
+    var initialScanGrace: TimeInterval = 0.35
+    var waitForUnseen: Bool? = nil
     let ttl = 0.5
     /// Maximum distinct visible window owners scanned per shared display.
     static let maxVisibleScanPIDs = 6
@@ -105,6 +118,7 @@ public final class SecureFieldMask: @unchecked Sendable {
     /// their masked password fields when focus moves across apps.
     private typealias CachedScan = (at: Double, rects: [CGRect], page: Int?, prior: [CGRect])
     private var lastByPID: [pid_t: CachedScan] = [:]
+    private var unseenFirstSeenByPID: [pid_t: Double] = [:]
     private var scanningPIDs = Set<pid_t>()
     private var pageChecks: [Int: (at: Double, result: PageCheck)] = [:]
     private var pageChecking = Set<Int>()
@@ -154,42 +168,62 @@ public final class SecureFieldMask: @unchecked Sendable {
         let pageHold = webPage.flatMap { self.pageHold($0) }
         guard !targetPIDs.isEmpty else { return pageHold.map { .hold($0) } ?? .mask(out) }
         let targetSet = Set(targetPIDs)
+        let ownPID = getpid()
+        let shouldWaitUnseen = waitForUnseen ?? (!customBackground && initialScanWait > 0)
         var known: [CGRect] = []
-        var due: [(pid: pid_t, page: Int?, previous: CachedScan?)] = []
+        var previousWebScan: (at: Double, rects: [CGRect])?
+        var duePIDs: [pid_t] = []
+        var unseenPIDs: [pid_t] = []
         lock.lock()
         let t = now()
         lastByPID = lastByPID.filter { targetSet.contains($0.key) || t - $0.value.at < Self.visibleScanRetention }
+        unseenFirstSeenByPID = unseenFirstSeenByPID.filter { targetSet.contains($0.key) && lastByPID[$0.key] == nil }
         for pid in targetPIDs {
-            // The page applies only to the front (or fallback top) app.
-            let page = pid == targetPIDs.first ? webPage : nil
-            let cached = lastByPID[pid]
-            let samePage = page != nil && cached?.page == page
-            let age = cached.map { t - $0.at } ?? .infinity
-            if let cached {
+            if let cached = lastByPID[pid] {
                 known += cached.rects
-                if samePage, age < ttl { known += cached.prior }
-            }
-            if age >= ttl, scanningPIDs.insert(pid).inserted {
-                due.append((pid, page, samePage ? cached : nil))
+                if pid == targetPIDs.first, let webPage, cached.page == webPage {
+                    if t - cached.at < ttl { known += cached.prior }
+                    previousWebScan = (cached.at, cached.rects)
+                }
+                if !scanningPIDs.contains(pid), t - cached.at >= ttl {
+                    scanningPIDs.insert(pid)
+                    duePIDs.append(pid)
+                }
+            } else {
+                if pid != ownPID {
+                    if unseenFirstSeenByPID[pid] == nil { unseenFirstSeenByPID[pid] = t }
+                    unseenPIDs.append(pid)
+                }
+                if !scanningPIDs.contains(pid) {
+                    scanningPIDs.insert(pid)
+                    duePIDs.append(pid)
+                }
             }
         }
         lock.unlock()
-        for (pid, page, previous) in due {
+        let unseenSet = Set(unseenPIDs)
+        let initialGroup = shouldWaitUnseen && !unseenPIDs.isEmpty ? DispatchGroup() : nil
+        for pid in duePIDs {
+            let page = pid == targetPIDs.first ? webPage : nil
+            let previous = page == nil ? nil : previousWebScan
+            let trackInitial = initialGroup != nil && unseenSet.contains(pid)
+            if trackInitial { initialGroup?.enter() }
             let refresh: @Sendable () -> Void = { [self] in
+                defer { if trackInitial { initialGroup?.leave() } }
                 let found = scan(pid)
-                let finished = now()
-                // A newly clean page can still show the old pixels. Carry only
-                // missing bounds from the last actual scan, never its prior masks.
+                // A new scan can precede the last visible pixels. Carry only missing
+                // bounds from the previous real scan, never its extra masks.
                 var prior: [CGRect] = []
-                if let previous, finished - previous.at < pageTTL,
-                   !previous.rects.isEmpty, previous.rects != found.rects {
+                if let previous, !previous.rects.isEmpty, previous.rects != found.rects,
+                   now() - previous.at < pageTTL {
                     let present = Set(found.rects.map { NSValue(rect: $0) })
                     prior = previous.rects.compactMap {
                         present.contains(NSValue(rect: $0)) ? nil : $0.insetBy(dx: -4, dy: -4)
                     }
                 }
                 lock.lock()
-                lastByPID[pid] = (finished, found.rects, page, prior)
+                lastByPID[pid] = (now(), found.rects, page, prior)
+                unseenFirstSeenByPID.removeValue(forKey: pid)
                 scanningPIDs.remove(pid)
                 let first = found.capped && cappedLogged.insert(pid).inserted
                 lock.unlock()
@@ -203,11 +237,26 @@ public final class SecureFieldMask: @unchecked Sendable {
             // check needs, so capture stalled on "may be a password field".
             // Our own windows are scanned on main; other apps stay in the
             // background. The focus check, the mask and every hold are unchanged.
-            if pid == getpid() {
+            if pid == ownPID {
                 DispatchQueue.main.async(execute: refresh)
             } else {
                 background(refresh)
             }
+        }
+        if let initialGroup {
+            _ = initialGroup.wait(timeout: .now() + max(0, initialScanWait))
+            var holdForUnseen = false
+            lock.lock()
+            let afterT = now()
+            for pid in unseenPIDs {
+                if let fresh = lastByPID[pid] {
+                    known += fresh.rects
+                } else if let started = unseenFirstSeenByPID[pid], afterT - started < initialScanGrace {
+                    holdForUnseen = true
+                }
+            }
+            lock.unlock()
+            if holdForUnseen { return .hold(.windowScanPending) }
         }
         if let pageHold { return .hold(pageHold) }
         out += known
