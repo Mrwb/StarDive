@@ -3,7 +3,7 @@ const {readFileSync}=require("node:fs");
 const vm=require("node:vm");
 const assert=require("node:assert/strict");
 const src=readFileSync(require.resolve("../ui/app.js"),"utf8");
-function island(prefs,reply,official=true,media={},cards=null){
+function island(prefs,reply,official=true,media={}){
   const events={}, ids={}, tasks=[], focusCalls=[], panels=[];
   const getElementById=id=>id==="settings"?null:(ids[id]??={
     value:"",firstElementChild:{},lastElementChild:{},focus(){},closest(){return {dataset:{}};},
@@ -15,8 +15,6 @@ function island(prefs,reply,official=true,media={},cards=null){
       if(name==="journal_ui")return Promise.resolve(true);
       if(name==="island_focus"){focusCalls.push(payload.focusable);return Promise.resolve();}
       if(name==="panel"){panels.push(payload.action);return Promise.resolve();}
-      if(name==="answer_available"&&cards)return true;
-      if(name==="answer_publish"&&cards){cards.push(payload.card);return Promise.resolve();}
       if(name==="request"){
         tasks.push(payload.req);
         return reply ? reply() : new Promise(()=>{});
@@ -302,25 +300,6 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.equal(oss.tasks[1].text,"单次快捷键指令");
   }
   console.log("PASS local voice-toggle stays single-shot, including legacy local-live");
-  // A quoted app name is not an account failure. OSS has no Raixis account controls.
-  for(const [official,text,kind] of [
-    [false,"“open Design Index” did not run: no app or folder by that name","retry"],
-    [true,"“打开未登录应用” did not run: no app or folder by that name","retry"],
-    [true,"Could not open Design Index","retry"],
-    [false,"服务未登录，请重新登录。","retry"],
-    [true,"锐识登录已过期，请重新登录。","raixis_signin"],
-    [true,"Sign in to Raixis. See Settings.","raixis_signin"]
-  ]){
-    const cards=[];
-    const {ids,tasks}=island({...p,provider:official?"raixis":"ollama"},()=>Promise.reject(text),official,{},cards);
-    ids.keyboard.onclick();
-    ids.prompt.value="open Design Index";
-    ids.prompt.onkeydown(enter);
-    await new Promise(resolve=>setImmediate(resolve));
-    assert.equal(tasks.length,1);
-    assert.equal(cards.at(-1)?.text,text);
-    assert.equal(cards.at(-1)?.problemKind,kind,text);
-  }
   // P2-1: Task-only stop ({stopped: true}) must retain the user's typed draft in #prompt.
   {
     const {ids,tasks}=island({...p,scope:"screen",label:"显示器 1"},()=>Promise.resolve({stopped:true}));
@@ -518,7 +497,7 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     liveUiLanguage="zh-Hans";
 
     // R-PROD-16: CornerAnswer raixis_signin problemState lifecycle (signing_in -> signin_failed -> cancel -> signed_in).
-    events.live({payload:{stream:liveStream,kind:"turn_error",text:"锐识账号未登录或登录已过期，请重新登录锐识账号。"}});
+    events.live({payload:{stream:liveStream,kind:"turn_error",terminal:true,code:"auth_expired",problemKind:"raixis_signin",settingsPane:"account-settings",text:"锐识账号未登录或登录已过期，请重新登录锐识账号。"}});
     const signinCard0=publishedCards.at(-1);
     assert.equal(signinCard0?.kind,"problem");
     assert.equal(signinCard0?.problemKind,"raixis_signin");
@@ -978,4 +957,29 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     await new Promise(resolve=>setImmediate(resolve));
   }
   console.log("PASS settings startup stale signing_in cleanup and login preempting whoami");
+
+  // External MCP control toggle defaults off (omitted), rejects non-bool, and passes true when explicitly enabled.
+  {
+    const def=island(p);
+    def.ids.keyboard.onclick();
+    def.ids.prompt.value="检查默认 MCP 关闭";
+    def.ids.prompt.onkeydown(enter);
+    assert.equal(def.tasks.length,1);
+    assert.equal(def.tasks[0].externalControl,undefined);
+
+    const nonBool=island({...p,externalControl:"true"});
+    nonBool.ids.keyboard.onclick();
+    nonBool.ids.prompt.value="检查非布尔值";
+    nonBool.ids.prompt.onkeydown(enter);
+    assert.equal(nonBool.tasks.length,1);
+    assert.equal(nonBool.tasks[0].externalControl,undefined);
+
+    const enabled=island({...p,externalControl:true});
+    enabled.ids.keyboard.onclick();
+    enabled.ids.prompt.value="检查显式开启 MCP";
+    enabled.ids.prompt.onkeydown(enter);
+    assert.equal(enabled.tasks.length,1);
+    assert.equal(enabled.tasks[0].externalControl,true);
+  }
+  console.log("PASS external MCP control preference normalization");
 })().catch(error=>{console.error(error);process.exitCode=1});

@@ -325,6 +325,40 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   assert.match(await page.innerText("#summary"),/开始共享时鼠标所在屏幕/);
   assert.equal(await page.locator('#modes button.active').getAttribute("data-mode"),"drive");
   assert.equal(await page.inputValue("#pace"),"1");
+  assert.equal(await page.isVisible("#taskTokenLimitSection"),true);
+  assert.equal(await page.inputValue("#taskTokenLimit"),"0");
+  assert.equal(await page.evaluate(()=>Boolean(JSON.parse(localStorage.prefs||"{}").taskTokenLimitExplicit)),false);
+  assert.deepEqual(await page.locator("#taskTokenLimit option").allTextContents(),["无限制（默认）","100 万 Token","200 万 Token","500 万 Token"]);
+  await page.selectOption("#taskTokenLimit","2000000");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).taskTokenLimit),2000000);
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).taskTokenLimitExplicit),true);
+  await page.evaluate(()=>{
+    localStorage.setItem("task-token-limit-busy","1");
+    dispatchEvent(new StorageEvent("storage",{key:"task-token-limit-busy",oldValue:"0",newValue:"1"}));
+  });
+  assert.equal(await page.isDisabled("#taskTokenLimit"),true);
+  await page.evaluate(()=>{
+    localStorage.setItem("task-token-limit-busy","0");
+    dispatchEvent(new StorageEvent("storage",{key:"task-token-limit-busy",oldValue:"1",newValue:"0"}));
+  });
+  assert.equal(await page.isDisabled("#taskTokenLimit"),false);
+  await page.selectOption("#taskTokenLimit","0");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).taskTokenLimit),0);
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).taskTokenLimitExplicit),true);
+  // Stale task-token-limit-busy="1" left behind after a crash must self-heal on reload when host is idle.
+  await page.evaluate(()=>{localStorage.setItem("task-token-limit-busy","1");});
+  await page.reload();
+  await page.waitForFunction(()=>localStorage.getItem("task-token-limit-busy")==="0");
+  assert.equal(await page.isDisabled("#taskTokenLimit"),false);
+  // Receiving a cancel event while busy must also clear task-token-limit-busy and re-enable the selector.
+  await page.evaluate(()=>{
+    localStorage.setItem("task-token-limit-busy","1");
+    dispatchEvent(new StorageEvent("storage",{key:"task-token-limit-busy",oldValue:"0",newValue:"1"}));
+  });
+  assert.equal(await page.isDisabled("#taskTokenLimit"),true);
+  await page.evaluate(()=>window.handlers["cancel"]?.({payload:null}));
+  assert.equal(await page.evaluate(()=>localStorage.getItem("task-token-limit-busy")),"0");
+  assert.equal(await page.isDisabled("#taskTokenLimit"),false);
   assert.deepEqual(await page.locator("#modes button").evaluateAll(nodes=>nodes.map(b=>b.dataset.mode)),["drive","background"]);
   assert.equal(await page.isChecked("#drawingOn"),true);
   assert.equal(await page.isChecked("#confirmRisky"),true);
@@ -338,6 +372,16 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   };
   await security();
   assert.equal(await page.isVisible(".prefCard #confirmRisky"),true);
+  assert.equal(await page.isVisible(".prefCard #externalControl"),true);
+  assert.equal(await page.isChecked("#externalControl"),false);
+  await page.check("#externalControl");
+  assert.equal(await page.evaluate(()=>JSON.parse(localStorage.prefs).externalControl),true);
+  await page.reload();
+  await security();
+  assert.equal(await page.isChecked("#externalControl"),true);
+  await page.uncheck("#externalControl");
+  assert.equal(await page.isChecked("#externalControl"),false);
+  assert.equal(await page.evaluate(()=>(window.panelCalls||[]).includes("reset-brain")),true);
   for(const [button,count] of [["Minus",2],["Plus",9]]){
     for(let i=0;i<count;i++)await page.click("#countdown"+button);
     assert.equal(await page.isDisabled("#countdown"+button),true);
@@ -793,6 +837,7 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   assert.equal(await page.isChecked("#memoryOn"),true);
   assert.equal(await page.isVisible("#overlayVisibleSection"),true);
   assert.equal(await page.isVisible("#appNotesSection"),true);
+  assert.equal(await page.evaluate(()=>document.querySelector("#taskTokenLimitSection").hidden),true);
   await page.check("#overlayVisible");
   assert.equal(await page.evaluate(()=>JSON.parse(localStorage["prefs-oss"]).overlayVisible),true);
   await page.uncheck("#overlayVisible");
@@ -927,11 +972,13 @@ for(const w of windows.filter(w=>w.label!=="main"))assert.equal(w.decorations,fa
   assert.equal(await page.isVisible("#officialFeedbackCard"),false);
   assert.equal(await page.isVisible("#officialFeedbackFormWrap"),false);
   assert.equal(await page.isVisible("#ossFeedbackCard"),true);
-  // OSS keyless providers (chatgpt & fake) and fake memory exclusion.
+  // OSS chatgpt option is retired on Windows (legacy saved config prompts re-selection); fake remains keyless.
   await page.click('[data-page="1"]');
-  await page.click('[data-provider="chatgpt"]');
-  assert.equal(await page.isVisible("#keylessProviderPanel"),true);
-  assert.match(await page.innerText("#keylessProviderInfo"),/Codex CLI/);
+  assert.equal(await page.locator('[data-provider="chatgpt"]').count(),0,"chatgpt option removed on Windows");
+  await page.evaluate(()=>localStorage["prefs-oss"]=JSON.stringify({provider:"chatgpt"}));
+  await page.reload();
+  await page.click('[data-page="1"]');
+  assert.equal(await page.isVisible("#chooseProvider"),true,"legacy chatgpt config asks user to re-select provider");
   await page.click('[data-provider="fake"]');
   assert.equal(await page.isVisible("#keylessProviderPanel"),true);
   await page.click('[data-page="2"]');
