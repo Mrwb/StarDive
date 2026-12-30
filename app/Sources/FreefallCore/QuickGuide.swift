@@ -160,6 +160,16 @@ public enum QuickGuide {
             ? " (auto-pauses after \(input.idlePauseMinutes) min of silence)"
             : " (auto-pause on silence is off)"
 
+        let endTurnDetail = input.supportsLiveVoice
+            ? tr(
+                "无响应时右键点按菜单栏中的 StarDive，选「停止任务」，另选「静音麦克风」。",
+                "For Stop Task or Mute microphone, right-click StarDive in the menu bar."
+            )
+            : tr(
+                "停止任务和收音。无响应时右键点按菜单栏中的 StarDive，选「停止任务」。",
+                "Stop and mute. For Stop Task only, right-click StarDive in the menu bar."
+            )
+
         let habits: [Habit]
         let shortcuts: [ShortcutRow]
         let shortcutsWarning: String?
@@ -225,7 +235,7 @@ public enum QuickGuide {
                     keycaps: ["Esc", "Esc"],
                     spokenShortcut: tr("连按两次 Esc", "press Esc twice"),
                     title: tr("紧急停止", "Emergency stop"),
-                    detail: tr("连按两次 Esc，立即停止当前任务并关闭收音。", "Press Esc twice anytime to stop the task and listening.")
+                    detail: endTurnDetail
                 ),
             ]
             let wakeZh = openDisplay.map { "按 \($0) 或点菜单栏图标" } ?? "点菜单栏 StarDive 图标"
@@ -302,10 +312,7 @@ public enum QuickGuide {
                     keycaps: ["Esc", "Esc"],
                     spokenShortcut: tr("连按两次 Esc", "press Esc twice"),
                     title: tr("结束本轮（停任务并关麦）", "End turn (stop task & mute)"),
-                    detail: tr(
-                        "连按两次 Esc，同时停止当前任务并关闭麦克风。",
-                        "Press Esc twice to stop the active task and mute the mic together."
-                    )
+                    detail: endTurnDetail
                 ),
             ]
             let wakeZh = voiceDisplay.map { "按 \($0) 或点菜单栏图标" } ?? "点菜单栏 StarDive 图标"
@@ -319,8 +326,8 @@ public enum QuickGuide {
         let confirmTipText: String
         if input.directRealtimeActions {
             confirmTipText = tr(
-                "当前本地直连模式会直接执行桌面动作，如需中途停止请动鼠标或连按两次 Esc。",
-                "Direct local mode acts immediately—move the mouse or press Esc twice to stop anytime."
+                "本地直连会立即执行桌面动作。动鼠标或连按两次 Esc 可停止，任务中也可从菜单栏选「停止任务」。",
+                "Direct local mode acts immediately. Move the mouse, press Esc twice or use Stop Task."
             )
         } else if !input.confirmRisky {
             confirmTipText = tr(

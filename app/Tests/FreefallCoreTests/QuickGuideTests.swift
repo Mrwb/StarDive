@@ -38,6 +38,10 @@ import Testing
     #expect(guide.shortcuts[1].detail.contains("Right Shift") || guide.shortcuts[1].detail.contains("右 Shift"))
     #expect(guide.shortcuts[2].keycaps == ["Esc", "Esc"])
     #expect(guide.shortcuts[2].spokenShortcut == tr("连按两次 Esc", "press Esc twice"))
+    let endTurn = guide.shortcuts[2].detail
+    #expect(endTurn.contains(tr("右键点按菜单栏中的 StarDive", "right-click StarDive in the menu bar")))
+    #expect(endTurn.contains(tr("「停止任务」", "Stop Task")))
+    #expect(endTurn.contains(tr("另选「静音麦克风」", "Mute microphone")))
     #expect(guide.shortcutsWarning == nil)
     #expect(guide.shortcuts.allSatisfy { $0.warning == nil })
 
@@ -159,6 +163,11 @@ func quickGuideKeepsUnavailableBindingsOnlyInTheShortcutList(_ failed: String) {
     #expect(localPtt.habits.count == 2)
     #expect(localPtt.habits[0].detail.contains(Shortcut.defaultTalk.display))
     #expect(!localPtt.habits[0].detail.contains(Shortcut.defaultVoiceToggle.display))
+    let emergency = localPtt.shortcuts[2].detail
+    #expect(emergency.contains(tr("右键点按菜单栏中的 StarDive", "right-click StarDive in the menu bar")))
+    #expect(emergency.contains(tr("「停止任务」", "Stop Task")))
+    #expect(!emergency.contains(tr("静音麦克风", "Mute microphone")))
+    #expect(!emergency.contains("anytime"))
     #expect(localPtt.shortcuts[0].keycaps == [Shortcut.defaultTalk.display])
     #expect(localPtt.shortcuts[0].warning == "Talk shortcut taken")
     #expect(localPtt.shortcuts[1].keycaps == [Shortcut.defaultOpen.display])
@@ -191,5 +200,7 @@ func quickGuideKeepsUnavailableBindingsOnlyInTheShortcutList(_ failed: String) {
         directRealtimeActions: true
     ))
     #expect(direct.tips[1].text.contains("Esc"))
+    #expect(direct.tips[1].text.contains(tr("「停止任务」", "Stop Task")))
+    #expect(!direct.tips[1].text.contains("anytime"))
     #expect(!direct.tips[1].text.contains(tr("口头回答", "spoken confirmation")))
 }
