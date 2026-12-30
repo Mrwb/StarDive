@@ -137,7 +137,10 @@ final class IslandSession: ObservableObject {
 
     var pillPhase: IslandPhase {
         switch phase {
-        case .approval, .reply, .problem:
+        case .approval:
+            if editing { return .typing }
+            return state.live || state.usesUnifiedIsland ? .listening : .ready
+        case .reply, .problem:
             return state.live || state.usesUnifiedIsland ? .listening : .ready
         default: return phase
         }
@@ -258,6 +261,8 @@ final class IslandSession: ObservableObject {
     private var refreshQueued = false
     private var hovering = false
     private var editing = false
+    private var confirmEditing = false
+    private var editingBeforeConfirm = false
 
     /// Separate from the normal draft. Neither closing nor submitting a
     /// stale editor can turn its text into a request for the next task.
@@ -315,7 +320,18 @@ final class IslandSession: ObservableObject {
     private var latestSurfaceID: String?
     private var latestTask: String?
     private var lastProblem: String?
-    private var lastDecision: Double?
+    struct DecisionID: Hashable {
+        let id: String
+        let start: Double
+
+        init(_ decision: BuddyModel.Confirm) {
+            id = decision.id
+            start = decision.start
+        }
+    }
+
+    var decisionID: DecisionID? { state.pendingDecision.map(DecisionID.init) }
+    private var lastDecision: DecisionID?
     private var annotations: [String] = []
     private var wasBusy = false
     var finishEditing: () -> Void = {}
@@ -376,6 +392,12 @@ final class IslandSession: ObservableObject {
         }
         guard state.onboarded else { return }
         if state.pendingDecision != nil && input != .stop {
+            if input == .edit {
+                presented = true
+                invitation = false
+                editing = true
+                confirmEditing = true
+            }
             refresh()
             return
         }
@@ -447,6 +469,8 @@ final class IslandSession: ObservableObject {
             state.stop()
             cancelWait()
             editing = false
+            confirmEditing = false
+            editingBeforeConfirm = false
             finishEditing()
             invitation = false
             let keepVisible = state.live || (state.listeningPaused && state.usesUnifiedIsland)
@@ -476,6 +500,7 @@ final class IslandSession: ObservableObject {
             cancelStop(stopEditor)
         } else if editing {
             editing = false
+            confirmEditing = false
             finishEditing()
             refresh()
         } else {
@@ -508,11 +533,42 @@ final class IslandSession: ObservableObject {
         refresh()
     }
 
-    func submit() {
-        guard stopEditor == nil else { return }
+    // A delayed edit or Return belongs only to the field that displayed this decision.
+    private func acceptsInput(for displayed: DecisionID?) -> Bool {
+        guard stopEditor == nil, displayed == decisionID,
+              displayed == state.overlay.model.confirm.map(DecisionID.init) else { return false }
+        if let displayed { return phase == .approval && confirmEditing && lastDecision == displayed }
+        // A task may activate before the old ordinary field delivers Return.
+        return phase != .approval && !confirmEditing && typedStopTask == nil
+    }
+
+    func updateDraft(_ text: String, for displayed: DecisionID?) {
+        guard acceptsInput(for: displayed) else { return }
+        if displayed != nil { state.confirmDraft = text }
+        else { state.draft = text }
+    }
+
+    func submit() { submit(for: decisionID) }
+
+    func submit(for displayed: DecisionID?) {
+        guard acceptsInput(for: displayed) else { return }
+        if displayed != nil {
+            let reply = state.confirmDraft
+            guard !reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            let outcome = state.submitConfirmReply(reply)
+            if outcome == .approved || outcome == .declined {
+                editing = false
+                confirmEditing = false
+                finishEditing()
+            } else {
+                editing = true
+                confirmEditing = true
+            }
+            refresh()
+            return
+        }
         let request = state.draft
-        guard !request.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              state.pendingDecision == nil else { return }
+        guard !request.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         prepareRequest()
         state.ask(request)
         if state.draft.isEmpty { waitForSpeech() }
@@ -521,7 +577,7 @@ final class IslandSession: ObservableObject {
     }
 
     func runStarter(_ prompt: String) {
-        guard state.pendingDecision == nil else { return }
+        guard acceptsInput(for: nil) else { return }
         state.draft = prompt
         submit()
     }
@@ -625,16 +681,20 @@ final class IslandSession: ObservableObject {
         let changed = phase != next
         let replaced = content != payload
         let priorCorner = corner
+        let priorPill = pillPhase
         updateCorner(next, payload)
         if replaced { content = payload }
         if changed {
             phase = next
-            state.setIslandTyping(next == .typing)
             if next == .hidden { hovering = false }
+        }
+        let nextPill = pillPhase
+        if changed || priorPill != nextPill {
+            state.setIslandTyping(nextPill == .typing)
         }
         let outputSize = cornerSize
         let pillSize = size
-        if changed || panelSize != pillSize || lastCornerSize != outputSize || priorCorner?.phase != corner?.phase {
+        if changed || priorPill != nextPill || panelSize != pillSize || lastCornerSize != outputSize || priorCorner?.phase != corner?.phase {
             panelSize = pillSize
             lastCornerSize = outputSize
             didChange(next)
@@ -654,12 +714,31 @@ final class IslandSession: ObservableObject {
         }
         guard state.onboarded, !state.firstLook else { set(.hidden); return }
         if let decision = state.pendingDecision {
-            if lastDecision != decision.start { finishEditing(); lastDecision = decision.start }
+            let identity = DecisionID(decision)
+            if lastDecision != identity {
+                if !confirmEditing { editingBeforeConfirm = editing }
+                lastDecision = identity
+                if !decision.voice {
+                    editing = true
+                    confirmEditing = true
+                } else {
+                    editing = false
+                    confirmEditing = false
+                    finishEditing()
+                }
+            }
             presented = true
             invitation = false
             cancelWait()
             set(.approval, .approval(decision))
             return
+        }
+        lastDecision = nil
+        if confirmEditing {
+            confirmEditing = false
+            editing = editingBeforeConfirm
+            editingBeforeConfirm = false
+            if !editing { finishEditing() }
         }
         let activity = state.menuBarActivity.displayLabel
         let current = state.current

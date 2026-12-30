@@ -615,7 +615,10 @@ const window = {{
   clearTimeout: () => {{}},
   setInterval: () => 1,
   clearInterval: () => {{}},
-  createIslandView: () => ({{ render(){{}}, status(){{}}, wake(){{}}, hideMenu(){{}}, volume(){{}}, markDone(){{}}, completed(){{}}, expand(){{}}, dismiss(){{}} }}),
+  createIslandView: (api) => {{
+    islandApi = api;
+    return {{ render(){{}}, status(){{}}, wake(){{}}, hideMenu(){{}}, volume(){{}}, markDone(){{}}, completed(){{}}, expand(){{}}, dismiss(){{}} }};
+  }},
 }};
 for (const [k, v] of Object.entries(window)) {{
   Object.defineProperty(globalThis, k, {{ value: v, configurable: true, writable: true }});
@@ -747,3 +750,530 @@ Promise.resolve().then(async () => {{
         assert res.returncode == 0 and "JS_OK" in res.stdout and "JS_FAIL:" not in res.stdout, (
             f"JSC lifecycle assertions failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}"
         )
+
+
+# --- Phase 2 Wave 2a (PR 2-F): CAP-UX-02 (#884), CAP-UX-04 (#419) & #871 README Parity ---
+
+
+def _run_js_probe(tmp_path: Path, filename: str, script: str) -> None:
+    node = shutil.which("node")
+    jsc = "/System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc"
+    if node is None and not Path(jsc).is_file():
+        pytest.skip("neither node nor jsc available")
+    probe_file = tmp_path / filename
+    probe_file.write_text(script, encoding="utf-8")
+    if node is not None:
+        res = subprocess.run([node, str(probe_file)], capture_output=True, text=True, encoding="utf-8", check=False)
+        assert res.returncode == 0 and "JS_OK" in res.stdout and "JS_FAIL:" not in res.stdout, (
+            f"Node probe {filename} failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}"
+        )
+    else:
+        res = subprocess.run([jsc, str(probe_file)], capture_output=True, text=True, encoding="utf-8", check=False)
+        assert res.returncode == 0 and "JS_OK" in res.stdout and "JS_FAIL:" not in res.stdout, (
+            f"JSC probe {filename} failed:\nSTDOUT: {res.stdout}\nSTDERR: {res.stderr}"
+        )
+
+
+def test_windows_terminal_only_error_feedback_no_substring_guessing_and_failed_steps(tmp_path: Path):
+    """CAP-UX-02.windows (#884): terminal-only Corner Answer errors, structured routing, failed steps in history."""
+    session_host_rs = _read(TAURI_SRC / "session_host.rs")
+    app_js = _read(UI_DIR / "app.js")
+
+    # 1) Rust session_host retires substring-rewriting friendly_problem helpers and uses structured classification.
+    assert "fn friendly_problem(" not in session_host_rs
+    assert "fn friendly_problem_with_code(" not in session_host_rs
+    assert "fn is_ollama_unreachable(" not in session_host_rs
+    assert "fn format_brain_error(" in session_host_rs
+    assert "fn classify_brain_error(" in session_host_rs
+    assert "fn should_abort_task_immediately(" in session_host_rs
+    assert "fn should_suppress_followup_live_error(" in session_host_rs
+    assert "fn validate_for_run_code(" in session_host_rs
+    assert "fn ensure_connected_session_coded<" in session_host_rs
+    assert "fn take_live_state_terminal_error(" in session_host_rs
+    assert "fn emit_task_terminal_error(" in session_host_rs
+    assert "fn emit_live_terminal_error(" in session_host_rs
+    assert "e.speech_fallback == Some(true)" not in session_host_rs
+    assert '"done" | "stopped" | "failed"' in session_host_rs
+    assert '"terminal":' in session_host_rs
+    assert '"problemKind":' in session_host_rs
+    assert '"settingsPane":' in session_host_rs
+
+    # 2) Rust TaskTrace records failed executed steps into task-history.json and syncs before early loop exits.
+    assert "fn record_command_result(" in session_host_rs
+    assert "fn record_pump_commands_and_results" in session_host_rs
+    assert "失败 · " in session_host_rs
+    assert '"stepDetails"' in session_host_rs
+
+    # 3) app.js retires classifyProblem(text) and text-regex settings routing completely.
+    assert "function classifyProblem(" not in app_js
+    assert "/权限|共享范围|录屏/.test(" not in app_js
+    assert "function resolveProblemRouting(" in app_js
+    assert '["active","done","stopped","failed"].includes(m.state)' in app_js
+
+    # 4) Execute real JS behavioral assertions (JSC + Node 24 compatible) against app.js.
+    js_probe = f"""
+const src = {json.dumps(app_js)};
+const storageMap = new Map();
+const listeners = new Map();
+const tauriListeners = new Map();
+const panelCalls = [];
+const publishedCards = [];
+const els = {{}};
+const mkEl = (id) => ({{
+  id, hidden: false, disabled: false, value: "", textContent: "", innerHTML: "", title: "",
+  dataset: {{}}, style: {{ setProperty(){{}} }},
+  classList: {{ toggle(){{}}, add(){{}}, remove(){{}}, contains(){{ return false; }} }},
+  setAttribute(){{}}, removeAttribute(){{}}, addEventListener(){{}}, focus(){{}}, blur(){{}},
+  setCustomValidity(){{}}, reportValidity(){{}},
+  closest(){{ return els.pill || (els.pill = mkEl("pill")); }},
+  querySelector(){{ return els[id + "_child"] || (els[id + "_child"] = mkEl(id + "_child")); }},
+  querySelectorAll(){{ return []; }},
+  replaceChildren(){{}},
+  getClientRects(){{ return []; }},
+  firstElementChild: {{ textContent: "", append(){{}} }},
+  lastElementChild: {{ textContent: "" }},
+}});
+for (const id of ["caption","prompt","editor","destination","keyboard","mic","more","stop","voiceSignal","surfaceSlot","pill"]) {{
+  els[id] = mkEl(id);
+}}
+const assertEq = (a, b, msg) => {{
+  if (JSON.stringify(a) !== JSON.stringify(b)) {{
+    throw new Error((msg || "assertEq") + ": " + JSON.stringify(a) + " !== " + JSON.stringify(b));
+  }}
+}};
+const localStorage = {{
+  getItem: (k) => storageMap.has(k) ? storageMap.get(k) : null,
+  setItem: (k, v) => storageMap.set(k, String(v)),
+  removeItem: (k) => storageMap.delete(k),
+}};
+const addEventListener = (name, fn) => {{
+  if (!listeners.has(name)) listeners.set(name, []);
+  listeners.get(name).push(fn);
+}};
+let resolveLiveReq = null, rejectLiveReq = null, activeLiveStream = "";
+let resolveTaskReq = null, rejectTaskReq = null, activeTaskJournalId = "";
+let islandApi = null;
+let cardSeq = 0;
+const __TAURI__ = {{
+  core: {{
+    invoke: (name, args = {{}}) => {{
+      if (name === "official_build") return Promise.resolve(true);
+      if (name === "panel") {{ panelCalls.push(args.action); return Promise.resolve(); }}
+      if (name === "answer_available") return Promise.resolve(true);
+      if (name === "answer_publish") {{ publishedCards.push(args.card); return Promise.resolve(); }}
+      if (name === "native_mic_start") return Promise.resolve({{ ok: true, mode: "wasapi", deviceId: "mic-1" }});
+      if (name === "native_mic_stop" || name === "native_mic_gate" || name === "island_activity" || name === "island_focus") return Promise.resolve();
+      if (name === "request" && args.req.op === "live") {{
+        activeLiveStream = args.req.stream;
+        return new Promise((res, rej) => {{ resolveLiveReq = res; rejectLiveReq = rej; }});
+      }}
+      if (name === "request" && args.req.op === "task") {{
+        activeTaskJournalId = args.req.journalId;
+        return new Promise((res, rej) => {{ resolveTaskReq = res; rejectTaskReq = rej; }});
+      }}
+      return Promise.resolve({{ text: "ok", completed: true }});
+    }},
+  }},
+  event: {{
+    listen: (name, fn) => {{
+      tauriListeners.set(name, fn);
+      return Promise.resolve(() => {{ tauriListeners.delete(name); }});
+    }},
+  }},
+}};
+const document = {{
+  hidden: false,
+  body: mkEl("body"),
+  getElementById: (id) => (id === "settings" ? null : (els[id] || (els[id] = mkEl(id)))),
+  querySelector: () => null,
+  createElement: (tag) => mkEl(tag),
+}};
+const window = {{
+  __TAURI__, localStorage, addEventListener, document,
+  speechSynthesis: {{ getVoices: () => [], cancel(){{}} }},
+  crypto: {{
+    randomUUID: () => "card-" + (++cardSeq),
+    subtle: {{ digest: () => Promise.resolve(new Uint8Array([1, 2, 3, 4]).buffer) }},
+  }},
+  TextEncoder: class {{ encode(s) {{ return new Uint8Array([...String(s)].map((c) => c.charCodeAt(0))); }} }},
+  AudioContext: class {{ constructor(){{ this.state = "running"; }} resume(){{ return Promise.resolve(); }} close(){{ this.state = "closed"; }} }},
+  performance: {{ now: () => 0 }},
+  navigator: {{ mediaDevices: {{}} }},
+  requestAnimationFrame: () => 0,
+  setTimeout: () => 1,
+  clearTimeout: () => {{}},
+  setInterval: () => 1,
+  clearInterval: () => {{}},
+  createIslandView: (api) => {{
+    islandApi = api;
+    return {{ render(){{}}, status(){{}}, wake(){{}}, hideMenu(){{}}, volume(){{}}, markDone(){{}}, completed(){{}}, expand(){{}}, dismiss(){{}} }};
+  }},
+}};
+for (const [k, v] of Object.entries(window)) {{
+  Object.defineProperty(globalThis, k, {{ value: v, configurable: true, writable: true }});
+}}
+Object.defineProperty(globalThis, "window", {{ value: window, configurable: true, writable: true }});
+const fn = new Function(src);
+fn();
+
+const drain = (n = 16) => new Promise((r) => {{
+  let i = 0;
+  const step = () => (++i < n ? Promise.resolve().then(step) : r());
+  step();
+}});
+
+Promise.resolve().then(async () => {{
+  await drain(12);
+
+  // A) Non-terminal progress error (terminal: false) must stay silent on Corner Answer.
+  const progressRecv = tauriListeners.get("progress");
+  const count0 = publishedCards.length;
+  progressRecv({{ payload: {{ idleUi: true, event: "error", terminal: false, code: "step_failed", text: "单步重试" }} }});
+  assertEq(publishedCards.length, count0, "non-terminal progress error must not publish Corner Answer");
+
+  // B) Terminal progress error drives problemKind & settingsPane strictly from structured metadata, NOT prose!
+  progressRecv({{ payload: {{
+    idleUi: true, event: "error", terminal: true, code: "capture_start",
+    problemKind: "needs_target", settingsPane: "privacy-settings",
+    text: "opaque failure with zero keywords",
+  }} }});
+  const card1 = publishedCards[publishedCards.length - 1];
+  assertEq(card1.kind, "problem", "terminal progress error must publish problem card");
+  assertEq(card1.problemKind, "needs_target", "structured problemKind preserved without substring match");
+  panelCalls.length = 0;
+  tauriListeners.get("answer_action")({{ payload: {{ id: card1.id, action: "settings" }} }});
+  assertEq(panelCalls[panelCalls.length - 1], "privacy-settings", "settings button routes via structured settingsPane");
+
+  // C) Prose containing old heuristic substrings ("未登录", "权限", "共享范围", "录屏") without matching
+  // structured code must NOT be misclassified or hijacked into raixis_signin / privacy-settings!
+  progressRecv({{ payload: {{
+    idleUi: true, event: "error", terminal: true, code: "task",
+    problemKind: "generic", settingsPane: "settings",
+    text: "页面正文提到了未登录、权限、共享范围和录屏按钮，但这是普通任务错误。",
+  }} }});
+  const card2 = publishedCards[publishedCards.length - 1];
+  assertEq(card2.kind, "problem", "generic terminal problem card published");
+  assertEq(card2.problemKind, "generic", "must NOT substring-classify prose into raixis_signin or needs_target");
+  panelCalls.length = 0;
+  tauriListeners.get("answer_action")({{ payload: {{ id: card2.id, action: "settings" }} }});
+  assertEq(panelCalls[panelCalls.length - 1], "settings", "must NOT regex-redirect settings to privacy-settings");
+
+  // D) Active Live session: non-terminal turn_error stays silent, task state="failed" clears working/planning,
+  //    and liveCall catch(e) NEVER clobbers an already-emitted structured turn_error (raixis_signin).
+  const liveRun = tauriListeners.get("island-invoke")();
+  await drain(16);
+  const liveRecv = tauriListeners.get("live");
+  const beforeLiveNonTerm = publishedCards.length;
+  liveRecv({{ payload: {{ stream: activeLiveStream, kind: "state", on: true }} }});
+  liveRecv({{ payload: {{ stream: activeLiveStream, kind: "task", state: "active", taskId: "t-1" }} }});
+  assertEq(islandApi.snapshot().live.working, true, "task active sets live.working=true");
+  liveRecv({{ payload: {{ stream: activeLiveStream, kind: "turn_error", terminal: false, code: "task", text: "中间重试错误" }} }});
+  assertEq(publishedCards.length, beforeLiveNonTerm, "non-terminal live turn_error must stay silent");
+
+  liveRecv({{ payload: {{
+    stream: activeLiveStream, kind: "turn_error", terminal: true,
+    code: "auth_expired", problemKind: "raixis_signin", settingsPane: "account-settings",
+    text: "opaque auth error",
+  }} }});
+  liveRecv({{ payload: {{ stream: activeLiveStream, kind: "task", state: "failed", taskId: "t-1" }} }});
+  assertEq(islandApi.snapshot().live.working, false, "task failed must clear live.working");
+  assertEq(islandApi.snapshot().live.planning, false, "task failed must clear live.planning");
+  assertEq(islandApi.snapshot().live.taskId, null, "task failed must clear live.taskId");
+  const card3 = publishedCards[publishedCards.length - 1];
+  assertEq(card3.kind, "problem", "terminal live turn_error publishes problem card");
+  assertEq(card3.problemKind, "raixis_signin", "structured auth_expired maps to raixis_signin");
+  assertEq(card3.text, "opaque auth error", "brain error copy passed through untouched");
+
+  // Rejecting request("live") right after turn_error must NOT overwrite raixis_signin with live_error/reconnect!
+  rejectLiveReq("gateway closed 4401");
+  await liveRun;
+  const cardAfterReject = publishedCards[publishedCards.length - 1];
+  assertEq(cardAfterReject.problemKind, "raixis_signin", "liveCall catch(e) must preserve raixis_signin");
+  assertEq(cardAfterReject.settingsPane, "account-settings", "liveCall catch(e) must preserve account-settings");
+
+  // E) Live IPC ordering race: request("live") rejects BEFORE late structured turn_error arrives.
+  const liveRun2 = tauriListeners.get("island-invoke")();
+  await drain(16);
+  const raceStream = activeLiveStream;
+  rejectLiveReq("请先登录锐识账号");
+  await liveRun2;
+  const liveFallback = publishedCards[publishedCards.length - 1];
+  assertEq(liveFallback.kind, "problem", "live reject shows initial fallback card");
+  liveRecv({{ payload: {{
+    stream: raceStream, kind: "turn_error", terminal: true,
+    code: "auth_expired", problemKind: "raixis_signin", settingsPane: "account-settings",
+    text: "请先登录锐识账号",
+  }} }});
+  const liveUpgraded = publishedCards[publishedCards.length - 1];
+  assertEq(liveUpgraded.problemKind, "raixis_signin", "late live turn_error upgrades fallback card to raixis_signin");
+  assertEq(liveUpgraded.settingsPane, "account-settings", "late live turn_error upgrades settingsPane");
+
+  // E2) Stale non-session-ending Turn-1 task error must NEVER suppress a subsequent fatal Live disconnect!
+  const liveRun3 = tauriListeners.get("island-invoke")();
+  await drain(16);
+  liveRecv({{ payload: {{ stream: activeLiveStream, kind: "state", on: true }} }});
+  liveRecv({{ payload: {{
+    stream: activeLiveStream, kind: "turn_error", terminal: true,
+    code: "task", problemKind: "retry", settingsPane: "settings",
+    text: "找不到按钮",
+  }} }});
+  assertEq(publishedCards[publishedCards.length - 1].text, "找不到按钮", "Turn-1 task error shown");
+  rejectLiveReq("实时连接已断开：网络超时");
+  await liveRun3;
+  const fatalCard = publishedCards[publishedCards.length - 1];
+  assertEq(fatalCard.text, "实时连接已断开：网络超时", "fatal disconnect must replace stale Turn-1 task error");
+  assertEq(fatalCard.problemKind, "reconnect", "fatal disconnect must offer reconnect CTA");
+
+  // F) submitTask IPC ordering race (both directions):
+  // F1: progress error arrives BEFORE request("task") rejects.
+  const task1 = islandApi.submit("打开设置");
+  await drain(12);
+  progressRecv({{ payload: {{
+    journalId: activeTaskJournalId, event: "error", terminal: true,
+    code: "auth_expired", problemKind: "raixis_signin", settingsPane: "account-settings",
+    text: "登录已过期，请重新登录锐识账号。",
+  }} }});
+  rejectTaskReq("登录已过期，请重新登录锐识账号。");
+  await task1;
+  const taskCard1 = publishedCards[publishedCards.length - 1];
+  assertEq(taskCard1.problemKind, "raixis_signin", "submitTask preserves pre-reject raixis_signin");
+  assertEq(taskCard1.settingsPane, "account-settings", "submitTask preserves pre-reject account-settings");
+
+  // F2: request("task") rejects FIRST (busy flips to false), THEN late progress error arrives for journalId.
+  const task2 = islandApi.submit("截图当前屏幕");
+  await drain(12);
+  const raceJournalId = activeTaskJournalId;
+  rejectTaskReq("无法继续捕获所选范围：display unavailable");
+  await task2;
+  assertEq(islandApi.snapshot().busy, false, "busy is false after submitTask rejects");
+  progressRecv({{ payload: {{
+    journalId: raceJournalId, event: "error", terminal: true,
+    code: "capture_start", problemKind: "needs_target", settingsPane: "privacy-settings",
+    text: "无法继续捕获所选范围：display unavailable",
+  }} }});
+  const taskCard2 = publishedCards[publishedCards.length - 1];
+  assertEq(taskCard2.problemKind, "needs_target", "late progress error upgrades fallback task card after busy=false");
+  assertEq(taskCard2.settingsPane, "privacy-settings", "late progress error upgrades settingsPane to privacy-settings");
+
+  if (typeof print === "function") print("JS_OK");
+  else console.log("JS_OK");
+}}).catch((err) => {{
+  const detail = (err && (err.message || String(err))) + "\\n" + (err && err.stack || "");
+  if (typeof print === "function") print("JS_FAIL: " + detail);
+  else console.error("JS_FAIL:", detail);
+  if (typeof process !== "undefined") process.exit(1);
+  throw err;
+}});
+"""
+    _run_js_probe(tmp_path, "terminal_only_error_probe.js", js_probe)
+
+
+def test_windows_island_drag_parity_anchor_clamp_snap_and_typing_disable(tmp_path: Path):
+    """CAP-UX-04.windows (#419): centerX+topInset by stable display ID, live clamp, 8pt snap-back, typing disables drag."""
+    main_rs = _read(TAURI_SRC / "main.rs")
+    island_rs = _read(TAURI_SRC / "island.rs")
+    monitor_rs = _read(ROOT / "clients" / "windows" / "src" / "win" / "monitor.rs")
+    island_js = _read(UI_DIR / "island.js")
+    i18n_js = _read(UI_DIR / "i18n.js")
+
+    # 1) Rust main.rs, island.rs & monitor.rs implement full macOS IslandPlacement & symmetric Drive drag safety.
+    assert "struct IslandOffset" in main_rs
+    assert "centerX" in main_rs and "topInset" in main_rs
+    assert "ISLAND_SNAP_THRESHOLD_PT" in main_rs
+    assert "DISPLAY_DEVICE_ACTIVE" in main_rs
+    assert "fn select_active_monitor_device_id(" in main_rs
+    assert "fn normalize_display_key(" in main_rs
+    assert "fn compute_island_offset(" in main_rs
+    assert "fn island_frame_for_offset(" in main_rs
+    assert "fn parse_island_positions(" in main_rs
+    assert "island::is_dragging()" in main_rs
+    assert "GetAsyncKeyState" not in main_rs
+    assert "schedule_save_island_positions" not in main_rs
+    assert "ISLAND_POS_SAVE_PENDING" not in main_rs
+
+    assert "WM_ENTERSIZEMOVE" in island_rs
+    assert "WM_MOVING" in island_rs
+    assert "return LRESULT(1);" in island_rs
+    assert "WM_EXITSIZEMOVE" in island_rs
+    assert "WM_SETTINGCHANGE" in island_rs
+    assert "SPI_SETWORKAREA" in island_rs
+    assert "freefall_windows::win::monitor::set_island_dragging" in island_rs
+
+    assert "static ISLAND_DRAGGING: AtomicBool" in monitor_rs
+    assert "pub fn set_island_dragging(" in monitor_rs
+    assert "fn should_exempt_own_mouse_event(" in monitor_rs
+
+    # 2) JS probe verifies typing/draft phases disable data-tauri-drag-region and dblclick reset,
+    #    and exiting typing cleanly re-enables both (JSC + Node 24 compatible).
+    js_probe = f"""
+const i18nSrc = {json.dumps(i18n_js)};
+const islandSrc = {json.dumps(island_js)};
+const assertEq = (a, b, msg) => {{
+  if (JSON.stringify(a) !== JSON.stringify(b)) {{
+    throw new Error((msg || "assertEq") + ": " + JSON.stringify(a) + " !== " + JSON.stringify(b));
+  }}
+}};
+const noopCtx2d = new Proxy({{}}, {{ get: () => () => {{}} }});
+const mkEl = (id) => {{
+  const attrs = new Map();
+  const evs = new Map();
+  const el = {{
+    id, hidden: false, disabled: false, textContent: "", title: "", value: "",
+    innerHTML: "", dataset: {{}}, children: [], style: {{ setProperty(){{}}, removeProperty(){{}} }},
+    classList: {{ toggle(){{}}, add(){{}}, remove(){{}}, contains(){{ return false; }} }},
+    setAttribute(k, v) {{ attrs.set(k, String(v)); }},
+    removeAttribute(k) {{ attrs.delete(k); }},
+    hasAttribute(k) {{ return attrs.has(k); }},
+    getAttribute(k) {{ return attrs.has(k) ? attrs.get(k) : null; }},
+    addEventListener(name, fn) {{
+      if (!evs.has(name)) evs.set(name, []);
+      evs.get(name).push(fn);
+    }},
+    dispatch(name, ev) {{
+      for (const fn of (evs.get(name) || [])) fn(ev);
+    }},
+    append(){{}}, remove(){{}}, replaceChildren(){{}},
+    matches(){{ return false; }},
+    querySelector(){{ return null; }},
+    querySelectorAll(){{ return []; }},
+    getBoundingClientRect(){{ return {{ width: 40, height: 24, right: 320, bottom: 56 }}; }},
+    getContext(){{ return noopCtx2d; }},
+    contains(){{ return false; }},
+  }};
+  return el;
+}};
+const els = {{}};
+for (const id of [
+  "pill","caption","editor","prompt","sendCommand","keyboard","mic","more","stop",
+  "starters","foldIsland","voiceSignal","wave","islandMenu","islandStage"
+]) els[id] = mkEl(id);
+els.voiceSignal.parentElement = els.pill;
+els.voiceSignal.firstElementChild = mkEl("voiceCanvas");
+const headline = mkEl("headline"), head = mkEl("head"), sub = mkEl("sub");
+for (const el of [els.voiceSignal, els.caption, headline, head, sub]) {{
+  el.setAttribute("data-tauri-drag-region", "");
+}}
+els.caption.querySelector = (sel) => (
+  sel === ".headline" ? headline : sel === "strong" ? head : sel === "small" ? sub : null
+);
+els.caption.lastElementChild = sub;
+els.wave.querySelectorAll = () => [];
+
+const panelCalls = [];
+const env = {{
+  $: (id) => els[id] || (els[id] = mkEl(id)),
+  panel: (action) => {{ panelCalls.push(action); return Promise.resolve(); }},
+  invoke: () => Promise.resolve(),
+  listen: () => Promise.resolve(() => {{}}),
+  continuous: (p) => p.speech === "raixis-live",
+  prefKey: () => "prefs",
+  svg: (d) => "<svg>" + d + "</svg>",
+  voiceShortcutDisplay: (s) => s || "",
+  SHORTCUT_KEY_NAMES: {{}},
+  official: true,
+  addEventListener(){{}},
+  Path2D: class Path2D {{}},
+  performance: {{ now: () => 0 }},
+  devicePixelRatio: 1,
+  document: {{
+    getElementById: (id) => els[id] || (els[id] = mkEl(id)),
+    createElement: (tag) => mkEl(tag),
+    body: mkEl("body"),
+    addEventListener(){{}},
+  }},
+  localStorage: {{ getItem(){{ return null; }}, setItem(){{}} }},
+  matchMedia: () => ({{ matches: true, addEventListener(){{}} }}),
+  requestAnimationFrame: () => 0,
+  cancelAnimationFrame: () => {{}},
+  setTimeout: () => 1,
+  clearTimeout: () => {{}},
+  __TAURI__: {{ core: {{ invoke: () => Promise.resolve() }}, event: {{ listen: () => Promise.resolve(() => {{}}) }} }},
+}};
+for (const [k, v] of Object.entries(env)) {{
+  Object.defineProperty(globalThis, k, {{ value: v, configurable: true, writable: true }});
+}}
+Object.defineProperty(globalThis, "window", {{ value: globalThis, configurable: true, writable: true }});
+new Function(i18nSrc)();
+const {{ createIslandView }} = new Function(islandSrc + "\\nreturn {{ createIslandView }};")();
+
+let state = {{
+  p: {{ mode: "drive", speech: "raixis-live", uiLanguage: "zh-Hans", voiceShortcut: "LeftShift+Z", taskShortcut: "LeftShift+X" }},
+  live: {{ connected: true, muted: false, working: false, planning: false }},
+  editing: false, busy: false, cancelling: false, recording: null, approval: "", card: null,
+  pausedByIdleSilence: false, listeningPaused: false, liveConfirmationNote: false,
+}};
+const view = createIslandView({{
+  snapshot: () => state,
+  edit(){{}}, send(){{}}, submit(){{}}, pause(){{}}, stopTask(){{}}, changeMode(){{}}, close(){{}},
+}});
+
+// 1) Listening phase: drag region enabled & double-click resets position.
+view.render();
+assertEq(els.pill.dataset.phase, "listening", "listening phase");
+assertEq(els.pill.dataset.dragDisabled, "0", "drag enabled when not typing");
+for (const el of [els.voiceSignal, els.caption, headline, head, sub]) {{
+  assertEq(el.hasAttribute("data-tauri-drag-region"), true, el.id + " draggable in listening");
+}}
+els.caption.dispatch("dblclick", {{ isTrusted: true }});
+assertEq(panelCalls[panelCalls.length - 1], "reset-island-position", "dblclick resets when not typing");
+
+// 2) Typing phase (unified): drag region removed & double-click suppressed.
+panelCalls.length = 0;
+state.editing = true;
+view.render();
+assertEq(els.pill.dataset.phase, "typing", "typing phase");
+assertEq(els.pill.dataset.dragDisabled, "1", "drag disabled during typing");
+for (const el of [els.voiceSignal, els.caption, headline, head, sub]) {{
+  assertEq(el.hasAttribute("data-tauri-drag-region"), false, el.id + " not draggable in typing");
+}}
+els.caption.dispatch("dblclick", {{ isTrusted: true }});
+els.voiceSignal.dispatch("dblclick", {{ isTrusted: true }});
+assertEq(panelCalls.length, 0, "dblclick must not reset during typing");
+
+// 3) Draft phase (non-unified): drag region also removed & double-click suppressed.
+state.p.speech = "local";
+state.live = null;
+view.render();
+assertEq(els.pill.dataset.phase, "draft", "draft phase");
+assertEq(els.pill.dataset.dragDisabled, "1", "drag disabled during draft");
+for (const el of [els.voiceSignal, els.caption, headline, head, sub]) {{
+  assertEq(el.hasAttribute("data-tauri-drag-region"), false, el.id + " not draggable in draft");
+}}
+els.voiceSignal.dispatch("dblclick", {{ isTrusted: true }});
+assertEq(panelCalls.length, 0, "dblclick must not reset during draft");
+
+// 4) Exiting typing cleanly restores drag region and double-click reset.
+state.editing = false;
+view.render();
+assertEq(els.pill.dataset.phase, "ready", "ready phase");
+assertEq(els.pill.dataset.dragDisabled, "0", "drag re-enabled after exiting typing");
+for (const el of [els.voiceSignal, els.caption, headline, head, sub]) {{
+  assertEq(el.hasAttribute("data-tauri-drag-region"), true, el.id + " restored after typing");
+}}
+els.caption.dispatch("dblclick", {{ isTrusted: true }});
+assertEq(panelCalls[panelCalls.length - 1], "reset-island-position", "dblclick reset restored");
+
+if (typeof print === "function") print("JS_OK");
+else console.log("JS_OK");
+"""
+    _run_js_probe(tmp_path, "island_drag_typing_probe.js", js_probe)
+
+
+def test_readme_canonical_naming_default_drive_mode_and_no_snowflake_freeze():
+    """#871: README.md and README.zh-CN.md satisfy README-01 (ADR 0004), README-02 (ADR 0003) and current UX."""
+    en = _read(ROOT / "README.md")
+    zh = _read(ROOT / "README.zh-CN.md")
+    banned = "sky" + "dive"
+
+    assert banned not in en.lower(), "README.md must contain zero banned legacy product identity (ADR 0004)"
+    assert banned not in zh.lower(), "README.zh-CN.md must contain zero banned legacy product identity (ADR 0004)"
+
+    assert "defaults to silent **Background**" not in en
+    assert "defaults to silent Background" not in en
+    assert "默认后台静默执行" not in zh
+    assert "defaults to **Foreground (Drive)**" in en or "Defaults to <b>Foreground (Drive)</b>" in en
+    assert "默认 **前台（Drive）**" in zh or "默认 <b>前台（Drive）</b>" in zh
+
+    # Stale snowflake freeze copy retired in favor of Pause listening / 暂停聆听.
+    assert "冻结监听" not in zh
+    assert "snowflake" not in en.lower()

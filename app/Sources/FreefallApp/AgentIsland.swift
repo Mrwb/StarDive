@@ -227,7 +227,18 @@ struct AgentIsland: View {
             if !inPlaceTyping { markSlot }
             switch phase {
             case .typing:
-                if let editor = session.stopEditor {
+                let decision = session.decisionID
+                let confirming = decision != nil
+                let activeBinding = Binding(
+                    get: { confirming ? state.confirmDraft : state.draft },
+                    set: { session.updateDraft($0, for: decision) }
+                )
+                let activePlaceholder = confirming
+                    ? (state.confirmInputHint ?? tr("输入「同意」确认，或「取消」拒绝", "Type \"yes\" to confirm or \"cancel\""))
+                    : placeholder
+                let empty = (confirming ? state.confirmDraft : state.draft)
+                    .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                if !confirming, let editor = session.stopEditor {
                     Text(tr("输入 stop ↵", "Type stop ↵")).font(T.callout).fixedSize()
                     StopTaskField(
                         submit: { session.submitStop($0, in: editor) },
@@ -237,21 +248,22 @@ struct AgentIsland: View {
                     .frame(maxWidth: .infinity, maxHeight: 22)
                     icon("xmark", tr("返回任务", "Back to task")) { session.cancelStop(editor) }
                 } else if inPlaceTyping {
-                    let empty = state.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     HStack(spacing: 6) {
-                        TextField(placeholder, text: $state.draft)
+                        TextField(activePlaceholder, text: activeBinding)
                             .textFieldStyle(.plain)
                             .font(.system(size: 14))
                             .focused($typing)
-                            .onSubmit { session.submit() }
-                        Button { session.submit() } label: {
+                            .onSubmit { session.submit(for: decision) }
+                            .id(decision)
+                            .onAppear { typing = true }
+                        Button { session.submit(for: decision) } label: {
                             Image(systemName: "arrow.up.circle.fill")
                                 .font(.system(size: 20))
                                 .foregroundStyle(empty ? P.ink3 : P.signal)
                         }
                         .buttonStyle(.plain)
                         .disabled(empty)
-                        .accessibilityLabel(tr("发送指令", "Send command"))
+                        .accessibilityLabel(confirming ? tr("发送确认回复", "Send confirmation reply") : tr("发送指令", "Send command"))
                     }
                     .padding(.leading, 12).padding(.trailing, 7)
                     .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36)
@@ -260,17 +272,19 @@ struct AgentIsland: View {
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
                             .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.75)
                     )
-                    typeButton
+                    if !confirming || state.pendingDecision?.voice == true { typeButton }
                     more
                 } else {
-                    TextField(placeholder, text: $state.draft, axis: .vertical)
+                    TextField(activePlaceholder, text: activeBinding, axis: .vertical)
                         .textFieldStyle(.plain).lineLimit(1...2).font(.system(size: 15))
-                        .focused($typing).onSubmit { session.submit() }
-                    Button { session.submit() } label: {
+                        .focused($typing).onSubmit { session.submit(for: decision) }
+                        .id(decision)
+                        .onAppear { typing = true }
+                    Button { session.submit(for: decision) } label: {
                         Image(systemName: "arrow.up.circle.fill").font(.system(size: 24))
-                            .foregroundStyle(state.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? P.ink3 : P.accent)
-                    }.buttonStyle(.plain).disabled(state.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        .accessibilityLabel(tr("发送指令", "Send command"))
+                            .foregroundStyle(empty ? P.ink3 : P.accent)
+                    }.buttonStyle(.plain).disabled(empty)
+                        .accessibilityLabel(confirming ? tr("发送确认回复", "Send confirmation reply") : tr("发送指令", "Send command"))
                     more
                 }
             case .ready:

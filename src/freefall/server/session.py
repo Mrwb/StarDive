@@ -613,6 +613,8 @@ class Session:
         self.serial = 0
         self.sent_cmd_id = None  # the last cmd_id sent in computer.commands (dispatch.py)
         self.pending = {}
+        self._pending_confirms: dict[str, str] = {}
+        self.background_target: dict[str, str] | None = None
         self.audio = bytearray()
         self._talk_seq = 0
         self._last_talk_pcm: float | None = None
@@ -909,8 +911,9 @@ class Session:
     async def request(self, key, kind, timeout, **data):
         future = self.pending[key] = asyncio.get_running_loop().create_future()
         live = self.live
-        if kind == "confirm.request" and isinstance(live, (ArkConversation, SeedRealtimeAgent)):
-            if live.begin_confirmation(key):
+        if kind == "confirm.request":
+            self._pending_confirms[key] = str(data.get("summary") or "")
+            if isinstance(live, (ArkConversation, SeedRealtimeAgent)) and live.begin_confirmation(key):
                 data["voice"] = True
         try:
             await self.emit(kind, **data)
@@ -920,8 +923,10 @@ class Session:
             return None
         finally:
             self.pending.pop(key, None)
-            if kind == "confirm.request" and isinstance(live, (ArkConversation, SeedRealtimeAgent)):
-                live.end_confirmation(key)
+            if kind == "confirm.request":
+                self._pending_confirms.pop(key, None)
+                if isinstance(live, (ArkConversation, SeedRealtimeAgent)):
+                    live.end_confirmation(key)
 
     def resolve(self, key, value):
         future = self.pending.get(key)
@@ -1820,6 +1825,18 @@ class Session:
                     # brain could not transcribe (`speech_fallback`): handled
                     # as speech, with the pointer from its input.audio.end.
                     await self.heard(d["text"])
+                elif not replay and not required and self._pending_confirms:
+                    from freefall.live import spoken_decision
+
+                    confirm_id, summary = next(reversed(self._pending_confirms.items()))
+                    decision = spoken_decision.decide_confirmation(d["text"], summary)
+                    if decision is not None:
+                        self.resolve(confirm_id, decision)
+                    else:
+                        await self.emit(
+                            "say",
+                            text="当前有待确认操作，请回复「同意」确认，或「取消」拒绝。",
+                        )
                 else:
                     live_provider = d.get("live_provider")
                     if live_provider is not None and not isinstance(live_provider, str):
@@ -4518,6 +4535,7 @@ class Session:
 
     async def stop(self, notify=True, *, nack_id=None):
         async with self._stop_lock:
+            self.background_target = None
             _log.info(
                 "session_stop session_id=%s task_id=%s mode=%s notify=%s nack=%s",
                 self.id,

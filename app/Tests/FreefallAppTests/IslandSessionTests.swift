@@ -405,6 +405,45 @@ func aFailedRequestRespectsEditsEvenWhenTheUserClearedTheField(timeout: Bool) {
     #expect(sent.filter { $0.type == EventType.inputTextAppend }.isEmpty)
 }
 
+@MainActor
+@Test func nonVoiceConfirmationOpensDialogueInputAndPreservesDraft() throws {
+    let state = onboardingState()
+    state.onboarded = true
+    state.status = .connected
+    state.overlay.islandMode = true
+    let model = state.overlay.model
+    var now = BuddyModel.now - 1
+    model.clock = { now }
+    model.injectedReason = { nil }
+    var replies: [(String, Bool)] = []
+    model.onConfirm = { id, ok in replies.append((id, ok)) }
+    state.draft = "未发送的草稿"
+    let island = IslandSession(state: state)
+
+    model.requestConfirm(id: "term-1", summary: "确认在终端执行命令：npm install？", countdown: 30, voice: false)
+    island.refresh()
+    #expect(island.phase == .approval)
+    #expect(island.pillPhase == .typing)
+    #expect(island.corner?.phase == .approval)
+    #expect(state.draft == "未发送的草稿")
+
+    // Unrecognized reply keeps the confirmation open and shows a guidance hint.
+    now += BuddyModel.approveSettle + 0.1
+    state.confirmDraft = "确认吗？"
+    island.submit()
+    #expect(replies.isEmpty && state.pendingDecision?.id == "term-1")
+    #expect(state.confirmInputHint != nil)
+    #expect(island.pillPhase == .typing)
+
+    // Strict affirmative text resolves the confirmation cleanly without touching `state.draft`.
+    state.confirmDraft = "同意"
+    island.submit()
+    #expect(replies.count == 1 && replies[0].0 == "term-1" && replies[0].1 == true)
+    #expect(state.pendingDecision == nil)
+    #expect(state.draft == "未发送的草稿")
+    #expect(state.confirmDraft.isEmpty)
+}
+
 @Test func aTypedStopAcceptsOnlyTheEnglishWordWithSpacesOrTabs() {
     for text in ["stop", "StOp", "STOP", " \tstop \t"] {
         #expect(IslandSession.StopEditor.matches(text))
@@ -521,6 +560,13 @@ func aFailedRequestRespectsEditsEvenWhenTheUserClearedTheField(timeout: Bool) {
     state.keyIsSaved = { _ in lookups += 1; return false }
     for _ in 0..<20 { _ = island.typedStopTask }
     #expect(lookups == 0)
+    // A delayed ordinary Return cannot send the draft or stop the newly active task.
+    state.readPermissions = { .init(screenRecording: true, accessibility: true, microphone: .denied) }
+    state.recordReadiness = { _ in }
+    state.draft = "stop"
+    island.submit(for: nil)
+    #expect(state.draft == "stop" && state.pendingText.isEmpty && sent.isEmpty)
+    state.draft = "unsent draft"
     island.send(.edit)
     let first = try #require(island.stopEditor)
     #expect(island.phase == .typing && !island.showsStarterRow)
@@ -562,4 +608,73 @@ func aFailedRequestRespectsEditsEvenWhenTheUserClearedTheField(timeout: Bool) {
     #expect(sent[0].type == EventType.taskStopRequest && sent[0].session == "local")
     #expect(sent[0].data == ["stop_ref": .string(thirdRef)])
     #expect(island.stopEditor == nil && state.draft == "unsent draft" && state.pendingText.isEmpty)
+
+    // A confirmation can arrive while the dedicated stop editor still owns Return.
+    update("2", "done")
+    update("4", "active")
+    target(String(repeating: "d", count: 32), id: 4)
+    island.openStopEditor(for: try #require(island.typedStopTask))
+    let retired = try #require(island.stopEditor)
+    let model = state.overlay.model
+    var decisions: [(String, Bool)] = []
+    model.onConfirm = { id, allowed in decisions.append((id, allowed)) }
+    model.requestConfirm(id: "review", summary: "Example", countdown: 30, voice: false)
+    #expect(island.typedStopTask == nil)
+    island.submitStop("stop", in: retired)
+    island.refresh()
+    #expect(island.phase == .approval && island.pillPhase == .typing && island.stopEditor == nil)
+    #expect(state.pendingDecision?.id == "review" && decisions.isEmpty && state.confirmDraft.isEmpty)
+    island.submitStop("stop", in: retired)
+    #expect(sent.count == 1 && decisions.isEmpty && state.pendingText.isEmpty)
+    // In the actual confirmation field the same word is still an explicit decline.
+    let review = try #require(island.decisionID)
+    island.updateDraft("stop", for: review)
+    island.submit(for: review)
+    #expect(decisions.count == 1 && decisions[0].0 == "review" && !decisions[0].1)
+    #expect(sent.count == 1 && state.draft == "unsent draft" && state.pendingText.isEmpty)
+    #expect(island.typedStopTask == nil && state.pendingDecision == nil)
+}
+
+@MainActor
+@Test func delayedIslandEditsAndReturnStayWithTheirDisplayedConfirmation() throws {
+    let state = onboardingState()
+    state.onboarded = true
+    state.quietSessions = true
+    state.status = .connected
+    state.overlay.islandMode = true
+    state.draft = "unsent draft"
+    let model = state.overlay.model
+    var now = BuddyModel.now - 1
+    model.clock = { now }
+    model.injectedReason = { nil }
+    var decisions: [(String, Bool)] = []
+    model.onConfirm = { id, allowed in decisions.append((id, allowed)) }
+    let island = IslandSession(state: state)
+    model.requestConfirm(id: "a", summary: "First", countdown: 30)
+    island.refresh()
+    let first = try #require(island.decisionID)
+    model.requestConfirm(id: "b", summary: "Second", countdown: 30)
+    island.refresh()
+    let second = try #require(island.decisionID)
+    #expect(second != first)
+    now += 1
+    model.requestConfirm(id: "b", summary: "Replacement", countdown: 30)
+    island.refresh()
+    let current = try #require(island.decisionID)
+    #expect(current != second)
+    now += BuddyModel.approveSettle + 0.1
+    island.updateDraft("yes", for: first)
+    island.updateDraft("yes", for: second)
+    #expect(state.confirmDraft.isEmpty)
+    island.updateDraft("yes", for: current)
+    island.submit(for: nil)
+    island.submit(for: first)
+    island.submit(for: second)
+    #expect(decisions.isEmpty && island.decisionID == current && state.confirmDraft == "yes")
+    island.updateDraft("cancel", for: current)
+    island.submit(for: current)
+    island.submit(for: current)
+    #expect(decisions.count == 1 && decisions[0].0 == "b" && !decisions[0].1)
+    #expect(state.pendingDecision == nil && state.confirmDraft.isEmpty)
+    #expect(state.draft == "unsent draft" && state.pendingText.isEmpty && state.session == nil)
 }

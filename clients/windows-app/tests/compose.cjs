@@ -9,7 +9,7 @@ function island(prefs,reply,official=true,media={}){
     value:"",firstElementChild:{},lastElementChild:{},focus(){},closest(){return {dataset:{}};},
     dataset:{},setAttribute(){},classList:{add(){},remove(){}}
   });
-  const stops=[],liveTexts=[];
+  const stops=[],liveTexts=[],confirmTexts=[];
   const prompt=getElementById("prompt");
   prompt.classList.toggle=()=>{};
   getElementById("mic").classList.toggle=()=>{};
@@ -17,6 +17,7 @@ function island(prefs,reply,official=true,media={}){
   prompt.setCustomValidity=()=>{};
   const tauri={
     core:{invoke(name,payload){
+      if(name==="confirm_text_reply")return new Promise(resolve=>confirmTexts.push({id:payload.confirmId,text:payload.text,resolve}));
       if(name==="typed_stop"){stops.push([payload.ticket,payload.text]);return Promise.resolve();}
       if(name==="live_text"){liveTexts.push(payload.text);return Promise.resolve();}
       if(name==="official_build")return {then(fn){fn(official);}};
@@ -40,7 +41,7 @@ function island(prefs,reply,official=true,media={}){
     window:{__TAURI__:tauri},document:{getElementById},addEventListener(name,fn){events[name]=fn;},...media,
     localStorage:{getItem:key=>key===(official?"prefs":"prefs-oss")?JSON.stringify(prefs):null,setItem(){}}
   });
-  return {events,ids,tasks,focusCalls,panels,stops,liveTexts};
+  return {events,ids,tasks,focusCalls,panels,stops,liveTexts,confirmTexts};
 }
 const p={drive:true,mode:"drive",scope:"screen",label:"显示器 1",target:"screen-1",provider:"raixis"};
 const enter={key:"Enter",isTrusted:true};
@@ -353,6 +354,47 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     assert.equal(ids.caption.lastElementChild.textContent,note.slice(4));
     assert.equal(tasks.length,1);
   }
+  // A confirmation reply can return after the keyboard has changed owners.
+  {
+    const observed={};
+    for(const scenario of ["next-stop","edit-again","late-ticket"]){
+      const s=island({...p,mode:"background"}),box=s.ids.prompt;
+      const open=()=>s.ids.keyboard.onclick({isTrusted:true});
+      open();box.value="ordinary draft";box.onkeydown(enter);
+      const {journalId}=s.tasks[0];
+      const offer=ticket=>s.events["typed-stop-target"]({payload:{journalId,ticket}});
+      const dismiss=()=>s.events.confirm_dismiss({payload:{confirmId:"A",approved:false}});
+      s.events.confirm_request({payload:{journalId,confirmId:"A",summary:"Continue?",voice:false,
+        remainingMs:30000,expiresAtMs:Date.now()+30000}});
+      if(scenario==="late-ticket")offer("late");
+      const text=scenario==="edit-again"?"perhaps":scenario==="late-ticket"?"stop":"cancel";
+      put(s,text);box.onkeydown(enter);
+      const [first]=s.confirmTexts;
+      assert.deepEqual([first.id,first.text],["A",text]);
+      if(scenario==="next-stop"){
+        dismiss();offer("new");open();put(s,"stop");
+        first.resolve("declined");await new Promise(setImmediate);
+        box.onkeydown(enter);
+        observed.nextStop=s.stops;
+      }else if(scenario==="edit-again"){
+        put(s,"changed");put(s,text);box.onkeydown(enter);
+        first.resolve("unrecognized");await new Promise(setImmediate);
+        observed.retyped=box.value;
+        s.confirmTexts[1].resolve("unrecognized");await new Promise(setImmediate);
+        assert.equal(box.value,"");
+      }else{
+        first.resolve("declined");await new Promise(setImmediate);
+        dismiss();open();
+        observed.staleHidden=box.hidden;
+      }
+      if(scenario!=="next-stop")assert.deepEqual(s.stops,[]);
+      assert.deepEqual(s.liveTexts,[]);
+      assert.equal(s.tasks.length,1);
+      assert.ok(!s.panels.includes("stop"));
+    }
+    assert.deepEqual(observed,{nextStop:[["new","stop"]],retyped:"perhaps",staleHidden:true});
+  }
+
   // Resolve microphone acquisition explicitly. A cancelled request may still
   // return a live track after the next recording has started.
   const pending=[], started=[];
@@ -635,7 +677,7 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     liveUiLanguage="zh-Hans";
 
     // R-PROD-16: CornerAnswer raixis_signin problemState lifecycle (signing_in -> signin_failed -> cancel -> signed_in).
-    events.live({payload:{stream:liveStream,kind:"turn_error",text:"锐识账号未登录或登录已过期，请重新登录锐识账号。"}});
+    events.live({payload:{stream:liveStream,kind:"turn_error",terminal:true,code:"auth_expired",problemKind:"raixis_signin",settingsPane:"account-settings",text:"锐识账号未登录或登录已过期，请重新登录锐识账号。"}});
     const signinCard0=publishedCards.at(-1);
     assert.equal(signinCard0?.kind,"problem");
     assert.equal(signinCard0?.problemKind,"raixis_signin");
@@ -1129,4 +1171,29 @@ console.log("PASS keyboard, caption, shortcut, duplicate prevention, provider an
     await new Promise(resolve=>setImmediate(resolve));
   }
   console.log("PASS settings startup stale signing_in cleanup and login preempting whoami");
+
+  // External MCP control toggle defaults off (omitted), rejects non-bool, and passes true when explicitly enabled.
+  {
+    const def=island(p);
+    def.ids.keyboard.onclick();
+    def.ids.prompt.value="检查默认 MCP 关闭";
+    def.ids.prompt.onkeydown(enter);
+    assert.equal(def.tasks.length,1);
+    assert.equal(def.tasks[0].externalControl,undefined);
+
+    const nonBool=island({...p,externalControl:"true"});
+    nonBool.ids.keyboard.onclick();
+    nonBool.ids.prompt.value="检查非布尔值";
+    nonBool.ids.prompt.onkeydown(enter);
+    assert.equal(nonBool.tasks.length,1);
+    assert.equal(nonBool.tasks[0].externalControl,undefined);
+
+    const enabled=island({...p,externalControl:true});
+    enabled.ids.keyboard.onclick();
+    enabled.ids.prompt.value="检查显式开启 MCP";
+    enabled.ids.prompt.onkeydown(enter);
+    assert.equal(enabled.tasks.length,1);
+    assert.equal(enabled.tasks[0].externalControl,true);
+  }
+  console.log("PASS external MCP control preference normalization");
 })().catch(error=>{console.error(error);process.exitCode=1});
