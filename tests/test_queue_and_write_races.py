@@ -276,6 +276,65 @@ def test_mid_session_memory_upgrade_preserves_in_flight_writes_without_errors(tm
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("backlog", [0, 2])
+def test_ready_memory_disable_precedes_disk_turn_dispatch(tmp_path, monkeypatch, backlog):
+    """A ready disable can revoke the next frame even while earlier writes drain."""
+    from freefall.stardive.vision import scale_frame
+
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", "X" * 32)
+
+    async def run():
+        loop = asyncio.get_running_loop()
+        holder: list[Session | None] = [None]
+        s = holder[0] = Session(Config(stt="none", provider="fake:scripted", data_dir=str(tmp_path)), _FakeWS(holder))
+        s.owner = True
+        s.set_memory("", enabled=True)
+        agent = s.live = QwenDirectLiveAgent(s, adapter=_StubAdapter([]), idle_disconnect_s=None)
+        await agent.start()
+        try:
+            context = agent.context
+            assert context.store.path != ":memory:"
+            await asyncio.wait_for(context.writes.join(), timeout=5.0)
+            generation = context.generation
+            events = []
+            submit = loop.run_in_executor
+
+            def disable():
+                events.append("disable")
+                s.set_memory("", enabled=False)
+
+            def observe_submit(*args):
+                if asyncio.current_task() is not agent._write_worker:
+                    return submit(*args)
+                events.append("submit")
+                future = submit(*args)
+                if len(events) == backlog:
+                    # Queue the action immediately after the writer's wakeup.
+                    future.add_done_callback(lambda _: loop.call_soon(disable))
+                return future
+
+            with monkeypatch.context() as patch:
+                patch.setattr(loop, "run_in_executor", observe_submit)
+                for i in range(backlog):
+                    context.queue_note(f"earlier {i}")
+                frame = scale_frame(_jpeg(320, 200), frame_ts=1.0, seq=1, tier="cruise")
+                record = context.start_turn(user_text="last turn", frame=frame)
+                context.queue_turn(record, "click 200 300", "click->ok")
+                if not backlog:
+                    loop.call_soon(disable)
+                await asyncio.wait_for(context.writes.join(), timeout=5.0)
+
+            assert events == ["submit"] * backlog + ["disable"]
+            assert context.generation > generation
+            assert not context._pending
+            assert context.store.table_counts()["history_items"] == 0
+            assert agent.stats["write_failures"] == 0
+        finally:
+            await agent.close()
+
+    asyncio.run(run())
+
+
 def test_recall_handles_sqlite_lock_gracefully_and_disk_store_sets_busy_timeout(tmp_path, monkeypatch):
     """P1 #7: Disk store configures busy_timeout, and recall() degrades cleanly under EXCLUSIVE lock."""
     monkeypatch.setattr("freefall.stardive.context.load_or_create_local_key", lambda: b"B" * 32)

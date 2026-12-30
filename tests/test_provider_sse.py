@@ -7,7 +7,7 @@ import pytest
 
 from freefall.providers import _http
 from freefall.providers.anthropic import AnthropicProvider
-from freefall.providers.base import Message, ProviderError
+from freefall.providers.base import Message, ProviderError, blip_delay
 from freefall.providers.deepseek import DeepSeekProvider
 from freefall.providers.gemini import GeminiProvider
 from freefall.providers.gemini_computer_use import GeminiComputerUseProvider
@@ -268,3 +268,57 @@ def test_gemini_tool_stream_preserves_client_platform_before_blank_line(monkeypa
                 await stream.aclose()
 
     asyncio.run(asyncio.wait_for(run(), 2))
+
+
+@pytest.mark.parametrize("adapter", [OpenAICompatibleProvider, VercelProvider])
+@pytest.mark.parametrize(
+    "raw,code,retry",
+    [
+        (None, 503, True),
+        ({"detail": "private field"}, 529, True),
+        (False, 500, False),
+        (7, 502, False),
+        (["private field"], 504, False),
+        (None, 401, False),
+        (None, 403, False),
+        (None, 429, False),
+        (None, "503", False),
+        (None, 503.0, False),
+        ([], 500, True),
+        (" ", 502, True),
+    ],
+)
+@pytest.mark.parametrize("partial", [False, True])
+def test_stream_error_with_nontext_message_limits_retries_and_closes(monkeypatch, adapter, raw, code, retry, partial):
+    closed = []
+
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            if partial:
+                yield b'data: {"choices":[{"delta":{"content":"hello"}}]}\n\n'
+            event = {"error": {"message": raw, "code": code, "other": "private field"}}
+            yield f"data: {json.dumps(event)}\n\n".encode()
+            pytest.fail("the error ends the stream")
+
+        async def aclose(self):
+            closed.append(True)
+
+    async def run():
+        transport = httpx.MockTransport(lambda _: httpx.Response(200, stream=Body()))
+        async with httpx.AsyncClient(transport=transport, trust_env=False) as client:
+            monkeypatch.setattr(_http, "client", lambda _: client)
+            provider = adapter("test", "fixture", "https://fixture.invalid")
+            stream = provider.stream([Message("user", "hello")])
+            if partial:
+                assert await anext(stream) == "hello"
+            with pytest.raises(ProviderError) as result:
+                await anext(stream)
+            detail = f" (code {code})" if type(code) is int else ""
+            assert str(result.value) == f"{provider.vendor} error: no error message{detail}"
+            assert result.value.stream_output is partial
+            eligible = retry and not partial and adapter is OpenAICompatibleProvider
+            assert result.value.status == (code if eligible else None)
+            assert (blip_delay(result.value) is not None) is eligible
+            assert closed == [True]
+
+    asyncio.run(run())

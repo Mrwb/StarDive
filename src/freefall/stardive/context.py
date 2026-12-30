@@ -223,9 +223,16 @@ def sanitize_vfs_untrusted_text(text: str, *, limit: int | None = None) -> str:
     if not isinstance(text, str) or not text:
         return ""
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
-    filtered = "".join(
-        ch for ch in normalized if ch in "\n\t" or (ch.isprintable() and unicodedata.category(ch) not in ("Cc", "Cf"))
-    )
+    # Most snapshots contain only printable characters, LF and tab. Use
+    # the same Unicode predicate in bulk before falling back to filtering.
+    if type(normalized) is str and normalized.replace("\n", "").replace("\t", "").isprintable():
+        filtered = normalized
+    else:
+        filtered = "".join(
+            ch
+            for ch in normalized
+            if ch in "\n\t" or (ch.isprintable() and unicodedata.category(ch) not in ("Cc", "Cf"))
+        )
     cleaned = _VFS_FENCE_RUN_RE.sub("", filtered)
     return cleaned[:limit] if limit is not None else cleaned
 

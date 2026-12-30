@@ -113,8 +113,7 @@ class VercelProvider(OpenAICompatibleProvider):
             async for ev in events:
                 received = received or bool(ev.get("choices") or ev.get("usage"))
                 if "error" in ev:
-                    err = ev["error"]
-                    msg = err.get("message", "") if isinstance(err, dict) else str(err)
+                    msg, _ = self._stream_error_parts(ev["error"])
                     raise ProviderError.from_stream(
                         f"vercel error: {redact_provider_text(msg)[:200]}", None, received=received
                     )
