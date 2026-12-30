@@ -1,6 +1,6 @@
 use super::*;
 use crate::ax_guard::{AxReadOutcome, AxTargetSnapshot};
-use crate::backend::{Accessibility, Capture, Frame, Overlay};
+use crate::backend::{Accessibility, AxAction, Capture, Frame, Overlay};
 use crate::fakes::{self, FakeHandles};
 use crate::transport::{MemTransport, mem_pair};
 use std::{
@@ -12,6 +12,7 @@ use std::{
 struct Desktop {
     evidence: Rc<Cell<u8>>,
     copied: Rc<Cell<Option<[u32; 4]>>>,
+    copied_png: Rc<RefCell<Option<String>>>,
     drawn: Rc<RefCell<Vec<String>>>,
     secure: Rc<Cell<bool>>,
 }
@@ -19,11 +20,8 @@ impl Capture for Desktop {
     fn displays(&self) -> Vec<DisplayInfo> {
         vec![]
     }
-    fn display_bounds(&self, _: u32) -> Option<[f64; 4]> {
-        None
-    }
-    fn windows(&self) -> Vec<privacy::WindowInfo> {
-        vec![]
+    fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+        (display == 1).then_some([0., 0., 800., 600.])
     }
     fn grab(&mut self, _: u32, _: &privacy::CapturePlan) -> Result<Frame, String> {
         unreachable!()
@@ -34,6 +32,10 @@ impl Capture for Desktop {
     fn copy_region(&mut self, seq: u32, r: [u32; 4]) -> Result<(), String> {
         assert_eq!(seq, 1);
         self.copied.set(Some(r));
+        Ok(())
+    }
+    fn copy_image(&mut self, png_base64: &str) -> Result<(), String> {
+        *self.copied_png.borrow_mut() = Some(png_base64.to_owned());
         Ok(())
     }
 }
@@ -83,7 +85,7 @@ impl Overlay for Desktop {
 
 fn fixture() -> (Client<MemTransport>, MemTransport, Desktop, FakeHandles) {
     let (tx, rx) = mem_pair();
-    let (mut b, h) = fakes::backends(None);
+    let (mut b, h) = fakes::backends();
     let d = Desktop::default();
     b.capture = Box::new(d.clone());
     b.ax = Box::new(d.clone());
@@ -126,6 +128,7 @@ fn emergency_revokes_local_card_before_worker_cleanup() {
         cmd_id: Some("c1".into()),
         summary: obs["confirm_summary"].as_str().unwrap().into(),
         countdown_s: 30.,
+        voice: None,
     }))
     .unwrap();
     assert!(c.review_active(id));
@@ -142,7 +145,7 @@ fn emergency_revokes_local_card_before_worker_cleanup() {
 
 #[test]
 fn local_gate_only_releases_the_exact_approved_action_once() {
-    for line in ["click 10 20", "click 100 40", "press alt+f4"] {
+    for line in ["click 10 20", "click 100 40", "press shift+delete"] {
         for case in [
             "accept",
             "deny",
@@ -176,6 +179,7 @@ fn local_gate_only_releases_the_exact_approved_action_once() {
                 cmd_id: Some("c1".into()),
                 summary: obs["confirm_summary"].as_str().unwrap().into(),
                 countdown_s: 30.,
+                voice: None,
             }))
             .unwrap();
             if case == "timeout" {
@@ -273,6 +277,50 @@ fn command_stream_draws_copies_and_clears_without_injecting_input() {
     assert_eq!(receipt["copied"], "picture");
     assert_eq!(receipt["highlighted"], true);
     assert_eq!(d.copied.get(), Some([1, 2, 40, 30]));
+    // Brain-supplied `image.png` takes precedence over `copy_region` and works without an overlay.
+    d.copied.set(None);
+    c.b.overlay = None;
+    let mut copy_with_img = cmd("copy 1 2 40 30");
+    copy_with_img.image = Some(CommandImage {
+        png: "iVBORw0KGgo=".into(),
+        width: Some(40),
+        height: Some(30),
+    });
+    let img_receipt = c.execute(&copy_with_img).observed.unwrap();
+    assert_eq!(img_receipt["copied"], "picture");
+    assert_eq!(img_receipt["highlighted"], false);
+    assert!(d.copied.get().is_none());
+    assert_eq!(d.copied_png.borrow().as_deref(), Some("iVBORw0KGgo="));
+    c.b.overlay = Some(Box::new(d.clone()));
+    // Brain-supplied `image.png` also succeeds on native ROI inspect `frame_seq` (absent from
+    // `c.frames`) and right/bottom edge-clipped crops, while still failing closed on secure fields;
+    // local `copy` without `image` returns `stale_target` on evicted `frame_seq`.
+    let mut roi_copy = cmd("copy 12 18 40 30");
+    roi_copy.seq = None;
+    roi_copy.frame_seq = Some(42);
+    assert_eq!(c.execute(&roi_copy).error.as_deref(), Some("stale_target"));
+    roi_copy.image = Some(CommandImage {
+        png: "Uk9J".into(),
+        width: Some(40),
+        height: Some(30),
+    });
+    d.secure.set(true);
+    assert_eq!(c.execute(&roi_copy).error.as_deref(), Some("secure_input"));
+    d.secure.set(false);
+    let roi_receipt = c.execute(&roi_copy).observed.unwrap();
+    assert_eq!(roi_receipt["copied"], "picture");
+    assert_eq!(roi_receipt["highlighted"], false);
+    assert_eq!(d.copied_png.borrow().as_deref(), Some("Uk9J"));
+    let mut edge_copy = cmd("copy 780 580 50 50");
+    edge_copy.image = Some(CommandImage {
+        png: "RURHRQ==".into(),
+        width: Some(20),
+        height: Some(20),
+    });
+    let edge_receipt = c.execute(&edge_copy).observed.unwrap();
+    assert_eq!(edge_receipt["copied"], "picture");
+    assert_eq!(edge_receipt["highlighted"], true);
+    assert_eq!(d.copied_png.borrow().as_deref(), Some("RURHRQ=="));
     c.on_user_event(UserEvent {
         kind: safety::UserEventKind::KeyDown { escape: true },
         tag: 0,
@@ -311,16 +359,11 @@ impl Capture for InspectCap {
     fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
         (display == 1).then_some([0.0, 0.0, 3840.0, 2160.0])
     }
-    fn windows(&self) -> Vec<privacy::WindowInfo> {
-        vec![]
-    }
     fn grab(&mut self, _: u32, _: &privacy::CapturePlan) -> Result<Frame, String> {
         self.grab_with_options(
             1,
             &privacy::CapturePlan {
                 region: [0.0, 0.0, 3840.0, 2160.0],
-                keep: None,
-                windows: None,
             },
             crate::backend::GrabOptions::default(),
         )
@@ -345,7 +388,6 @@ impl Capture for InspectCap {
                 jpeg: fakes::FIXTURE_JPEG.to_vec(),
                 width,
                 height,
-                owner: None,
             },
             crate::backend::FrameCaptureTime::Unsupported,
         ))
@@ -355,7 +397,7 @@ impl Capture for InspectCap {
 #[test]
 fn frame_inspect_advertises_capability_coalesces_requests_and_keeps_display_scale_constant() {
     let (tx, mut peer) = mem_pair();
-    let (mut b, _) = fakes::backends(None);
+    let (mut b, _) = fakes::backends();
     let requests = Rc::new(RefCell::new(Vec::new()));
     b.capture = Box::new(InspectCap {
         requests: Rc::clone(&requests),
@@ -512,103 +554,6 @@ fn frame_inspect_advertises_capability_coalesces_requests_and_keeps_display_scal
     assert!(!c.has_pending_inspect(), "Esc twice KillAll must clear pending inspect");
 }
 
-struct PrivateClickInput;
-impl crate::backend::Input for PrivateClickInput {
-    fn supports_private_click(&self) -> bool {
-        true
-    }
-    fn name(&self) -> &'static str {
-        "win32"
-    }
-    fn post(&mut self, _: &[plan::PlannedEvent], _: Mode, _: Option<TargetBinding>) -> Result<&'static str, String> {
-        Ok("win32")
-    }
-}
-
-#[test]
-fn windows_private_click_session_omits_frame_inspect_to_protect_proof_chain() {
-    let token = "0123456789abcdef".repeat(4);
-    let (tx, mut peer) = mem_pair();
-    let (mut b, _) = fakes::backends(None);
-    b.capture = Box::new(InspectCap {
-        requests: Rc::new(RefCell::new(Vec::new())),
-        display_scale: 1.0,
-    });
-    b.input = Box::new(PrivateClickInput);
-    let mut cfg = ClientConfig::new("stardive-windows/0.1");
-    cfg.mode = Mode::Background;
-    cfg.scope = CaptureScope::Private {
-        display: 1,
-        binding: TargetBinding { pid: 42, start_time: 7 },
-        name: "notepad".into(),
-    };
-    cfg.owner_token = Some(token.clone());
-    let mut c = Client::new(cfg, tx, b);
-
-    // Reply with a valid brain owner_proof matching the nonce in session.create.
-    let t = std::thread::spawn(move || {
-        let mut created_caps = None;
-        for _ in 0..50 {
-            if let Ok(Some(Incoming::Text(txt))) = peer.recv(Duration::from_millis(10)) {
-                let v: Value = serde_json::from_str(&txt).unwrap();
-                if v["type"] == ev::SESSION_CREATE {
-                    let nonce = v["data"]["owner_nonce"].as_str().unwrap();
-                    created_caps = Some(v["data"]["capabilities"].clone());
-                    let proof = crate::owner::proof(&token, crate::owner::Role::Brain, nonce);
-                    peer.send_text(
-                        json!({
-                            "type": "session.created",
-                            "id": "b1",
-                            "session": "s1",
-                            "ts": 0.1,
-                            "data": {
-                                "session": "s1",
-                                "brain": "test",
-                                "mode": "background",
-                                "modes": ["background"],
-                                "owner_proof": proof
-                            }
-                        })
-                        .to_string(),
-                    )
-                    .unwrap();
-                    break;
-                }
-            }
-        }
-        (peer, created_caps.unwrap())
-    });
-    c.start(Duration::from_secs(2)).unwrap();
-    let (mut peer, caps_val) = t.join().unwrap();
-    let caps = caps_val.as_array().unwrap();
-    assert!(caps.iter().any(|v| v == "input.private_click"));
-    assert!(
-        !caps.iter().any(|v| v == "frame.inspect"),
-        "private_click session must not advertise frame.inspect"
-    );
-    assert!(
-        !caps.iter().any(|v| v == "frame.inspect.region"),
-        "private_click session must not advertise frame.inspect.region"
-    );
-    // Even if a peer sends `frame.request` during active Raixis-Qwen private_click,
-    // it must be ignored so private_chain & bound_text stay intact.
-    c.start_live(Some("raixis-realtime:qwen3.8-omni-flash-realtime"), false)
-        .unwrap();
-    peer.send_text(
-        json!({
-            "type": "frame.request",
-            "id": "r_priv",
-            "session": "s1",
-            "ts": 0.2,
-            "data": {"max_edge": 2048}
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let _ = c.pump(Duration::ZERO).unwrap();
-    assert!(!c.has_pending_inspect());
-}
-
 struct InspectRegionCap {
     regions: Rc<RefCell<Vec<Option<[u32; 4]>>>>,
     last_crop: Option<[f64; 4]>,
@@ -626,9 +571,6 @@ impl Capture for InspectRegionCap {
     }
     fn display_bounds(&self, id: u32) -> Option<[f64; 4]> {
         (id == 1).then_some([0.0, 0.0, 3840.0, 2160.0])
-    }
-    fn windows(&self) -> Vec<crate::privacy::WindowInfo> {
-        vec![]
     }
     fn grab(&mut self, d: u32, plan: &privacy::CapturePlan) -> Result<Frame, String> {
         self.grab_with_options(d, plan, crate::backend::GrabOptions::default())
@@ -662,7 +604,6 @@ impl Capture for InspectRegionCap {
                 jpeg: fakes::FIXTURE_JPEG.to_vec(),
                 width,
                 height,
-                owner: None,
             },
             crate::backend::FrameCaptureTime::Unsupported,
         ))
@@ -672,7 +613,7 @@ impl Capture for InspectRegionCap {
 #[test]
 fn frame_inspect_region_advertises_capability_emits_crop_region_and_preserves_full_surface_mappings() {
     let (tx, mut peer) = mem_pair();
-    let (mut b, _) = fakes::backends(None);
+    let (mut b, _) = fakes::backends();
     let regions = Rc::new(RefCell::new(Vec::new()));
     b.capture = Box::new(InspectRegionCap {
         regions: Rc::clone(&regions),
@@ -702,6 +643,7 @@ fn frame_inspect_region_advertises_capability_emits_crop_region_and_preserves_fu
     let caps = created["data"]["capabilities"].as_array().unwrap();
     assert!(caps.iter().any(|v| v == "frame.inspect"));
     assert!(caps.iter().any(|v| v == "frame.inspect.region"));
+    assert!(caps.iter().any(|v| v == "frame.inspect.id"));
 
     // Baseline full-surface frame (seq 1).
     assert!(c.capture_once().unwrap());
@@ -716,6 +658,7 @@ fn frame_inspect_region_advertises_capability_emits_crop_region_and_preserves_fu
     }
     assert_eq!(metas.len(), 1);
     assert!(metas[0].get("crop_region").is_none());
+    assert!(metas[0].get("inspect_id").is_none());
 
     // Invalid region is ignored cleanly.
     peer.send_text(
@@ -732,6 +675,13 @@ fn frame_inspect_region_advertises_capability_emits_crop_region_and_preserves_fu
     let _ = c.pump(Duration::ZERO).unwrap();
     assert!(!c.has_pending_inspect());
 
+    // Superseding a queued crop must replace its ID too, even for the same region.
+    c.handle(&BrainEvent::FrameRequest(FrameRequest {
+        max_edge: 1280,
+        region: Some([120, 380, 330, 326]),
+        inspect_id: std::num::NonZeroU32::new(20),
+    }))
+    .unwrap();
     // Valid region request flows through take_pending_inspect -> capture_inspect and emits crop_region.
     peer.send_text(
         json!({
@@ -739,7 +689,7 @@ fn frame_inspect_region_advertises_capability_emits_crop_region_and_preserves_fu
             "id": "r_roi",
             "session": "s1",
             "ts": 0.3,
-            "data": {"max_edge": 1280, "region": [120, 380, 330, 326]}
+            "data": {"max_edge": 1280, "region": [120, 380, 330, 326], "inspect_id": 21}
         })
         .to_string(),
     )
@@ -759,6 +709,7 @@ fn frame_inspect_region_advertises_capability_emits_crop_region_and_preserves_fu
         }
     }
     assert_eq!(metas.len(), 2);
+    assert_eq!(metas[1]["inspect_id"], 21);
     assert_eq!(metas[1]["width"], 992);
     assert_eq!(metas[1]["height"], 640);
     assert_eq!(metas[1]["crop_region"], json!([120.0, 380.0, 330.0, 326.0]));
@@ -774,7 +725,7 @@ fn frame_inspect_region_advertises_capability_emits_crop_region_and_preserves_fu
             "id": "r_roi2",
             "session": "s1",
             "ts": 0.4,
-            "data": {"max_edge": 1280, "region": [200, 200, 400, 400]}
+            "data": {"max_edge": 1280, "region": [200, 200, 400, 400], "inspect_id": 22}
         })
         .to_string(),
     )
@@ -797,12 +748,22 @@ fn frame_inspect_region_advertises_capability_emits_crop_region_and_preserves_fu
     assert!(c.capture_inspect(full_edge).unwrap());
     assert!(!c.last_inspect_was_roi());
     assert_eq!(*regions.borrow(), vec![None, Some([120, 380, 330, 326]), None]);
+    while let Some(inc) = peer.recv(Duration::ZERO).unwrap() {
+        if let Incoming::Text(t) = inc {
+            let v: Value = serde_json::from_str(&t).unwrap();
+            if v["type"] == ev::FRAME_META {
+                metas.push(v["data"].clone());
+            }
+        }
+    }
+    assert_eq!(metas.len(), 3);
+    assert!(metas[2].get("inspect_id").is_none());
 }
 
 #[test]
 fn gate1_epoch_floor_advances_only_when_live_or_epoch_observed_and_nack_sent() {
     let (tx, _peer) = mem_pair();
-    let (b, h) = fakes::backends(None);
+    let (b, h) = fakes::backends();
     let mut cfg = ClientConfig::new("stardive-windows/0.1");
     cfg.platform = Some("windows".into());
     cfg.mode = Mode::Drive;
@@ -873,7 +834,7 @@ fn gate1_epoch_floor_advances_only_when_live_or_epoch_observed_and_nack_sent() {
 #[test]
 fn send_text_live_provider_followed_immediately_by_user_stop_does_not_poison_epoch_zero() {
     let (tx, _peer) = mem_pair();
-    let (b, h) = fakes::backends(None);
+    let (b, h) = fakes::backends();
     let mut cfg = ClientConfig::new("stardive-windows/0.1");
     cfg.platform = Some("windows".into());
     cfg.mode = Mode::Drive;
@@ -929,15 +890,11 @@ impl crate::backend::Capture for RecordingRoiCap {
     fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
         (display == 1).then_some([0.0, 0.0, 1280.0, 720.0])
     }
-    fn windows(&self) -> Vec<crate::privacy::WindowInfo> {
-        vec![]
-    }
     fn grab(&mut self, _: u32, _: &crate::privacy::CapturePlan) -> Result<crate::backend::Frame, String> {
         Ok(crate::backend::Frame {
             jpeg: vec![0xFF, 0xD8, 0xFF, 0xD9],
             width: 1280,
             height: 720,
-            owner: None,
         })
     }
     fn check_roi_mutated(&mut self, source_seq: u32, x: i32, y: i32, _radius: u32) -> bool {
@@ -951,7 +908,7 @@ fn gate3_covers_all_pointer_verbs_and_drag_drop_target_with_zero_delivery_receip
     let checked = Rc::new(RefCell::new(Vec::new()));
     let mutate_point = Rc::new(RefCell::new(None));
     let (tx, _peer) = mem_pair();
-    let (mut b, h) = fakes::backends(None);
+    let (mut b, h) = fakes::backends();
     b.capture = Box::new(RecordingRoiCap {
         checked: Rc::clone(&checked),
         mutate_point: Rc::clone(&mutate_point),
@@ -1005,7 +962,7 @@ fn gate3_covers_all_pointer_verbs_and_drag_drop_target_with_zero_delivery_receip
 #[test]
 fn drive_mode_tracks_agent_busy_only_while_queued_or_holding_input() {
     let (tx, mut peer) = mem_pair();
-    let (b, _) = fakes::backends(None);
+    let (b, _) = fakes::backends();
     let mut cfg = ClientConfig::new("stardive-windows/0.1");
     cfg.platform = Some("windows".into());
     cfg.mode = Mode::Drive;
@@ -1072,15 +1029,11 @@ fn capture_once_preserves_stale_and_unavailable_timestamps_while_idle_confirm_ad
         fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
             (display == 1).then_some([0.0, 0.0, 1920.0, 1080.0])
         }
-        fn windows(&self) -> Vec<privacy::WindowInfo> {
-            vec![]
-        }
         fn grab(&mut self, _: u32, _: &privacy::CapturePlan) -> Result<Frame, String> {
             Ok(Frame {
                 jpeg: fakes::FIXTURE_JPEG.to_vec(),
                 width: 1920,
                 height: 1080,
-                owner: None,
             })
         }
         fn grab_with_options(
@@ -1100,7 +1053,6 @@ fn capture_once_preserves_stale_and_unavailable_timestamps_while_idle_confirm_ad
                     jpeg: fakes::FIXTURE_JPEG.to_vec(),
                     width: 1920,
                     height: 1080,
-                    owner: None,
                 },
                 time,
             ))
@@ -1121,7 +1073,7 @@ fn capture_once_preserves_stale_and_unavailable_timestamps_while_idle_confirm_ad
     }
 
     let (tx, mut peer) = mem_pair();
-    let (mut b, _) = fakes::backends(None);
+    let (mut b, _) = fakes::backends();
     let started = Instant::now() - Duration::from_secs(2);
     let stale = started + Duration::from_millis(250);
     let reported = Rc::new(RefCell::new(crate::backend::FrameCaptureTime::Known(stale)));
@@ -1151,4 +1103,740 @@ fn capture_once_preserves_stale_and_unavailable_timestamps_while_idle_confirm_ad
     assert!(c.last_frame_captured_at().is_some_and(|at| at > stale));
     assert!(drain_last_meta(&mut peer)["captured"].as_f64().unwrap() >= 1.9);
     assert_eq!(*idle_flags.borrow(), vec![false, false, true]);
+}
+
+#[derive(Clone)]
+struct DialogueProbe {
+    front: Rc<Cell<Option<TargetBinding>>>,
+    at_point: Rc<Cell<Option<TargetBinding>>>,
+}
+
+impl Default for DialogueProbe {
+    fn default() -> Self {
+        let binding = Some(TargetBinding {
+            pid: 4242,
+            start_time: 100,
+        });
+        Self {
+            front: Rc::new(Cell::new(binding)),
+            at_point: Rc::new(Cell::new(binding)),
+        }
+    }
+}
+
+impl privacy::ProcessProbe for DialogueProbe {
+    fn start_time(&self, pid: u32) -> Option<u64> {
+        self.front
+            .get()
+            .filter(|b| b.pid == pid)
+            .or_else(|| self.at_point.get().filter(|b| b.pid == pid))
+            .map(|b| b.start_time)
+    }
+
+    fn frontmost(&self) -> Option<Option<TargetBinding>> {
+        Some(self.front.get())
+    }
+
+    fn process_at(&self, _x: i32, _y: i32) -> Option<Option<TargetBinding>> {
+        Some(self.at_point.get())
+    }
+}
+
+#[derive(Clone)]
+struct NoStampDesktop {
+    snap: Rc<RefCell<AxReadOutcome>>,
+}
+
+impl Capture for NoStampDesktop {
+    fn displays(&self) -> Vec<DisplayInfo> {
+        vec![]
+    }
+    fn display_bounds(&self, _: u32) -> Option<[f64; 4]> {
+        Some([0., 0., 1920., 1080.])
+    }
+    fn grab(&mut self, _: u32, _: &privacy::CapturePlan) -> Result<Frame, String> {
+        unreachable!()
+    }
+    // Intentionally returns None (just like Windows UWP/WinUI3/Electron where GetGUIThreadInfo fails).
+    fn review_stamp(&mut self, _: u32, _: Option<(i32, i32)>) -> Option<Vec<u8>> {
+        None
+    }
+}
+
+impl Accessibility for NoStampDesktop {
+    fn tree(&mut self, _: TargetBinding, _: [f64; 4], _: [u32; 2]) -> Result<Vec<privacy::AxNode>, String> {
+        unreachable!()
+    }
+    fn act(&mut self, _: TargetBinding, _: &AxElement, _: &AxAction) -> Result<&'static str, String> {
+        unreachable!()
+    }
+    fn review_point(&mut self, _: f64, _: f64, _: Option<TargetBinding>) -> AxReadOutcome {
+        self.snap.borrow().clone()
+    }
+    fn review_focused(&mut self, _: Option<TargetBinding>) -> AxReadOutcome {
+        self.snap.borrow().clone()
+    }
+}
+
+fn dialogue_fixture(initial_ax: AxReadOutcome) -> (Client<MemTransport>, NoStampDesktop, DialogueProbe, FakeHandles) {
+    let (tx, _rx) = mem_pair();
+    let (mut b, h) = fakes::backends();
+    let d = NoStampDesktop {
+        snap: Rc::new(RefCell::new(initial_ax)),
+    };
+    let probe = DialogueProbe::default();
+    b.capture = Box::new(d.clone());
+    b.ax = Box::new(d.clone());
+    b.probe = Box::new(probe.clone());
+    let mut cfg = ClientConfig::new("windows");
+    cfg.platform = Some("windows".into());
+    cfg.owner_token = Some("owner".into());
+    cfg.confirm = ConfirmPolicy::Defer;
+    let mut c = Client::new(cfg, tx, b);
+    c.session = Some("dialogue".into());
+    c.seed_live = true;
+    c.frames.push_back((
+        1,
+        Mapping {
+            frame: [1000, 1000],
+            region: [0., 0., 1920., 1080.],
+        },
+    ));
+    c.frames.push_back((
+        2,
+        Mapping {
+            frame: [2000, 2000],
+            region: [0., 0., 1920., 1080.],
+        },
+    ));
+    c.seq = 2;
+    (c, d, probe, h)
+}
+
+#[test]
+fn dialogue_consent_handoff_survives_missing_review_stamp_new_cmd_id_epoch_and_scaled_frame() {
+    let (mut c, _d, _probe, h) = dialogue_fixture(AxReadOutcome::Resolved(AxTargetSnapshot {
+        role: "Button".into(),
+        title: "删除".into(),
+        ..Default::default()
+    }));
+
+    // 1. Initial live attempt with confirm_handoff=true, epoch=1 on cruise frame 1.
+    // Even though review_stamp() returns None (WinUI3/Electron/UWP), Dialogue Consent issues cfm_ token.
+    let mut first = cmd("click 500 500");
+    first.cmd_id = "cmd-ask-1".into();
+    first.seq = Some(1);
+    first.frame_seq = Some(1);
+    first.epoch = Some(1);
+    first.confirm_handoff = Some(true);
+    first.sensitive_intent = Some(true);
+
+    let refusal = c.execute(&first);
+    assert!(!refusal.ok);
+    assert_eq!(refusal.error.as_deref(), Some("local_ax_guard_confirm"));
+    let obs = refusal.observed.expect("confirm handoff receipt");
+    assert_eq!(obs["via"], "none");
+    assert_eq!(obs["posted"], "0");
+    let token = obs["confirm_token"].as_str().expect("confirm_token");
+    assert!(token.starts_with("cfm_"), "expected cfm_ token, got {token}");
+    assert!(h.posted.borrow().is_empty());
+
+    // 2. Polling user (80ms heartbeat while waiting for user to speak "授权") must NOT clear pending consent.
+    c.poll_user().unwrap();
+
+    // 3. Playback-only LiveActivity (interrupted=true, cancel_actions=false) must NOT invalidate consent.
+    c.handle(&BrainEvent::LiveActivity(crate::protocol::LiveActivity {
+        who: Some("agent".into()),
+        active: Some(false),
+        interrupted: Some(true),
+        cancel_actions: Some(false),
+        manual_input: None,
+        epoch: Some(2),
+    }))
+    .unwrap();
+
+    // 4. Retry from qwen_direct.py after user says "授权":
+    //    - NEW cmd_id ("cmd-retry-2")
+    //    - NEW epoch (2 > 1)
+    //    - NEW scaled frame_seq (2, 2000x2000 -> same global desktop point 960, 540!)
+    //    - NO confirm.reply was sent
+    //    - confirm_token = token, confirm_handoff = None
+    let mut retry = cmd("click 1000 1000");
+    retry.cmd_id = "cmd-retry-2".into();
+    retry.seq = Some(2);
+    retry.frame_seq = Some(2);
+    retry.epoch = Some(2);
+    retry.confirm_token = Some(token.to_string());
+    retry.confirm_handoff = None;
+    retry.sensitive_intent = Some(true);
+
+    let ok = c.execute(&retry);
+    assert!(ok.ok, "approved retry should execute cleanly: {ok:?}");
+    assert!(!h.posted.borrow().is_empty());
+
+    // 5. Single-use token: replaying the exact same token must fail closed.
+    let replay = c.execute(&retry);
+    assert!(!replay.ok);
+    assert_eq!(replay.error.as_deref(), Some("stale_target"));
+}
+
+#[test]
+fn dialogue_consent_sensitive_delete_key_prompts_then_executes_with_token() {
+    let (mut c, _d, _probe, h) = dialogue_fixture(AxReadOutcome::Resolved(AxTargetSnapshot {
+        role: "Document".into(),
+        title: "文本编辑器".into(),
+        ..Default::default()
+    }));
+
+    // Non-sensitive backspace (e.g. typo fix) executes immediately without nagging.
+    let mut typo = cmd("press backspace");
+    typo.cmd_id = "typo-1".into();
+    typo.epoch = Some(1);
+    typo.confirm_handoff = Some(true);
+    typo.sensitive_intent = Some(false);
+    assert!(c.execute(&typo).ok);
+    let posted_after_typo = h.posted.borrow().len();
+    assert!(posted_after_typo > 0);
+
+    // Sensitive backspace ("把文档里这句话删掉") triggers Dialogue Consent handoff.
+    let mut del = cmd("press backspace");
+    del.cmd_id = "del-1".into();
+    del.epoch = Some(2);
+    del.confirm_handoff = Some(true);
+    del.sensitive_intent = Some(true);
+    let ask = c.execute(&del);
+    assert!(!ask.ok);
+    assert_eq!(ask.error.as_deref(), Some("local_ax_guard_confirm"));
+    let obs = ask.observed.expect("confirm handoff receipt");
+    let token = obs["confirm_token"].as_str().unwrap().to_string();
+    let summary = obs["confirm_summary"].as_str().unwrap();
+    assert!(summary.contains("删除"), "summary should mention deletion: {summary}");
+    assert_eq!(h.posted.borrow().len(), posted_after_typo);
+
+    // Retry after spoken "授权" with new cmd_id and epoch=3 executes cleanly.
+    let mut retry = cmd("press backspace");
+    retry.cmd_id = "del-2".into();
+    retry.epoch = Some(3);
+    retry.confirm_token = Some(token);
+    retry.confirm_handoff = None;
+    retry.sensitive_intent = Some(true);
+    let res = c.execute(&retry);
+    assert!(res.ok, "approved sensitive delete should execute: {res:?}");
+    assert!(h.posted.borrow().len() > posted_after_typo);
+}
+
+#[test]
+fn dialogue_consent_rejects_process_switch_ax_mutation_takeover_and_wrong_token() {
+    for case in [
+        "wrong_token",
+        "process_switched",
+        "ax_morphed",
+        "unseen_high_risk_after_timeout",
+        "physical_takeover",
+        "coord_shifted",
+        "readonly_mode",
+    ] {
+        let initial_ax = if case == "unseen_high_risk_after_timeout" {
+            AxReadOutcome::TimedOut
+        } else {
+            AxReadOutcome::Resolved(AxTargetSnapshot {
+                role: "Button".into(),
+                title: "删除".into(),
+                ..Default::default()
+            })
+        };
+        let (mut c, d, probe, h) = dialogue_fixture(initial_ax);
+        let mut first = cmd("click 500 500");
+        first.cmd_id = "c-ask".into();
+        first.epoch = Some(1);
+        first.confirm_handoff = Some(true);
+        first.sensitive_intent = Some(true);
+        let ask = c.execute(&first);
+        assert_eq!(ask.error.as_deref(), Some("local_ax_guard_confirm"), "{case}");
+        let token = ask.observed.unwrap()["confirm_token"].as_str().unwrap().to_string();
+
+        let mut retry = cmd("click 500 500");
+        retry.cmd_id = "c-retry".into();
+        retry.epoch = Some(2);
+        retry.confirm_token = Some(token);
+        retry.confirm_handoff = None;
+        retry.sensitive_intent = Some(true);
+
+        match case {
+            "wrong_token" => retry.confirm_token = Some("cfm_wrong".into()),
+            "process_switched" => probe.at_point.set(Some(TargetBinding {
+                pid: 9999,
+                start_time: 200,
+            })),
+            "ax_morphed" => {
+                *d.snap.borrow_mut() = AxReadOutcome::Resolved(AxTargetSnapshot {
+                    role: "Button".into(),
+                    title: "立即支付".into(),
+                    ..Default::default()
+                });
+            }
+            "unseen_high_risk_after_timeout" => {
+                *d.snap.borrow_mut() = AxReadOutcome::Resolved(AxTargetSnapshot {
+                    role: "Button".into(),
+                    title: "永久删除".into(),
+                    ..Default::default()
+                });
+            }
+            "physical_takeover" => {
+                c.final_gate.record_interrupt_with_takeover(5.0, false, true);
+            }
+            "coord_shifted" => retry.line = "click 550 550".into(),
+            "readonly_mode" => retry.readonly_mode = Some(true),
+            _ => unreachable!(),
+        }
+
+        let res = c.execute(&retry);
+        assert!(!res.ok, "{case} must fail closed: {res:?}");
+        assert!(h.posted.borrow().is_empty(), "{case} must never post input");
+    }
+}
+
+#[test]
+fn dialogue_consent_uses_extended_uia_budget_and_emits_zero_pii_diagnostics() {
+    #[derive(Clone)]
+    struct BudgetDesktop {
+        snap: Rc<RefCell<AxReadOutcome>>,
+        last_budget_ms: Rc<Cell<u64>>,
+        roi_mutated: Rc<Cell<bool>>,
+    }
+
+    impl Capture for BudgetDesktop {
+        fn displays(&self) -> Vec<DisplayInfo> {
+            vec![]
+        }
+        fn display_bounds(&self, _: u32) -> Option<[f64; 4]> {
+            Some([0., 0., 1920., 1080.])
+        }
+        fn grab(&mut self, _: u32, _: &privacy::CapturePlan) -> Result<Frame, String> {
+            unreachable!()
+        }
+        fn check_roi_mutated(&mut self, _: u32, _: i32, _: i32, _: u32) -> bool {
+            self.roi_mutated.get()
+        }
+    }
+
+    impl Accessibility for BudgetDesktop {
+        fn tree(&mut self, _: TargetBinding, _: [f64; 4], _: [u32; 2]) -> Result<Vec<privacy::AxNode>, String> {
+            unreachable!()
+        }
+        fn act(&mut self, _: TargetBinding, _: &AxElement, _: &AxAction) -> Result<&'static str, String> {
+            unreachable!()
+        }
+        fn review_point_with_budget(
+            &mut self,
+            _: f64,
+            _: f64,
+            _: Option<TargetBinding>,
+            budget_ms: u64,
+        ) -> AxReadOutcome {
+            self.last_budget_ms.set(budget_ms);
+            if budget_ms < ax_guard::APPROVED_QUERY_BUDGET_MS {
+                return AxReadOutcome::TimedOut;
+            }
+            self.snap.borrow().clone()
+        }
+    }
+
+    let (tx, _rx) = mem_pair();
+    let (mut b, _h) = fakes::backends();
+    let d = BudgetDesktop {
+        snap: Rc::new(RefCell::new(AxReadOutcome::Resolved(AxTargetSnapshot {
+            role: "Document".into(),
+            ..Default::default()
+        }))),
+        last_budget_ms: Rc::new(Cell::new(0)),
+        roi_mutated: Rc::new(Cell::new(false)),
+    };
+    let probe = DialogueProbe::default();
+    b.capture = Box::new(d.clone());
+    b.ax = Box::new(d.clone());
+    b.probe = Box::new(probe);
+    let mut cfg = ClientConfig::new("windows");
+    cfg.platform = Some("windows".into());
+    cfg.owner_token = Some("owner".into());
+    cfg.confirm = ConfirmPolicy::Defer;
+    let mut c = Client::new(cfg, tx, b);
+    c.session = Some("diag".into());
+    c.seed_live = true;
+    c.frames.push_back((
+        1,
+        Mapping {
+            frame: [1000, 1000],
+            region: [0., 0., 1920., 1080.],
+        },
+    ));
+    c.seq = 1;
+
+    // 1. Ordinary non-sensitive click keeps crisp 50 ms budget.
+    let mut normal = cmd("click 500 500");
+    normal.epoch = Some(1);
+    normal.sensitive_intent = Some(false);
+    assert!(c.execute(&normal).ok);
+    assert_eq!(d.last_budget_ms.get(), ax_guard::QUERY_BUDGET_MS);
+
+    // 2. Sensitive click uses extended 200 ms budget and emits dialogue_confirm_issued.
+    let mut ask = cmd("click 500 500");
+    ask.cmd_id = "ask-1".into();
+    ask.epoch = Some(2);
+    ask.confirm_handoff = Some(true);
+    ask.sensitive_intent = Some(true);
+    let ask_res = c.execute(&ask);
+    assert_eq!(ask_res.error.as_deref(), Some("local_ax_guard_confirm"));
+    assert_eq!(d.last_budget_ms.get(), ax_guard::APPROVED_QUERY_BUDGET_MS);
+    let token = ask_res.observed.unwrap()["confirm_token"].as_str().unwrap().to_string();
+    let diag1 = c.drain_dialogue_diagnostics();
+    assert_eq!(diag1, vec![("dialogue_confirm_issued", Some("click"), Some(11))]);
+
+    // 3. Approved retry also uses extended 200 ms budget (avoiding 50 ms timeout cliff) and succeeds.
+    d.last_budget_ms.set(0);
+    let mut retry = cmd("click 500 500");
+    retry.cmd_id = "retry-1".into();
+    retry.epoch = Some(3);
+    retry.confirm_token = Some(token);
+    retry.sensitive_intent = Some(true);
+    assert!(c.execute(&retry).ok);
+    assert_eq!(d.last_budget_ms.get(), ax_guard::APPROVED_QUERY_BUDGET_MS);
+    assert_eq!(
+        c.drain_dialogue_diagnostics(),
+        vec![("dialogue_retry_ok", Some("click"), None)]
+    );
+
+    // 4. Gate 3 ROI mutation during approved retry emits exact "gate3_roi" reject reason.
+    ask.cmd_id = "ask-2".into();
+    ask.epoch = Some(4);
+    let ask_res2 = c.execute(&ask);
+    let token2 = ask_res2.observed.unwrap()["confirm_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _ = c.drain_dialogue_diagnostics();
+    d.roi_mutated.set(true);
+    retry.cmd_id = "retry-2".into();
+    retry.epoch = Some(5);
+    retry.confirm_token = Some(token2);
+    assert_eq!(c.execute(&retry).error.as_deref(), Some("stale_target"));
+    assert_eq!(
+        c.drain_dialogue_diagnostics(),
+        vec![("dialogue_retry_reject", Some("gate3_roi"), None)]
+    );
+}
+
+#[test]
+fn dialogue_consent_survives_listening_label_and_clears_on_paused_or_confirm_request() {
+    let issue_token = |c: &mut Client<MemTransport>, id: &str, epoch: u64| -> String {
+        let mut ask = cmd("click 500 500");
+        ask.cmd_id = id.into();
+        ask.seq = Some(1);
+        ask.frame_seq = Some(1);
+        ask.epoch = Some(epoch);
+        ask.confirm_handoff = Some(true);
+        ask.sensitive_intent = Some(true);
+        let res = c.execute(&ask);
+        assert_eq!(res.error.as_deref(), Some("local_ax_guard_confirm"));
+        let _ = c.drain_dialogue_diagnostics();
+        res.observed.unwrap()["confirm_token"].as_str().unwrap().to_string()
+    };
+
+    // 1. Live turn returns to "Listening" while waiting for user's spoken "确认",
+    //    then transitions back to "Working" when user confirms: dialogue_confirm MUST survive!
+    let (mut c, _d, _probe, h) = dialogue_fixture(AxReadOutcome::Resolved(AxTargetSnapshot {
+        role: "Button".into(),
+        title: "删除".into(),
+        ..Default::default()
+    }));
+    let token = issue_token(&mut c, "ask-listen", 1);
+    c.handle(&BrainEvent::Label(LabelUpdated {
+        label: "Listening".into(),
+        detail: None,
+        nack_id: None,
+    }))
+    .unwrap();
+    c.handle(&BrainEvent::Label(LabelUpdated {
+        label: "Working".into(),
+        detail: None,
+        nack_id: None,
+    }))
+    .unwrap();
+
+    // Even if a stale button hold triggers release during epoch advance, the approved retry
+    // must still carry its dialogue_confirm token into execute().
+    c.unreported_buttons.apply(&plan::PlannedEvent::MouseDown {
+        button: crate::lines::Button::Left,
+    });
+    c.preempt_stale_queue_for_epoch(2, 1);
+
+    let mut retry = cmd("click 500 500");
+    retry.cmd_id = "retry-listen".into();
+    retry.seq = Some(1);
+    retry.frame_seq = Some(1);
+    retry.epoch = Some(2);
+    retry.confirm_token = Some(token);
+    retry.sensitive_intent = Some(true);
+    let ok = c.execute(&retry);
+    assert!(ok.ok, "Label(Listening) must preserve Dialogue Consent: {ok:?}");
+    assert!(!h.posted.borrow().is_empty());
+    assert_eq!(
+        c.drain_dialogue_diagnostics(),
+        vec![("dialogue_retry_ok", Some("click"), None)]
+    );
+
+    // 2. Label("Paused") MUST clear pending dialogue_confirm (1:1 Mac halt(preservePendingConfirm: false)).
+    let token_paused = issue_token(&mut c, "ask-pause", 3);
+    c.handle(&BrainEvent::Label(LabelUpdated {
+        label: "Paused".into(),
+        detail: None,
+        nack_id: None,
+    }))
+    .unwrap();
+    retry.cmd_id = "retry-pause".into();
+    retry.epoch = Some(4);
+    retry.confirm_token = Some(token_paused);
+    assert_eq!(c.execute(&retry).error.as_deref(), Some("stale_target"));
+    assert_eq!(
+        c.drain_dialogue_diagnostics(),
+        vec![("dialogue_retry_reject", Some("no_pending"), None)]
+    );
+
+    // 3. New BrainEvent::ConfirmRequest MUST supersede/clear pending dialogue_confirm (1:1 Mac ClientSession.swift:2499).
+    let token_superseded = issue_token(&mut c, "ask-confirm-req", 5);
+    c.handle(&BrainEvent::ConfirmRequest(ConfirmRequest {
+        confirm_id: "srv-confirm-1".into(),
+        cmd_id: Some("other-cmd".into()),
+        summary: "其他确认".into(),
+        countdown_s: 30.,
+        voice: None,
+    }))
+    .unwrap();
+    retry.cmd_id = "retry-confirm-req".into();
+    retry.epoch = Some(6);
+    retry.confirm_token = Some(token_superseded);
+    assert_eq!(c.execute(&retry).error.as_deref(), Some("stale_target"));
+    assert_eq!(
+        c.drain_dialogue_diagnostics(),
+        vec![("dialogue_retry_reject", Some("no_pending"), None)]
+    );
+
+    // 4. Direct release_input() (stop/takeover/disconnect) STILL clears dialogue_confirm.
+    let token_released = issue_token(&mut c, "ask-release", 7);
+    let _ = c.release_input();
+    retry.cmd_id = "retry-release".into();
+    retry.epoch = Some(8);
+    retry.confirm_token = Some(token_released);
+    assert_eq!(c.execute(&retry).error.as_deref(), Some("stale_target"));
+    assert_eq!(
+        c.drain_dialogue_diagnostics(),
+        vec![("dialogue_retry_reject", Some("no_pending"), None)]
+    );
+
+    // 5. Non-acting commands (wait, say, release all) MUST preserve pending dialogue_confirm,
+    //    while LiveState(on=false) MUST clear it, and multi-command batch failure flushes tail.
+    let token_wait = issue_token(&mut c, "ask-wait-keep", 9);
+    for non_acting in ["wait 100", "say 请确认", "release all"] {
+        let mut na = cmd(non_acting);
+        na.cmd_id = format!("na-{non_acting}");
+        na.epoch = Some(9);
+        assert!(c.execute(&na).ok);
+    }
+    retry.cmd_id = "retry-after-wait".into();
+    retry.epoch = Some(10);
+    retry.confirm_token = Some(token_wait);
+    assert!(
+        c.execute(&retry).ok,
+        "non-acting commands must preserve Dialogue Consent"
+    );
+
+    let token_live_off = issue_token(&mut c, "ask-live-off", 11);
+    c.handle(&BrainEvent::LiveState(crate::protocol::brain::LiveState {
+        on: false,
+        audio_on: None,
+        task_active: Some(false),
+        provider: None,
+        fps: None,
+        audio_rate: None,
+        replay_id: None,
+        error: None,
+    }))
+    .unwrap();
+    retry.cmd_id = "retry-after-live-off".into();
+    retry.epoch = Some(12);
+    retry.confirm_token = Some(token_live_off);
+    assert_eq!(c.execute(&retry).error.as_deref(), Some("stale_target"));
+}
+
+#[test]
+fn round1_pr1_batch_flush_dedup_and_send_chord_guards() {
+    let (tx, _peer) = mem_pair();
+    let (mut b, h) = fakes::backends();
+    let d = NoStampDesktop {
+        snap: Rc::new(RefCell::new(AxReadOutcome::Resolved(AxTargetSnapshot {
+            role: "Button".into(),
+            title: "删除".into(),
+            ..Default::default()
+        }))),
+    };
+    let probe = DialogueProbe::default();
+    b.capture = Box::new(d.clone());
+    b.ax = Box::new(d.clone());
+    b.probe = Box::new(probe.clone());
+    let mut cfg = ClientConfig::new("windows");
+    cfg.platform = Some("windows".into());
+    cfg.owner_token = Some("owner".into());
+    cfg.confirm = ConfirmPolicy::Defer;
+    let mut c = Client::new(cfg, tx, b);
+    c.session = Some("dialogue".into());
+    c.seed_live = true;
+    c.frames.push_back((
+        1,
+        Mapping {
+            region: [0., 0., 1920., 1080.],
+            frame: [1000, 1000],
+        },
+    ));
+    c.frame_times.push_back((1, 0.0));
+    // Multi-command direct_review batch: first command asks for Dialogue Consent,
+    // second command is flushed immediately as stale_target without running.
+    let mut c1 = cmd("click 500 500");
+    c1.cmd_id = "batch-del-1".into();
+    c1.seq = Some(1);
+    c1.frame_seq = Some(1);
+    c1.epoch = Some(1);
+    c1.confirm_handoff = Some(true);
+    let mut c2 = cmd("type oops");
+    c2.cmd_id = "batch-del-2".into();
+    c2.seq = Some(1);
+    c2.frame_seq = Some(1);
+    c2.epoch = Some(1);
+    c.handle(&BrainEvent::Commands(Commands {
+        cmds: vec![c1.clone(), c2],
+        turn: None,
+        frame_seq: Some(1),
+        frame_ts: None,
+        epoch: Some(1),
+        readonly_mode: None,
+        sensitive_intent: None,
+    }))
+    .unwrap();
+    assert!(
+        h.posted.borrow().is_empty(),
+        "tail command must not run after Gate 4 confirm"
+    );
+    assert_eq!(c.results.len(), 2);
+    assert_eq!(c.results[0].error.as_deref(), Some("local_ax_guard_confirm"));
+    assert_eq!(c.results[1].error.as_deref(), Some("stale_target"));
+
+    // Duplicate cmd_id is dropped by SeenCommands dedup.
+    let before = c.results.len();
+    c.handle(&BrainEvent::Commands(Commands {
+        cmds: vec![c1],
+        turn: None,
+        frame_seq: Some(1),
+        frame_ts: None,
+        epoch: Some(1),
+        readonly_mode: None,
+        sensitive_intent: None,
+    }))
+    .unwrap();
+    assert_eq!(c.results.len(), before, "duplicate cmd_id must be ignored");
+
+    // Ctrl+Return unconditionally requires review even on search/Cancel focus.
+    let (mut c_send, _d2, _p2, _h2) = dialogue_fixture(AxReadOutcome::Resolved(AxTargetSnapshot {
+        role: "Edit".into(),
+        title: "Search".into(),
+        ..Default::default()
+    }));
+    let mut sc = cmd("press ctrl+return");
+    sc.cmd_id = "send-chord-1".into();
+    sc.epoch = Some(1);
+    sc.confirm_handoff = Some(true);
+    let res = c_send.execute(&sc);
+    assert_eq!(res.error.as_deref(), Some("local_ax_guard_confirm"));
+
+    // Real draw verbs (box, circle, answer, clear, copy) MUST preserve Dialogue Consent.
+    for line in [
+        "box 400 300 80 30 \"删除\"",
+        "circle 500 500 30",
+        "answer \"确认删除？\"",
+        "clear",
+        "copy 10 10 100 100",
+    ] {
+        assert!(
+            preserves_dialogue_confirm(line),
+            "annotation `{line}` must preserve pending dialogue_confirm"
+        );
+    }
+    assert!(!preserves_dialogue_confirm("click 500 500"));
+    assert!(!preserves_dialogue_confirm("open \"Notepad\""));
+
+    // Confirm token minted for `click 500 500` MUST NOT authorize an unrelated `open "App"` or `wait`.
+    let tok = res.observed.unwrap()["confirm_token"].as_str().unwrap().to_string();
+    let mut hijack = cmd("open \"Notepad\"");
+    hijack.cmd_id = "hijack-open".into();
+    hijack.epoch = Some(2);
+    hijack.confirm_token = Some(tok);
+    let hijack_res = c_send.execute(&hijack);
+    assert_eq!(hijack_res.error.as_deref(), Some("stale_target"));
+    assert_eq!(
+        c_send.drain_dialogue_diagnostics(),
+        vec![
+            ("dialogue_confirm_issued", Some("key"), Some(11)),
+            ("dialogue_retry_reject", Some("cmd_mismatch"), None)
+        ]
+    );
+}
+
+#[test]
+fn owner_drive_live_sessions_advertise_seed_direct_but_never_implicit_jev() {
+    for (mode, owner, live, host_enables, expect_seed_direct) in [
+        (Mode::Drive, Some("tok"), true, true, true),
+        // The host decides (macOS rule); the core never advertises it on its own.
+        (Mode::Drive, Some("tok"), true, false, false),
+        (Mode::Background, Some("tok"), true, true, false),
+        (Mode::Drive, None, true, true, false),
+        (Mode::Drive, Some("tok"), false, true, false),
+    ] {
+        let (tx, mut rx) = mem_pair();
+        let (b, _) = fakes::backends();
+        let mut cfg = ClientConfig::new("stardive-windows/0.2");
+        cfg.mode = mode;
+        cfg.advertise_live = live;
+        cfg.advertise_seed_direct = host_enables;
+        cfg.owner_token = owner.map(str::to_string);
+        let mut c = Client::new(cfg, tx, b);
+        if let Some(tok) = owner {
+            // Send dummy reply solely to inspect the outgoing session.create capabilities.
+            let _ = tok;
+            rx.send_text(encode(
+                ev::SESSION_CREATED,
+                Some("s1"),
+                0.0,
+                1,
+                &json!({"session":"s1","brain":"freefall/0.2"}),
+            ))
+            .unwrap();
+            let _ = c.start(Duration::from_millis(10));
+        } else {
+            rx.send_text(encode(
+                ev::SESSION_CREATED,
+                Some("s1"),
+                0.0,
+                1,
+                &json!({"session":"s1","brain":"freefall/0.2"}),
+            ))
+            .unwrap();
+            c.start(Duration::from_millis(10)).unwrap();
+        }
+        let Some(Incoming::Text(raw)) = rx.recv(Duration::ZERO).unwrap() else {
+            panic!("expected session.create");
+        };
+        let msg: Value = serde_json::from_str(&raw).unwrap();
+        let caps = msg["data"]["capabilities"].as_array().unwrap();
+        assert_eq!(caps.contains(&json!("seed.direct")), expect_seed_direct);
+        // Jev sends data to a third party: never advertised without explicit opt-in.
+        assert!(!caps.contains(&json!("seed.jev")));
+    }
 }

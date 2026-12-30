@@ -391,34 +391,6 @@ def test_ttl_append_note_gc_and_scope_isolation_revisions(tmp_path: Path):
         store.close()
 
 
-@pytest.mark.parametrize(
-    ("raw", "expected"),
-    [
-        ("第一行\r\n\tSecond 👋\r3", "第一行\n\tSecond 👋\n3"),
-        ("A\t\nB", "A\t\nB"),
-        ("<<<section>>>\nT\t<<>", "section\nT\t<<>"),
-        ("A\x00B\u200bC\r\nD\x7f", "ABC\nD"),
-        ("a\u00a0b\u2028c\u0301", "abc\u0301"),
-        ("\t\r\n", "\t\n"),
-    ],
-)
-def test_vfs_cleanup_preserves_lines_and_applies_limits_after_filtering(raw, expected):
-    assert sanitize_vfs_untrusted_text(raw) == expected
-    for limit in (0, 1, 3, len(expected)):
-        assert sanitize_vfs_untrusted_text(raw, limit=limit) == expected[:limit]
-
-
-def test_vfs_cleanup_keeps_character_checks_for_custom_strings():
-    class WrappedText(str):
-        def replace(self, *args, **kwargs):
-            return WrappedText(super().replace(*args, **kwargs))
-
-        def isprintable(self):
-            raise AssertionError("Only a plain str can use the bulk check")
-
-    assert sanitize_vfs_untrusted_text(WrappedText("one\r\ntwo\t三")) == "one\ntwo\t三"
-
-
 def test_untrusted_vfs_fence_blocks_zero_width_escape_and_wraps_snapshots():
     store = ColdMemoryStore(":memory:", encrypt=False)
     ctx = ContextManager(store=store, scope_key="workspace/fence")
@@ -447,6 +419,34 @@ def test_untrusted_vfs_fence_blocks_zero_width_escape_and_wraps_snapshots():
 
 
 # ------------------------------------------------------------------ DSL parsing
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("第一行\r\n\tSecond 👋\r3", "第一行\n\tSecond 👋\n3"),
+        ("A\t\nB", "A\t\nB"),
+        ("<<<section>>>\nT\t<<>", "section\nT\t<<>"),
+        ("A\x00B\u200bC\r\nD\x7f", "ABC\nD"),
+        ("a\u00a0b\u2028c\u0301", "abc\u0301"),
+        ("\t\r\n", "\t\n"),
+    ],
+)
+def test_vfs_cleanup_preserves_lines_and_applies_limits_after_filtering(raw, expected):
+    assert sanitize_vfs_untrusted_text(raw) == expected
+    for limit in (0, 1, 3, len(expected)):
+        assert sanitize_vfs_untrusted_text(raw, limit=limit) == expected[:limit]
+
+
+def test_vfs_cleanup_keeps_character_checks_for_custom_strings():
+    class WrappedText(str):
+        def replace(self, *args, **kwargs):
+            return WrappedText(super().replace(*args, **kwargs))
+
+        def isprintable(self):
+            raise AssertionError("Only a plain str can use the bulk check")
+
+    assert sanitize_vfs_untrusted_text(WrappedText("one\r\ntwo\t三")) == "one\ntwo\t三"
 
 
 def test_parse_dsl_vfs_verbs_and_raw_json_path():
@@ -776,3 +776,50 @@ def test_context_manager_vfs_disabled_when_persistence_off():
         assert ctx.vfs_patch("notes.md", old="", new="x", create_if_missing=True)["error"] == "memory_disabled"
     finally:
         ctx.store.close()
+
+
+@pytest.mark.parametrize("line", ["vfs_list", "vfs_read notes.md", 'vfs_search "stale"'])
+@pytest.mark.parametrize("invalidate", ["disable", "clear", "generation"])
+def test_inflight_vfs_read_discards_revoked_result(tmp_path, line, invalidate):
+    async def run():
+        session = Session(Config(provider="fake:demo", decider="fake", stt="off"), _FakeWS())
+        agent = QwenDirectLiveAgent(
+            session,
+            spec="qwen-direct:test",
+            adapter=_ScriptedAdapter([]),
+            db_path=tmp_path / "read.sqlite",
+            encrypt_memory=False,
+        )
+        ctx = agent.context
+        cmd = parse_dsl_line(line)
+        read = getattr(ctx, cmd.verb)
+        entered = asyncio.Event()
+        release = threading.Event()
+        loop = asyncio.get_running_loop()
+
+        def blocked_read(*args, **kwargs):
+            result = read(*args, **kwargs)
+            assert result["ok"]
+            loop.call_soon_threadsafe(entered.set)
+            assert release.wait(5)
+            return result
+
+        try:
+            ctx.store.write_file(ctx._prefix + "vfs/notes.md", "stale", scope=ctx._prefix)
+            with patch.object(ctx, cmd.verb, blocked_read):
+                task = asyncio.create_task(agent._dispatch_dsl(cmd, None, 0, generation=ctx.generation))
+                await asyncio.wait_for(entered.wait(), 2)
+                if invalidate == "disable":
+                    agent.suspend_memory()
+                elif invalidate == "clear":
+                    agent.revoke_memory()
+                else:
+                    ctx._rev += 1
+                release.set()
+                assert await task == ("vfs_error:memory_disabled", "observe")
+                assert agent._last_vfs_hint == f"[VFS_RESULT verb={cmd.verb} ok=false error=memory_disabled]"
+        finally:
+            release.set()
+            await agent.close()
+
+    asyncio.run(run())
