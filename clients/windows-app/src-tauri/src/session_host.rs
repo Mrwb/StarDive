@@ -1115,6 +1115,7 @@ fn accepts_typed_stop(session: &PersistentSession) -> bool {
 #[derive(Default)]
 struct StopTicket {
     task_id: Option<u64>,
+    retained_live_offer: bool,
     working: bool,
     target: Option<TaskStopTarget>,
     value: Option<String>,
@@ -1122,6 +1123,7 @@ struct StopTicket {
 
 impl StopTicket {
     fn retire(&mut self) {
+        self.retained_live_offer = false;
         self.target = None;
         self.value = None;
     }
@@ -1132,6 +1134,29 @@ impl StopTicket {
             self.working = false;
         }
         self.task_id = id;
+    }
+
+    fn live_task(&mut self, active: bool, id: Option<u64>, state: &str, origin: Option<&str>) {
+        // An older task's notes can replay its terminal update. Only an existing
+        // numbered offer can survive a known unrelated update. Do not infer a
+        // new activation, renew a spent ticket, or keep global Live controls busy.
+        let valid_id = |n: u64| (1..(1_u64 << 53)).contains(&n);
+        if (active || self.retained_live_offer)
+            && matches!(state, "queued" | "done" | "stopped")
+            && matches!(origin, Some("user" | "model"))
+            && let Some(current) = self.task_id.filter(|&n| valid_id(n))
+            && id.is_some_and(|other| valid_id(other) && other != current)
+            && self.target.as_ref().and_then(|t| t.task_id) == Some(current)
+        {
+            self.retained_live_offer = true;
+            return;
+        }
+        self.retained_live_offer = false;
+        self.task(id.filter(|_| state == "active" && origin == Some("user")));
+    }
+
+    fn retained_live_ticket(&self, ticket: &str) -> bool {
+        self.retained_live_offer && self.value.as_deref() == Some(ticket)
     }
 
     fn label(&mut self, label: &str) {
@@ -1150,6 +1175,7 @@ impl StopTicket {
             return;
         }
         if self.target.as_ref() != Some(target) {
+            self.retained_live_offer = false;
             self.target = Some(target.clone());
             self.value = Some(NEXT.fetch_add(1, Ordering::Relaxed).to_string());
         }
@@ -3227,16 +3253,19 @@ fn normalized_task_token_limit(raw: Option<&Value>) -> Option<u64> {
     if value.is_null() {
         return None;
     }
-    let parsed = value.as_u64().unwrap_or(0);
-    Some(if ALLOWED_TASK_TOKEN_LIMITS.contains(&parsed) {
-        parsed
-    } else {
-        0
-    })
+    let parsed = value.as_u64()?;
+    ALLOWED_TASK_TOKEN_LIMITS.contains(&parsed).then_some(parsed)
 }
 
 fn populate_task_token_limit_env(fp: &mut BrainFingerprint, req: &Value) {
-    if let Some(limit) = normalized_task_token_limit(req.get("taskTokenLimit")) {
+    let Some(limit) = normalized_task_token_limit(req.get("taskTokenLimit")) else {
+        return;
+    };
+    // Leave FREEFALL_LIVE_MAX_TOKENS unset for the untouched Unlimited (0) default
+    // so user config.toml `live_max_tokens` is preserved (macOS AppState.swift parity);
+    // export "0" only when the user explicitly chose Unlimited in Settings.
+    let explicit = req["taskTokenLimitExplicit"].as_bool().unwrap_or(false);
+    if limit > 0 || explicit {
         fp.extra_env
             .insert("FREEFALL_LIVE_MAX_TOKENS".into(), limit.to_string());
     }
@@ -4082,7 +4111,10 @@ fn execute_live(
                 };
                 match next_cmd {
                     Ok(HostCmd::TypedStop(ticket)) => {
-                        if pending_confirm.is_none() && (task_active || busy_label) && turn_error.is_none() {
+                        if pending_confirm.is_none()
+                            && (task_active || busy_label || typed.ticket.retained_live_ticket(&ticket))
+                            && turn_error.is_none()
+                        {
                             typed.request(&ticket, session);
                         }
                     }
@@ -4351,11 +4383,11 @@ fn execute_live(
                         }
                         BrainEvent::LiveState(s) if !s.on || s.task_active == Some(false) => typed.reset(),
                         BrainEvent::ConfirmRequest(_) | BrainEvent::Error(_) => typed.reset(),
-                        BrainEvent::TaskUpdated(t) => typed.ticket.task(
-                            t.task_id
-                                .as_u64()
-                                .filter(|_| t.state == "active" && t.origin.as_deref() == Some("user")),
-                        ),
+                        BrainEvent::TaskUpdated(t) => {
+                            typed
+                                .ticket
+                                .live_task(task_active, t.task_id.as_u64(), &t.state, t.origin.as_deref())
+                        }
                         BrainEvent::Label(l) => typed.ticket.label(&l.label),
                         BrainEvent::TaskStopTarget(target)
                             if pending_confirm.is_none()
@@ -6773,10 +6805,12 @@ mod tests {
         assert_eq!(normalized_task_token_limit(Some(&json!(1_000_000))), Some(1_000_000));
         assert_eq!(normalized_task_token_limit(Some(&json!(2_000_000))), Some(2_000_000));
         assert_eq!(normalized_task_token_limit(Some(&json!(5_000_000))), Some(5_000_000));
-        assert_eq!(normalized_task_token_limit(Some(&json!(-99))), Some(0));
-        assert_eq!(normalized_task_token_limit(Some(&json!(250_000))), Some(0));
-        assert_eq!(normalized_task_token_limit(Some(&json!("1000000"))), Some(0));
+        assert_eq!(normalized_task_token_limit(Some(&json!(-99))), None);
+        assert_eq!(normalized_task_token_limit(Some(&json!(250_000))), None);
+        assert_eq!(normalized_task_token_limit(Some(&json!("1000000"))), None);
 
+        // Untouched default (omitted or taskTokenLimit: 0 without explicit flag) must NOT
+        // export FREEFALL_LIVE_MAX_TOKENS=0 so user config.toml is preserved.
         let mut fp_live_default = BrainFingerprint::new(RAIXIS_SEED, true);
         populate_turn_mic_env(
             &mut fp_live_default,
@@ -6784,20 +6818,21 @@ mod tests {
         )
         .unwrap();
         populate_task_token_limit_env(&mut fp_live_default, &json!({"taskTokenLimit": 0}));
-        assert_eq!(
-            fp_live_default
-                .extra_env
-                .get("FREEFALL_LIVE_MAX_TOKENS")
-                .map(String::as_str),
-            Some("0")
+        assert_eq!(fp_live_default.extra_env.get("FREEFALL_LIVE_MAX_TOKENS"), None);
+
+        let mut fp_invalid = BrainFingerprint::new(RAIXIS_SEED, true);
+        populate_task_token_limit_env(
+            &mut fp_invalid,
+            &json!({"taskTokenLimit": -99, "taskTokenLimitExplicit": true}),
         );
+        assert_eq!(fp_invalid.extra_env.get("FREEFALL_LIVE_MAX_TOKENS"), None);
 
         // Matching typed task reuses the warm live Brain.
         let mut fp_task_default = BrainFingerprint::new(RAIXIS_SEED, true);
-        populate_task_token_limit_env(&mut fp_task_default, &json!({"taskTokenLimit": 0}));
+        populate_task_token_limit_env(&mut fp_task_default, &json!({}));
         assert!(fp_live_default.can_serve(&fp_task_default));
 
-        // Changing the configured limit invalidates the Brain fingerprint so the resident
+        // Setting a finite budget invalidates the Brain fingerprint so the resident
         // Python Brain restarts cleanly with the updated FREEFALL_LIVE_MAX_TOKENS value.
         let mut fp_task_capped = BrainFingerprint::new(RAIXIS_SEED, true);
         populate_task_token_limit_env(&mut fp_task_capped, &json!({"taskTokenLimit": 2_000_000}));
@@ -6809,6 +6844,22 @@ mod tests {
             Some("2000000")
         );
         assert!(!fp_live_default.can_serve(&fp_task_capped));
+
+        // Explicitly choosing Unlimited (0) in UI exports "0" and restarts away from a finite cap.
+        let mut fp_task_explicit_zero = BrainFingerprint::new(RAIXIS_SEED, true);
+        populate_task_token_limit_env(
+            &mut fp_task_explicit_zero,
+            &json!({"taskTokenLimit": 0, "taskTokenLimitExplicit": true}),
+        );
+        assert_eq!(
+            fp_task_explicit_zero
+                .extra_env
+                .get("FREEFALL_LIVE_MAX_TOKENS")
+                .map(String::as_str),
+            Some("0")
+        );
+        assert!(!fp_task_capped.can_serve(&fp_task_explicit_zero));
+        assert!(!fp_live_default.can_serve(&fp_task_explicit_zero));
     }
 
     #[test]
@@ -7498,6 +7549,43 @@ with patch.object(storage, "_publish", side_effect=PermissionError):
         s.label("Listening");
         s.offer(&fast);
         assert!(s.value.is_none());
+    }
+
+    #[test]
+    fn unrelated_live_updates_keep_only_an_existing_numbered_stop() {
+        let a = TaskStopTarget {
+            stop_ref: "a".repeat(32).try_into().unwrap(),
+            task_id: Some(72),
+        };
+        for (id, state, origin) in [(71, "done", "user"), (73, "queued", "model"), (71, "stopped", "user")] {
+            let mut s = StopTicket::default();
+            s.live_task(false, Some(72), "active", Some("user"));
+            s.offer(&a);
+            let key = s.value.clone().unwrap();
+            s.live_task(true, Some(id), state, Some(origin));
+            s.live_task(false, Some(id), state, Some(origin));
+            assert!(s.retained_live_ticket(&key));
+            assert!(!s.retained_live_ticket("other"));
+            assert_eq!(s.take(&key), Some(a.clone()));
+            s.offer(&a);
+            assert!(!s.retained_live_ticket(&key));
+            assert!(s.take(&key).is_none());
+        }
+        for (id, state) in [
+            (Some(72), "done"),
+            (Some(72), "queued"),
+            (Some(73), "active"),
+            (None, "done"),
+        ] {
+            let mut s = StopTicket::default();
+            s.task(Some(72));
+            s.offer(&a);
+            let old = s.value.clone().unwrap();
+            s.live_task(true, Some(71), "done", Some("user"));
+            s.live_task(false, id, state, Some("user"));
+            assert!(!s.retained_live_ticket(&old));
+            assert!(s.take(&old).is_none());
+        }
     }
 
     #[test]

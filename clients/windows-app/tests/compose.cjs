@@ -30,11 +30,14 @@ function island(prefs,reply,official=true,media={}){
     }},
     event:{listen(name,fn){events[name]=fn;}}
   };
+  // Visibility is an event of the test document, alongside any supplied media APIs.
+  const document={getElementById,addEventListener(name,fn){
+    if(name==="visibilitychange")events[name]=hidden=>{this.hidden=hidden;fn();};
+  }};
+  media={document,...media};
   vm.runInNewContext(src,{
     crypto:require("node:crypto"),requestAnimationFrame(){},setTimeout(){},clearTimeout(){},
-    window:{__TAURI__:tauri},document:{getElementById,addEventListener(name,fn){
-      if(name==="visibilitychange")events[name]=hidden=>{this.hidden=hidden;fn();};
-    }},addEventListener(name,fn){events[name]=fn;},...media,
+    window:{__TAURI__:tauri},document:{getElementById},addEventListener(name,fn){events[name]=fn;},...media,
     localStorage:{getItem:key=>key===(official?"prefs":"prefs-oss")?JSON.stringify(prefs):null,setItem(){}}
   });
   return {events,ids,tasks,focusCalls,panels,stops,liveTexts};
