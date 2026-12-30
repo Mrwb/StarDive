@@ -1,3 +1,4 @@
+//! @contract: docs/design/client-contract.md (§2,§4-§6) & protocol/client-contract/error_codes.json,parity_matrix.json — keep Windows/macOS symmetric
 //! One client session with the brain: send single-screen frames, run the
 //! brain's commands through the mode gate, answer confirmations and queries.
 //!
@@ -9,7 +10,12 @@ mod annotations;
 mod feature_tests;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+/// High-risk dialog hint lifetime used to fail closed on Gate 4 AX timeouts
+/// (aligned 1:1 with macOS `ClientSession.focusHintLifetime = 0.75`).
+pub const DIALOG_HINT_TTL: Duration = Duration::from_millis(750);
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -231,6 +237,7 @@ struct PendingDialogueConfirm {
     display: u32,
     point: Option<(f64, f64)>,
     drop_point: Option<(f64, f64)>,
+    waypoints: Vec<(f64, f64)>,
     is_click: bool,
     is_focus_key: bool,
     is_return_submit: bool,
@@ -261,12 +268,13 @@ fn dialogue_verb_tag(line: &Line) -> &'static str {
 }
 
 /// True for non-acting commands (`wait`, `say`/`done`/`note`/`task`/`inspect`/`point`,
-/// `release all`, and overlay draw/clear/copy annotations) that must NOT wipe an issued
-/// Dialogue Consent token (`dialogue_confirm`), matching macOS `ClientSession.pump()`.
+/// `release <key>`/`release all`, and overlay draw/clear/copy annotations) that must NOT wipe
+/// an issued Dialogue Consent token (`dialogue_confirm`), matching macOS `ClientSession.pump()`.
 fn preserves_dialogue_confirm(line: &str) -> bool {
-    if matches!(lines::parse(line), Ok(Line::Wait { .. } | Line::NoInput { .. }))
-        || matches!(lines::parse(line), Ok(Line::Release { key }) if key == "all")
-    {
+    if matches!(
+        lines::parse(line),
+        Ok(Line::Wait { .. } | Line::NoInput { .. } | Line::Release { .. })
+    ) {
         return true;
     }
     let trimmed = line.trim();
@@ -298,6 +306,13 @@ fn points_within_px(a: Option<(f64, f64)>, b: Option<(f64, f64)>, max_px: f64) -
         (None, None) => true,
         _ => false,
     }
+}
+
+fn waypoints_within_px(a: &[(f64, f64)], b: &[(f64, f64)], max_px: f64) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(&(ax, ay), &(bx, by))| (ax - bx).hypot(ay - by) <= max_px)
 }
 
 pub struct Client<T: Transport> {
@@ -388,9 +403,16 @@ pub struct Client<T: Transport> {
     /// Most recent non-password keyboard focus metadata, the probe frontmost state
     /// observed when it was read, and its timestamp (5 s TTL, never password).
     last_ax_focus: Option<(crate::protocol::AxFocus, Option<Option<TargetBinding>>, Instant)>,
-    /// Most recent `(owner, timestamp)` a high-risk dialog was observed (5 s TTL)
+    /// Most recent `(owner, timestamp)` a high-risk dialog was observed (`DIALOG_HINT_TTL` = 750 ms)
     /// so Gate 4 AX timeouts fail closed on that process even on non-sensitive turns.
     last_high_risk_dialog: Option<(Option<TargetBinding>, Instant)>,
+    /// Displays asleep, screen locked, or user session inactive (`CAP-LIFE-01`, symmetric
+    /// with macOS `ClientSession.displayAsleep`/`screenLocked`/`sessionInactive`).
+    display_asleep: bool,
+    screen_locked: bool,
+    session_inactive: bool,
+    /// Optional cross-thread host signal (e.g. Windows `session_lock.rs`) OR'd into `screens_asleep()`.
+    external_screen_unavailable: Option<Arc<AtomicBool>>,
 }
 
 impl<T: Transport> Client<T> {
@@ -453,6 +475,10 @@ impl<T: Transport> Client<T> {
             last_ax_focus_cmd_id: None,
             last_ax_focus: None,
             last_high_risk_dialog: None,
+            display_asleep: false,
+            screen_locked: false,
+            session_inactive: false,
+            external_screen_unavailable: None,
         }
     }
 
@@ -502,6 +528,116 @@ impl<T: Transport> Client<T> {
         self.interrupted
     }
 
+    /// Attach a shared cross-thread flag driven by OS power/lock listeners so late
+    /// commands are rejected immediately with canonical zero-delivery `screen_unavailable`.
+    pub fn bind_screen_unavailable(&mut self, flag: Arc<AtomicBool>) {
+        self.external_screen_unavailable = Some(flag);
+    }
+
+    /// True when the display is asleep, the screen is locked, or the OS user session is inactive
+    /// (symmetric with macOS `ClientSession.screensAsleep`).
+    pub fn screens_asleep(&self) -> bool {
+        self.display_asleep
+            || self.screen_locked
+            || self.session_inactive
+            || self
+                .external_screen_unavailable
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    fn on_screen_unavailable_transition(&mut self) {
+        self.wake = None;
+        self.clear_pending_inspect();
+        self.dialogue_confirm = None;
+        self.review = None;
+        self.last_ax_focus = None;
+        self.last_high_risk_dialog = None;
+        if !self.queue.is_empty() {
+            let at = self.now();
+            while let Some(skipped) = self.queue.pop_front() {
+                self.finished.push(CommandResult {
+                    cmd_id: skipped.cmd_id,
+                    ok: false,
+                    at,
+                    error: Some("screen_unavailable".into()),
+                    observed: Some(json!({ "via": "none", "posted": "0" })),
+                });
+            }
+        }
+        if !self.b.input.held().is_empty() || !self.unreported_buttons.is_empty() {
+            self.release_input();
+        }
+        self.sync_agent_busy(false);
+        if let Some(overlay) = self.b.overlay.as_mut() {
+            overlay.clear();
+        }
+    }
+
+    fn reject_commands_screen_unavailable(&mut self, cmds: &[WireCommand]) -> Result<(), String> {
+        self.on_screen_unavailable_transition();
+        let at = self.now();
+        for cmd in cmds {
+            if !cmd.cmd_id.is_empty() {
+                if self.seen_cmd_ids.iter().any(|id| id == &cmd.cmd_id) {
+                    continue;
+                }
+                if self.seen_cmd_ids.len() >= 512 {
+                    self.seen_cmd_ids.pop_front();
+                }
+                self.seen_cmd_ids.push_back(cmd.cmd_id.clone());
+            }
+            self.finished.push(CommandResult {
+                cmd_id: cmd.cmd_id.clone(),
+                ok: false,
+                at,
+                error: Some("screen_unavailable".into()),
+                observed: Some(json!({ "via": "none", "posted": "0" })),
+            });
+        }
+        self.send_results()
+    }
+
+    /// Convenience setter matching macOS `ClientSession.screensAsleep`: setting `true` marks
+    /// the display asleep; setting `false` clears all local screen-availability gates.
+    pub fn set_screens_asleep(&mut self, asleep: bool) {
+        let was_asleep = self.screens_asleep();
+        if asleep {
+            self.display_asleep = true;
+        } else {
+            self.display_asleep = false;
+            self.screen_locked = false;
+            self.session_inactive = false;
+        }
+        if !was_asleep && self.screens_asleep() {
+            self.on_screen_unavailable_transition();
+        }
+    }
+
+    pub fn set_display_asleep(&mut self, asleep: bool) {
+        let was_asleep = self.screens_asleep();
+        self.display_asleep = asleep;
+        if !was_asleep && self.screens_asleep() {
+            self.on_screen_unavailable_transition();
+        }
+    }
+
+    pub fn set_screen_locked(&mut self, locked: bool) {
+        let was_asleep = self.screens_asleep();
+        self.screen_locked = locked;
+        if !was_asleep && self.screens_asleep() {
+            self.on_screen_unavailable_transition();
+        }
+    }
+
+    pub fn set_session_inactive(&mut self, inactive: bool) {
+        let was_asleep = self.screens_asleep();
+        self.session_inactive = inactive;
+        if !was_asleep && self.screens_asleep() {
+            self.on_screen_unavailable_transition();
+        }
+    }
+
     pub fn brain_discard_audio(&self) -> bool {
         self.brain_discard_audio
     }
@@ -548,6 +684,10 @@ impl<T: Transport> Client<T> {
     /// Publish `client.state` with live cursor position, held keys, and scoped
     /// frontmost app on the single shared display (matching macOS `ClientSession.publishState`).
     pub fn sync_state(&mut self) -> Result<(), String> {
+        if self.screens_asleep() {
+            self.last_ax_focus = None;
+            return Ok(());
+        }
         let held = self.b.input.held();
         let held_reason = self.frames_held.as_ref().map(|(why, _)| why.clone());
         let prev_had_state = self
@@ -585,8 +725,10 @@ impl<T: Transport> Client<T> {
                 }
                 let focus_title = if !snap.title.is_empty() {
                     snap.title.clone()
-                } else {
+                } else if !snap.label.is_empty() {
                     snap.label.clone()
+                } else {
+                    snap.help.clone()
                 };
                 let role = normalize_focus_role(&snap.role);
                 if !role.is_empty() && (!focus_title.is_empty() || !snap.dialog.is_empty() || role != "control") {
@@ -1233,7 +1375,7 @@ impl<T: Transport> Client<T> {
         if !self.b.capture.supports_local_sampling() {
             return Ok(SampleResult::Unsupported);
         }
-        if self.sharing_stopped()? {
+        if self.screens_asleep() || self.sharing_stopped()? {
             return Ok(SampleResult::Idle { captured_at: None });
         }
         // Reuse the last validated plan so 30 FPS local sampling does not
@@ -1290,7 +1432,7 @@ impl<T: Transport> Client<T> {
         let inspect_max_edge = inspect.map(|req| req.max_edge.clamp(1280, 4096));
         let inspect_region = inspect.and_then(|req| req.region);
         self.last_inspect_was_roi = false;
-        if self.sharing_stopped()? {
+        if self.screens_asleep() || self.sharing_stopped()? {
             return Ok(false);
         }
         // Live layout first (#748): bounds and input must agree
@@ -1523,6 +1665,22 @@ impl<T: Transport> Client<T> {
             Some(text) => Some(Incoming::Text(text)),
             None => self.t.recv(timeout)?,
         };
+        if self.screens_asleep() {
+            self.on_screen_unavailable_transition();
+            if let Some(Incoming::Text(ref t)) = incoming
+                && let Ok(BrainEvent::Commands(ref c)) = BrainEvent::parse(t)
+            {
+                let event = BrainEvent::Commands(c.clone());
+                self.reject_commands_screen_unavailable(&c.cmds)?;
+                if self.final_gate.stopped() {
+                    self.send_user_stop()?;
+                }
+                return Ok(Some(event));
+            }
+        }
+        if !self.finished.is_empty() {
+            self.send_results()?;
+        }
         if self.final_gate.stopped() {
             self.send_user_stop()?;
             return Ok(None);
@@ -1534,6 +1692,7 @@ impl<T: Transport> Client<T> {
                 if let Ok((MediaKind::VoiceOut, ts, seq, payload)) = media::decode(&bytes)
                     && !payload.is_empty()
                     && !self.stopped()
+                    && !self.screens_asleep()
                 {
                     self.voice_frames_received = self.voice_frames_received.saturating_add(1);
                     if let Some(voice) = self.voice_output.as_mut() {
@@ -1580,7 +1739,7 @@ impl<T: Transport> Client<T> {
                 push_bounded(&mut self.labels, l.label.clone());
             }
             BrainEvent::InkDraw(ink) => {
-                if self.stopped() {
+                if self.stopped() || self.screens_asleep() {
                     return Ok(());
                 }
                 if ink.shape == "clear" {
@@ -1626,6 +1785,9 @@ impl<T: Transport> Client<T> {
             BrainEvent::Say(s) => push_bounded(&mut self.said, s.text.clone()),
             BrainEvent::Error(e) => push_bounded(&mut self.log, format!("brain error {}: {}", e.code, e.message)),
             BrainEvent::Commands(c) => {
+                if self.screens_asleep() {
+                    return self.reject_commands_screen_unavailable(&c.cmds);
+                }
                 let mut fresh: Vec<WireCommand> = Vec::with_capacity(c.cmds.len());
                 for cmd in &c.cmds {
                     if !cmd.cmd_id.is_empty() {
@@ -1679,7 +1841,7 @@ impl<T: Transport> Client<T> {
                     )?;
                 }
             }
-            BrainEvent::AxQuery(_) if self.sharing_stopped()? => return Ok(()),
+            BrainEvent::AxQuery(_) if self.screens_asleep() || self.sharing_stopped()? => return Ok(()),
             BrainEvent::AxQuery(q) => {
                 // A directory query cannot be satisfied by a general AX tree.
                 let directory = q.directory_frame.is_some()
@@ -1764,6 +1926,7 @@ impl<T: Transport> Client<T> {
             }
             BrainEvent::FrameRequest(req) => {
                 if !self.stopped
+                    && !self.screens_asleep()
                     && self.frames_held.is_none()
                     && self.b.capture.supports_frame_inspect()
                     && (1280..=4096).contains(&req.max_edge)
@@ -1851,8 +2014,13 @@ impl<T: Transport> Client<T> {
     /// Run queued commands up to a `wait` that is not over, and send their
     /// results. It never sleeps: frames, queries and stop go on meanwhile.
     fn run_queue(&mut self) -> Result<(), String> {
-        let mut had_finished = false;
+        let mut had_finished = !self.finished.is_empty();
         while let Some(c) = self.queue.front().cloned() {
+            if self.screens_asleep() {
+                self.on_screen_unavailable_transition();
+                had_finished = !self.finished.is_empty();
+                break;
+            }
             // The user moves first: a takeover or Esc twice since the last
             // command NACKs the rest, which then never run.
             if self.poll_user()? != Decision::Ignore {
@@ -2008,7 +2176,10 @@ impl<T: Transport> Client<T> {
         };
         // Take both challenges before validation so failed, mismatched, and tokenless retries
         // cannot reuse an earlier single-use token.
-        let outcome = if let Some(incoming_token) = c.confirm_token.as_ref() {
+        let outcome = if self.screens_asleep() {
+            self.on_screen_unavailable_transition();
+            Err("screen_unavailable".into())
+        } else if let Some(incoming_token) = c.confirm_token.as_ref() {
             if let Some(d) = dialogue_pending {
                 if d.token != *incoming_token {
                     self.push_dialogue_diag("dialogue_retry_reject", Some("token_mismatch"), None);
@@ -2247,23 +2418,36 @@ impl<T: Transport> Client<T> {
         &mut self,
         point: (f64, f64),
         drop_point: Option<(f64, f64)>,
+        waypoints: &[(f64, f64)],
         budget_ms: u64,
     ) -> ax_guard::AxReadOutcome {
-        let primary = self.b.ax.review_point_with_budget(point.0, point.1, None, budget_ms);
-        if let Some((dx, dy)) = drop_point {
-            let primary_risky = primary.is_failure()
-                || primary
+        let is_risky = |out: &ax_guard::AxReadOutcome| {
+            out.is_failure()
+                || out
                     .snapshot()
-                    .is_some_and(|s| ax_guard::match_risk_keyword(s, false).is_some());
-            if !primary_risky {
-                let drop_out = self.b.ax.review_point_with_budget(dx, dy, None, budget_ms);
-                let drop_risky = drop_out.is_failure()
-                    || drop_out
-                        .snapshot()
-                        .is_some_and(|s| ax_guard::match_risk_keyword(s, false).is_some());
-                if drop_risky {
-                    return drop_out;
-                }
+                    .is_some_and(|s| ax_guard::match_risk_keyword(s, false).is_some())
+        };
+        let primary = self.b.ax.review_point_with_budget(point.0, point.1, None, budget_ms);
+        if is_risky(&primary) {
+            return primary;
+        }
+        let mut extras: Vec<(f64, f64)> = Vec::new();
+        if let Some(dp) = drop_point {
+            extras.push(dp);
+        }
+        if waypoints.len() <= 8 {
+            extras.extend_from_slice(waypoints);
+        } else {
+            let n = waypoints.len();
+            for i in 0..8 {
+                let idx = (i * (n - 1)) / 7;
+                extras.push(waypoints[idx]);
+            }
+        }
+        for (wx, wy) in extras {
+            let extra_out = self.b.ax.review_point_with_budget(wx, wy, None, budget_ms);
+            if is_risky(&extra_out) {
+                return extra_out;
             }
         }
         primary
@@ -2377,13 +2561,13 @@ impl<T: Transport> Client<T> {
             return Err("stale_target".into());
         }
         // Windows OS-critical chord refusals and held-modifier type guard.
+        // Note: `lines::parse` canonicalizes `backspace`/`bksp` -> `delete` and `del` ->
+        // `forwarddelete` before commands reach here; defensively block both `ctrl+alt+del`
+        // (`forwarddelete`) and `ctrl+alt+delete` (`delete`), matching `background.rs`.
         if self.cfg.platform.as_deref() == Some("windows") {
             let held_now = self.b.input.held();
             let norm_mod = |k: &str| -> String {
                 let lower = k.trim().to_lowercase();
-                if matches!(lower.as_str(), "backspace" | "bksp") {
-                    return "backspace".into();
-                }
                 match plan::canonical_plan_key(&lower).as_str() {
                     "cmd" | "rightcmd" => "cmd".into(),
                     "control" | "rightcontrol" => "control".into(),
@@ -2449,7 +2633,16 @@ impl<T: Transport> Client<T> {
         if has_real_mapping && self.b.capture.display_bounds(self.cfg.scope.display()) != Some(mapping.region) {
             return Err("stale_target".into());
         }
-        let events = plan::plan(&line, &mapping)?;
+        let display_scale = self.b.capture.display_scale_factor(self.cfg.scope.display());
+        let events = plan::plan_with(
+            &line,
+            &mapping,
+            None,
+            plan::PlanOptions {
+                background: self.cfg.mode == Mode::Background,
+                scale: display_scale,
+            },
+        )?;
         let mut cursor = self.b.probe.pointer();
         for ev in &events {
             match ev {
@@ -2473,18 +2666,29 @@ impl<T: Transport> Client<T> {
         let direct_review =
             self.seed_live || c.epoch.is_some() || c.sensitive_intent == Some(true) || c.confirm_handoff == Some(true);
         // Gate 3 (<0.5 ms): 64x64 local ROI mutation check before pointer actions
-        // (ADR 0001: check both start and drop target for drags, plus scroll and move;
-        // gated on `direct_review`, matching macOS).
+        // (ADR 0001: check start, all polyline waypoints, and drop target for drags,
+        // plus scroll and move; gated on `direct_review`, matching macOS).
         if direct_review {
-            let (roi_first, roi_second) = match &line {
+            let mut roi_points: Vec<(i64, i64)> = Vec::new();
+            match &line {
                 Line::Click { x, y, .. } | Line::Double { x, y } | Line::Scroll { x, y, .. } | Line::Move { x, y } => {
-                    (Some((*x, *y)), None)
+                    roi_points.push((*x, *y));
                 }
-                Line::Drag { x1, y1, x2, y2 } => (Some((*x1, *y1)), Some((*x2, *y2))),
-                _ => (None, None),
-            };
+                Line::Drag {
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    waypoints,
+                } => {
+                    roi_points.push((*x1, *y1));
+                    roi_points.extend(waypoints.iter().copied());
+                    roi_points.push((*x2, *y2));
+                }
+                _ => {}
+            }
             if let Some(seq) = seq_opt {
-                for (fx, fy) in [roi_first, roi_second].into_iter().flatten() {
+                for (fx, fy) in roi_points {
                     if self.b.capture.check_roi_mutated(
                         seq,
                         fx.clamp(i32::MIN as i64, i32::MAX as i64) as i32,
@@ -2540,6 +2744,13 @@ impl<T: Transport> Client<T> {
             } else {
                 None
             };
+            let drag_waypoints_f: Vec<(f64, f64)> = match &line {
+                Line::Drag { waypoints, .. } => waypoints
+                    .iter()
+                    .filter_map(|&(wx, wy)| mapping.to_global(wx, wy).ok())
+                    .collect(),
+                _ => Vec::new(),
+            };
             let point = point_f.map(|(x, y)| (x.round() as i32, y.round() as i32));
             if let Some(approved_review) = approved {
                 match approved_review {
@@ -2553,6 +2764,7 @@ impl<T: Transport> Client<T> {
                             dialogue_verb_tag(&line) == d.verb
                                 && points_within_px(point_f, d.point, 2.5)
                                 && points_within_px(drop_point_f, d.drop_point, 2.5)
+                                && waypoints_within_px(&drag_waypoints_f, &d.waypoints, 2.5)
                         } else {
                             c.line == d.line
                         };
@@ -2577,7 +2789,7 @@ impl<T: Transport> Client<T> {
                         if d.is_click || d.is_focus_key {
                             let budget = ax_guard::APPROVED_QUERY_BUDGET_MS;
                             let current_ax = if let Some(pt) = point_f {
-                                self.inspect_pointer_outcome(pt, drop_point_f, budget)
+                                self.inspect_pointer_outcome(pt, drop_point_f, &drag_waypoints_f, budget)
                             } else {
                                 self.b.ax.review_focused_with_budget(None, budget)
                             };
@@ -2622,7 +2834,7 @@ impl<T: Transport> Client<T> {
                     ax_guard::QUERY_BUDGET_MS
                 };
                 let outcome = if let Some(pt) = point_f {
-                    Some(self.inspect_pointer_outcome(pt, drop_point_f, ax_budget))
+                    Some(self.inspect_pointer_outcome(pt, drop_point_f, &drag_waypoints_f, ax_budget))
                 } else if pointer_review {
                     // Pointer press without readable coordinates (e.g. `hold mouse` with no probe):
                     // fail closed on sensitive turns rather than skipping Gate 4.
@@ -2646,20 +2858,12 @@ impl<T: Transport> Client<T> {
                     }
                 }
                 let has_high_risk_dialog = self.last_high_risk_dialog.as_ref().is_some_and(|(owner, t)| {
-                    t.elapsed() < Duration::from_secs(5) && (*owner == current_recipient || owner.is_none())
+                    t.elapsed() < DIALOG_HINT_TTL && (*owner == current_recipient || owner.is_none())
                 });
                 let veto: Option<(&'static str, String)> = if let Some(label) = chord {
                     Some((
                         "local_ax_guard_cancelled",
                         format!("即将执行高风险快捷键「{label}」，确认仅执行本次操作？"),
-                    ))
-                } else if let Some(del_label) = sensitive
-                    .then(|| ax_guard::match_sensitive_delete_key(&line, &held))
-                    .flatten()
-                {
-                    Some((
-                        "local_ax_guard_cancelled",
-                        format!("即将执行删除按键（{del_label}），确认仅执行本次操作？"),
                     ))
                 } else if let Some(label) = send_chord {
                     // Match macOS ClientSession (`sendChordRisk`): Ctrl/Cmd+Return
@@ -2708,6 +2912,7 @@ impl<T: Transport> Client<T> {
                             display: self.cfg.scope.display(),
                             point: point_f,
                             drop_point: drop_point_f,
+                            waypoints: drag_waypoints_f,
                             is_click: pointer_review,
                             is_focus_key,
                             is_return_submit,
@@ -2782,6 +2987,29 @@ impl<T: Transport> Client<T> {
         } else {
             events
         };
+        // Idempotent hold/release (`R-PLAN-10`): suppress duplicate hold on an already-held
+        // key/button or release on an unheld key.
+        match events.as_slice() {
+            [plan::PlannedEvent::KeyDown { key }] => {
+                let canon = plan::canonical_plan_key(key);
+                if self.b.input.held().iter().any(|h| plan::canonical_plan_key(h) == canon) {
+                    return Ok(json!({ "via": "noop" }));
+                }
+            }
+            [plan::PlannedEvent::KeyUp { key }] => {
+                let canon = plan::canonical_plan_key(key);
+                if !self.b.input.held().iter().any(|h| plan::canonical_plan_key(h) == canon) {
+                    return Ok(json!({ "via": "noop" }));
+                }
+            }
+            [plan::PlannedEvent::MouseDown { button }] => {
+                let held_names = self.button_report().unwrap_or_else(|| self.unreported_buttons.names());
+                if held_names.iter().any(|h| plan::mouse_button(h) == Some(*button)) {
+                    return Ok(json!({ "via": "noop" }));
+                }
+            }
+            _ => {}
+        }
         if let Some((x, y)) = events.iter().rev().find_map(|event| match event {
             plan::PlannedEvent::MouseMove { x, y } => Some((*x, *y)),
             _ => None,
@@ -2814,6 +3042,18 @@ impl<T: Transport> Client<T> {
             && let Some(obj) = receipt.as_object_mut()
         {
             obj.insert("ax_result".into(), Value::String("insertion_verified".into()));
+        }
+        if self.cfg.mode == Mode::Background
+            && let Some((bundle, app)) = self.b.input.last_background_target()
+            && let Some(obj) = receipt.as_object_mut()
+            && obj.get("ax_result").and_then(Value::as_str) != Some("insertion_verified")
+        {
+            if !bundle.is_empty() {
+                obj.insert("target_bundle".into(), Value::String(bundle));
+            }
+            if !app.is_empty() {
+                obj.insert("target_app".into(), Value::String(app));
+            }
         }
         Ok(receipt)
     }
@@ -4162,6 +4402,387 @@ mod tests {
         let r = &msgs[0]["data"]["results"][0];
         assert_eq!(r["ok"], false);
         assert_eq!(r["error"], "off_target_window");
+        assert!(handles.posted.borrow().is_empty());
+    }
+
+    #[test]
+    fn release_key_preserves_dialogue_confirm_and_idempotent_hold_release_are_noop() {
+        assert!(preserves_dialogue_confirm("release shift"));
+        assert!(preserves_dialogue_confirm("release control"));
+        assert!(preserves_dialogue_confirm("release all"));
+        assert!(preserves_dialogue_confirm("release mouse"));
+
+        let (mut backends, handles) = fakes::backends();
+        struct RiskyClickAx;
+        impl crate::backend::Accessibility for RiskyClickAx {
+            fn tree(&mut self, _t: TargetBinding, _r: [f64; 4], _f: [u32; 2]) -> Result<Vec<privacy::AxNode>, String> {
+                Ok(Vec::new())
+            }
+            fn act(
+                &mut self,
+                _t: TargetBinding,
+                _e: &crate::protocol::AxElement,
+                _a: &crate::backend::AxAction,
+            ) -> Result<&'static str, String> {
+                Ok("ax")
+            }
+            fn review_point(&mut self, _x: f64, _y: f64, _t: Option<TargetBinding>) -> crate::ax_guard::AxReadOutcome {
+                crate::ax_guard::AxReadOutcome::Resolved(crate::ax_guard::AxTargetSnapshot {
+                    role: "Button".into(),
+                    title: "永久删除".into(),
+                    ..Default::default()
+                })
+            }
+        }
+        backends.ax = Box::new(RiskyClickAx);
+        let mut cfg = ClientConfig::new("stardive-windows/0.1");
+        cfg.platform = Some("windows".into());
+        cfg.confirm_risky = true;
+        cfg.confirm = ConfirmPolicy::Defer;
+        let (end, mut peer) = mem_pair();
+        let mut c = Client::new(cfg, end, backends);
+        assert!(c.capture_once().unwrap());
+        drain(&mut peer);
+
+        // Idempotent hold / duplicate hold / release / duplicate release.
+        peer.send_text(encode(
+            ev::COMMANDS,
+            Some("s1"),
+            1.0,
+            1,
+            &json!({
+                "cmds": [
+                    {"cmd_id": "h1", "line": "hold shift", "mode": "drive", "seq": 1, "frame_seq": 1},
+                    {"cmd_id": "h2", "line": "hold shift", "mode": "drive", "seq": 1, "frame_seq": 1}
+                ]
+            }),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(50)).unwrap();
+        let msgs = drain(&mut peer);
+        assert_eq!(msgs[0]["data"]["results"][0]["observed"]["via"], "hid-events");
+        assert_eq!(msgs[0]["data"]["results"][1]["observed"]["via"], "noop");
+        assert_eq!(handles.posted.borrow().len(), 1);
+
+        // Trigger Gate 4 confirmation handoff while shift is held.
+        peer.send_text(encode(
+            ev::COMMANDS,
+            Some("s1"),
+            1.1,
+            2,
+            &json!({
+                "cmds": [{
+                    "cmd_id": "c1",
+                    "line": "click 500 300",
+                    "mode": "drive",
+                    "seq": 1,
+                    "frame_seq": 1,
+                    "epoch": 1,
+                    "confirm_handoff": true
+                }]
+            }),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(50)).unwrap();
+        let ask_msgs = drain(&mut peer);
+        let ask = &ask_msgs[0]["data"]["results"][0];
+        assert_eq!(ask["ok"], false);
+        assert_eq!(ask["error"], "local_ax_guard_confirm");
+        let token = ask["observed"]["confirm_token"].as_str().unwrap().to_string();
+
+        // Turn-end `release shift` + duplicate `release shift` must preserve confirm_token!
+        peer.send_text(encode(
+            ev::COMMANDS,
+            Some("s1"),
+            1.2,
+            3,
+            &json!({
+                "cmds": [
+                    {"cmd_id": "r1", "line": "release shift", "mode": "drive", "seq": 1, "frame_seq": 1, "epoch": 1},
+                    {"cmd_id": "r2", "line": "release shift", "mode": "drive", "seq": 1, "frame_seq": 1, "epoch": 1}
+                ]
+            }),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(50)).unwrap();
+        let rels = drain(&mut peer);
+        assert_eq!(rels[0]["data"]["results"][0]["observed"]["via"], "hid-events");
+        assert_eq!(rels[0]["data"]["results"][1]["observed"]["via"], "noop");
+
+        // Retry with confirm_token still succeeds cleanly.
+        peer.send_text(encode(
+            ev::COMMANDS,
+            Some("s1"),
+            1.3,
+            4,
+            &json!({
+                "cmds": [{
+                    "cmd_id": "c2",
+                    "line": "click 500 300",
+                    "mode": "drive",
+                    "seq": 1,
+                    "frame_seq": 1,
+                    "epoch": 1,
+                    "confirm_token": token
+                }]
+            }),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(50)).unwrap();
+        let ok_msgs = drain(&mut peer);
+        let ok = &ok_msgs[0]["data"]["results"][0];
+        assert_eq!(ok["ok"], true, "confirm_token must survive release <key>: {ok:?}");
+    }
+
+    #[test]
+    fn polyline_drag_checks_intermediate_waypoints_in_gate3_and_gate4() {
+        struct WaypointRoiCapture {
+            inner: fakes::FakeCapture,
+            mutated_at: (i32, i32),
+        }
+        impl crate::backend::Capture for WaypointRoiCapture {
+            fn displays(&self) -> Vec<crate::protocol::DisplayInfo> {
+                self.inner.displays()
+            }
+            fn display_bounds(&self, display: u32) -> Option<[f64; 4]> {
+                self.inner.display_bounds(display)
+            }
+            fn grab(&mut self, display: u32, plan: &privacy::CapturePlan) -> Result<crate::backend::Frame, String> {
+                self.inner.grab(display, plan)
+            }
+            fn check_roi_mutated(&mut self, _source_seq: u32, x: i32, y: i32, _radius: u32) -> bool {
+                (x, y) == self.mutated_at
+            }
+        }
+        struct WaypointRiskAx;
+        impl crate::backend::Accessibility for WaypointRiskAx {
+            fn tree(&mut self, _t: TargetBinding, _r: [f64; 4], _f: [u32; 2]) -> Result<Vec<privacy::AxNode>, String> {
+                Ok(Vec::new())
+            }
+            fn act(
+                &mut self,
+                _t: TargetBinding,
+                _e: &crate::protocol::AxElement,
+                _a: &crate::backend::AxAction,
+            ) -> Result<&'static str, String> {
+                Ok("ax")
+            }
+            fn review_point(&mut self, x: f64, y: f64, _t: Option<TargetBinding>) -> crate::ax_guard::AxReadOutcome {
+                if (x - 640.5).abs() <= 5.0 && (y - 400.5).abs() <= 5.0 {
+                    crate::ax_guard::AxReadOutcome::Resolved(crate::ax_guard::AxTargetSnapshot {
+                        role: "Button".into(),
+                        title: "永久删除".into(),
+                        ..Default::default()
+                    })
+                } else {
+                    crate::ax_guard::AxReadOutcome::Resolved(crate::ax_guard::AxTargetSnapshot {
+                        role: "Button".into(),
+                        title: "Safe".into(),
+                        ..Default::default()
+                    })
+                }
+            }
+        }
+
+        // 1. Gate 3 ROI vetoes when only intermediate waypoint (300, 300) mutated.
+        let (mut backends, handles) = fakes::backends();
+        backends.capture = Box::new(WaypointRoiCapture {
+            inner: fakes::FakeCapture::new(),
+            mutated_at: (300, 300),
+        });
+        let mut cfg = ClientConfig::new("stardive-windows/0.1");
+        cfg.platform = Some("windows".into());
+        cfg.confirm_risky = false;
+        let (end, mut peer) = mem_pair();
+        let mut c = Client::new(cfg, end, backends);
+        assert!(c.capture_once().unwrap());
+        drain(&mut peer);
+        peer.send_text(encode(
+            ev::COMMANDS,
+            Some("s1"),
+            1.0,
+            1,
+            &json!({
+                "cmds": [{
+                    "cmd_id": "g3wp",
+                    "line": "drag 100 100 300 300 100 200",
+                    "mode": "drive",
+                    "seq": 1,
+                    "frame_seq": 1,
+                    "epoch": 1
+                }]
+            }),
+        ))
+        .unwrap();
+        c.pump(Duration::from_millis(50)).unwrap();
+        let r_msgs = drain(&mut peer);
+        let r = &r_msgs[0]["data"]["results"][0];
+        assert_eq!(r["ok"], false);
+        assert_eq!(r["error"], "stale_target");
+        assert!(handles.posted.borrow().is_empty());
+
+        // 2. Gate 4 inspects intermediate waypoint (640, 400) and rejects shifted waypoint on retry.
+        let (mut backends2, handles2) = fakes::backends();
+        backends2.ax = Box::new(WaypointRiskAx);
+        let mut cfg2 = ClientConfig::new("stardive-windows/0.1");
+        cfg2.platform = Some("windows".into());
+        cfg2.confirm_risky = true;
+        cfg2.confirm = ConfirmPolicy::Defer;
+        let (end2, mut peer2) = mem_pair();
+        let mut c2 = Client::new(cfg2, end2, backends2);
+        assert!(c2.capture_once().unwrap());
+        drain(&mut peer2);
+        peer2
+            .send_text(encode(
+                ev::COMMANDS,
+                Some("s1"),
+                1.0,
+                1,
+                &json!({
+                    "cmds": [{
+                        "cmd_id": "g4wp1",
+                        "line": "drag 100 100 640 400 100 200",
+                        "mode": "drive",
+                        "seq": 1,
+                        "frame_seq": 1,
+                        "epoch": 1,
+                        "confirm_handoff": true
+                    }]
+                }),
+            ))
+            .unwrap();
+        c2.pump(Duration::from_millis(50)).unwrap();
+        let ask_msgs = drain(&mut peer2);
+        let ask = &ask_msgs[0]["data"]["results"][0];
+        assert_eq!(ask["ok"], false);
+        assert_eq!(ask["error"], "local_ax_guard_confirm");
+        let token = ask["observed"]["confirm_token"].as_str().unwrap().to_string();
+
+        // Retry with shifted intermediate waypoint -> stale_target!
+        peer2
+            .send_text(encode(
+                ev::COMMANDS,
+                Some("s1"),
+                1.1,
+                2,
+                &json!({
+                    "cmds": [{
+                        "cmd_id": "g4wp2",
+                        "line": "drag 100 100 700 400 100 200",
+                        "mode": "drive",
+                        "seq": 1,
+                        "frame_seq": 1,
+                        "epoch": 1,
+                        "confirm_token": token
+                    }]
+                }),
+            ))
+            .unwrap();
+        c2.pump(Duration::from_millis(50)).unwrap();
+        let shifted_msgs = drain(&mut peer2);
+        let shifted = &shifted_msgs[0]["data"]["results"][0];
+        assert_eq!(shifted["ok"], false);
+        assert_eq!(shifted["error"], "stale_target");
+        assert!(handles2.posted.borrow().is_empty());
+    }
+
+    #[test]
+    fn hidpi_display_scale_factor_scales_drag_steps_even_when_displays_reports_1x() {
+        struct HiDpiCapture;
+        impl crate::backend::Capture for HiDpiCapture {
+            fn displays(&self) -> Vec<crate::protocol::DisplayInfo> {
+                // Mirror WinCapture::displays(): per-monitor DPI aware reports physical pixels with scale=1.0.
+                vec![crate::protocol::DisplayInfo {
+                    id: 1,
+                    width_pt: 2000.0,
+                    height_pt: 2000.0,
+                    scale: 1.0,
+                    origin: [0.0, 0.0],
+                }]
+            }
+            fn display_scale_factor(&self, _display: u32) -> f64 {
+                2.0
+            }
+            fn display_bounds(&self, _display: u32) -> Option<[f64; 4]> {
+                Some([0.0, 0.0, 2000.0, 2000.0])
+            }
+            fn grab(
+                &mut self,
+                _display: u32,
+                _plan: &crate::privacy::CapturePlan,
+            ) -> Result<crate::backend::Frame, String> {
+                Ok(crate::backend::Frame {
+                    jpeg: fakes::FIXTURE_JPEG.to_vec(),
+                    width: 2000,
+                    height: 2000,
+                })
+            }
+        }
+
+        let (mut backends, handles) = fakes::backends();
+        backends.capture = Box::new(HiDpiCapture);
+        let mut cfg = ClientConfig::new("stardive-windows/0.1");
+        cfg.platform = Some("windows".into());
+        cfg.mode = Mode::Drive;
+        let (end, mut peer) = mem_pair();
+        let mut c = Client::new(cfg, end, backends);
+        assert!(c.capture_once().unwrap());
+        drain(&mut peer);
+
+        // 960 physical px drag at 2x DPI = 480 logical pt -> 480 / 24 = 20 steps (21 MouseMoves total), not 32!
+        let r = send_cmd(
+            &mut c,
+            &mut peer,
+            json!([{
+                "cmd_id": "hidpi_drag",
+                "line": "drag 20 40 980 40",
+                "mode": "drive",
+                "seq": 1,
+                "frame_seq": 1,
+                "epoch": 1
+            }]),
+        );
+        assert_eq!(r[0]["ok"], true, "{r:?}");
+        let move_count = handles
+            .posted
+            .borrow()
+            .iter()
+            .filter(|(_, e)| matches!(e, plan::PlannedEvent::MouseMove { .. }))
+            .count();
+        assert_eq!(move_count, 21, "expected 1 start move + 20 logical-point drag steps");
+    }
+
+    #[test]
+    fn windows_ctrl_alt_del_and_ctrl_alt_delete_are_both_refused() {
+        let (backends, handles) = fakes::backends();
+        let mut cfg = ClientConfig::new("stardive-windows/0.1");
+        cfg.platform = Some("windows".into());
+        cfg.mode = Mode::Drive;
+        let (end, mut peer) = mem_pair();
+        let mut c = Client::new(cfg, end, backends);
+        assert!(c.capture_once().unwrap());
+        drain(&mut peer);
+
+        for (cid, line) in [
+            ("cad1", "press ctrl+alt+del"),
+            ("cad2", "press ctrl+alt+delete"),
+            ("cad3", "press ctrl+alt+backspace"),
+        ] {
+            let r = send_cmd(
+                &mut c,
+                &mut peer,
+                json!([{
+                    "cmd_id": cid,
+                    "line": line,
+                    "mode": "drive",
+                    "seq": 1,
+                    "frame_seq": 1,
+                    "epoch": 1
+                }]),
+            );
+            assert_eq!(r[0]["ok"], false, "{line} must be refused: {r:?}");
+            assert_eq!(r[0]["error"], "bad_command: system shortcut refused", "{line}: {r:?}");
+        }
         assert!(handles.posted.borrow().is_empty());
     }
 }
