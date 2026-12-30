@@ -2216,3 +2216,229 @@ def test_correction_starts_a_new_turn_after_an_interrupted_click(without_local_a
             await agent.close()
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("disk", [False, True])
+@pytest.mark.parametrize("during_open", ["fail", "cancel"])
+@pytest.mark.parametrize("during_close", ["finish", "fail", "cancel_twice", "concurrent_close"])
+def test_failed_start_finishes_cleanup_without_losing_the_open_result(
+    tmp_path, monkeypatch, caplog, disk, during_open, during_close
+):
+    import secrets
+    import sqlite3
+    import threading
+
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", secrets.token_hex(32))
+
+    async def run():
+        s = Client("success").session
+        adapter = _StubAdapter([])
+        agent = QwenDirectLiveAgent(s, adapter=adapter, db_path=tmp_path / "test.sqlite" if disk else ":memory:")
+        opening, closing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        failure = LookupError("synthetic open failure")
+        calls = []
+        store_threads = []
+        store = agent.context.store
+        close = store.close
+
+        def close_store():
+            store_threads.append(threading.get_ident())
+            close()
+
+        async def open_adapter(_prompt):
+            opening.set()
+            if during_open == "cancel":
+                await asyncio.Event().wait()
+            raise failure
+
+        async def close_adapter():
+            calls.append("closing")
+            closing.set()
+            await release.wait()
+            calls.append("finished")
+            if during_close == "fail":
+                raise OSError("private cleanup detail")
+
+        monkeypatch.setattr(store, "close", close_store)
+        monkeypatch.setattr(adapter, "open", open_adapter)
+        monkeypatch.setattr(adapter, "close", close_adapter)
+        task = asyncio.create_task(agent.start())
+        pending = [task]
+        try:
+            async with asyncio.timeout(5):
+                await opening.wait()
+                if during_open == "cancel":
+                    task.cancel("open")
+                await closing.wait()
+                if during_close == "concurrent_close":
+                    pending.append(asyncio.create_task(agent.close()))
+                    await asyncio.sleep(0)
+                if during_close == "cancel_twice":
+                    for _ in range(2):
+                        task.cancel("stop")
+                        await asyncio.sleep(0)
+                        assert not task.done()
+                release.set()
+                if during_open == "cancel" or during_close == "cancel_twice":
+                    with pytest.raises(asyncio.CancelledError) as stopped:
+                        await task
+                    assert stopped.value.args == (("open" if during_open == "cancel" else "stop"),)
+                else:
+                    with pytest.raises(LookupError) as failed:
+                        await task
+                    assert failed.value is failure
+                if during_close == "concurrent_close":
+                    await pending[1]
+        finally:
+            release.set()
+            await asyncio.gather(*pending, return_exceptions=True)
+            await s.close()
+        assert calls == ["closing", "finished"]
+        assert agent._write_worker is None and agent._worker is None
+        assert len(store_threads) == 1
+        assert (store_threads[0] != threading.get_ident()) == disk
+        assert not agent._bg_tasks and agent.context._disk_executor is None
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            store.db.execute("SELECT 1")
+        if during_close == "fail":
+            assert "OSError" in caplog.text and "private cleanup detail" not in caplog.text
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("disk", [False, True])
+@pytest.mark.parametrize("cancel", [False, True])
+@pytest.mark.parametrize("close_error", ["none", "adapter", "store", "both"])
+def test_live_start_does_not_close_a_failed_agent_twice(tmp_path, monkeypatch, caplog, disk, cancel, close_error):
+    import secrets
+
+    from freefall.live import qwen_direct
+    from freefall.server.session import LiveStartError
+
+    monkeypatch.setenv("STARDIVE_MEMORY_KEY", secrets.token_hex(32))
+
+    async def run():
+        s = Client("success").session
+        s.cfg.live_provider = "qwen-direct:qwen3.8-omni-flash-realtime"
+        entered = asyncio.Event()
+        closed = []
+
+        class Offline(_StubAdapter):
+            async def open(self, system_prompt):
+                entered.set()
+                if cancel:
+                    await asyncio.Event().wait()
+                raise LookupError("synthetic open failure")
+
+            async def close(self):
+                closed.append("adapter")
+                if close_error in ("adapter", "both"):
+                    if closed.count("adapter") > 1:
+                        raise asyncio.CancelledError("unexpected retry")
+                    raise OSError("synthetic cleanup failure")
+
+        class Agent(QwenDirectLiveAgent):
+            def __init__(self, *args, **kwargs):
+                path = tmp_path / "test.sqlite" if disk else ":memory:"
+                super().__init__(*args, adapter=Offline([]), db_path=path, **kwargs)
+                close = self.context.store.close
+
+                def close_store():
+                    closed.append("store")
+                    close()
+                    if close_error in ("store", "both"):
+                        raise OSError("synthetic store detail")
+
+                monkeypatch.setattr(self.context.store, "close", close_store)
+
+        monkeypatch.setattr(qwen_direct, "QwenDirectLiveAgent", Agent)
+        task = asyncio.create_task(s.live_start())
+        try:
+            async with asyncio.timeout(5):
+                await entered.wait()
+                if cancel:
+                    task.cancel("open")
+                    with pytest.raises(asyncio.CancelledError) as cancelled:
+                        await task
+                    assert cancelled.value.args == ("open",)
+                else:
+                    with pytest.raises(LiveStartError, match="synthetic open failure"):
+                        await task
+            assert s.live is None
+        finally:
+            await s.close()
+        assert closed == ["adapter", "store"]
+        assert "synthetic cleanup failure" not in caplog.text and "synthetic store detail" not in caplog.text
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_failed_start_has_one_close_deadline_even_under_repeated_stops(cancel, caplog):
+    from freefall.providers._http import WS_CLOSE_TIMEOUT_S
+
+    async def run():
+        s = Client("success").session
+        entered, finished, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        interrupted = asyncio.Event()
+        failure = LookupError("synthetic startup failure")
+
+        class Stalled(_StubAdapter):
+            async def open(self, system_prompt):
+                raise failure
+
+            async def close(self):
+                entered.set()
+                try:
+                    await release.wait()
+                except asyncio.CancelledError:
+                    if not cancel:
+                        raise
+                    # A transport may refuse to stop immediately. Its late failure stays observable.
+                    interrupted.set()
+                    await release.wait()
+                    raise OSError("late cleanup detail") from None
+                finally:
+                    finished.set()
+
+        agent = QwenDirectLiveAgent(s, adapter=Stalled([]), db_path=":memory:")
+        opening = asyncio.create_task(agent.start())
+        try:
+            async with asyncio.timeout(5):
+                await entered.wait()
+                if cancel:
+                    for _ in range(2):
+                        opening.cancel("stop")
+                        await asyncio.sleep(0)
+                done, _ = await asyncio.wait([opening], timeout=WS_CLOSE_TIMEOUT_S + 1)
+                assert opening in done
+                if cancel:
+                    with pytest.raises(asyncio.CancelledError):
+                        await opening
+                    await interrupted.wait()
+                    assert not finished.is_set() and len(agent._bg_tasks) == 1
+                else:
+                    with pytest.raises(LookupError) as failed:
+                        await opening
+                    assert failed.value is failure
+                assert "qwen_live_start_cleanup_timeout" in caplog.text
+                # Wait for the tracking callback too, even when the task has already returned.
+                cleanup = list(agent._bg_tasks)
+                drained = asyncio.Event()
+                if cleanup:
+                    (closing,) = cleanup
+                    closing.add_done_callback(lambda _: drained.set())
+                await agent.close()
+                release.set()
+                await finished.wait()
+                if cleanup:
+                    await drained.wait()
+        finally:
+            release.set()
+            await asyncio.gather(opening, *agent._bg_tasks, return_exceptions=True)
+            await s.close()
+        assert not agent._bg_tasks
+        if cancel:
+            assert "OSError" in caplog.text and "late cleanup detail" not in caplog.text
+
+    asyncio.run(run())

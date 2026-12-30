@@ -40,6 +40,7 @@ from ..config import (
     Config,
     split_spec,
 )
+from ..providers._http import WS_CLOSE_TIMEOUT_S
 from ..providers.base import ProviderError
 from freefall.redact import batch_redactor, error_text, proxy_passwords, redact_provider_text
 from ..stardive.adapters.base import ModelSessionAdapter
@@ -1264,6 +1265,7 @@ class QwenDirectLiveAgent:
             self._managed_disk_db = False
             resolved_db = ":memory:"
             store = ColdMemoryStore(":memory:", encrypt=False, reuse_frames=True)
+        self._failed_start = False
         self._writer_closing_store = False
         self._retiring_writer: asyncio.Task[None] | None = None
         if self._managed_disk_db and not purge_before_hydration(store, session=session):
@@ -1722,7 +1724,7 @@ class QwenDirectLiveAgent:
             # Session.live is published only after start() succeeds.
             if self.replay:
                 self.replay.detail("end", reason="start_failed", error=type(exc).__name__)
-            await self.close()
+            await self._retire_failed_start(exc)
             raise
         if self.flywheel is not None:
             self.flywheel.start()
@@ -1737,7 +1739,38 @@ class QwenDirectLiveAgent:
         if self._worker is None:
             self._worker = asyncio.create_task(self._loop(), name="qwen-direct-live")
 
+    async def _retire_failed_start(self, cause: BaseException) -> None:
+        # The writer hasn't started. Claim cleanup before yielding: Session.live_start
+        # may call close() again, even if this attempt times out.
+        self._failed_start = True
+
+        async def release() -> None:
+            try:
+                await self.stop_stream()
+            except Exception as error:
+                _log.warning("qwen_live_start_cleanup_failed error_type=%s", type(error).__name__)
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + WS_CLOSE_TIMEOUT_S
+        cleanup = self._track_bg_task(asyncio.create_task(release(), name="qwen-direct-failed-start-close"))
+        stopped: asyncio.CancelledError | None = None
+        while not cleanup.done():
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                cleanup.cancel()
+                _log.warning("qwen_live_start_cleanup_timeout")
+                break
+            try:
+                await asyncio.wait([cleanup], timeout=remaining)
+            except asyncio.CancelledError as stop:
+                # A second Stop should neither abort the first close nor reset its deadline.
+                stopped = stopped or stop
+        if stopped is not None and not isinstance(cause, asyncio.CancelledError):
+            raise stopped from cause
+
     async def close(self) -> None:
+        if self._failed_start:
+            return
         try:
             await self.stop_stream()
         finally:
