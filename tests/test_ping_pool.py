@@ -162,3 +162,45 @@ def test_ping_only_closes_its_private_client(monkeypatch, outcome):
         assert shared == {key: peer} and not locks
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("stage", ["factory", "warm", "stream", "after-warm"])
+def test_ping_keeps_error_urls_and_line_breaks_out_of_the_report(monkeypatch, stage):
+    from freefall import providers, redact
+    from freefall.providers.base import ProviderError
+
+    monkeypatch.setattr(redact, "configured_secrets", lambda: [])
+    monkeypatch.setattr(redact, "proxy_passwords", lambda: [])
+    cleanup = AsyncMock()
+    monkeypatch.setattr(_http, "aclose_all", cleanup)
+    detail = "See https://example.invalid/project-legend/help?trace=demo-id\nPlease retry"
+    calls = []
+
+    async def warm():
+        calls.append("warm")
+        if stage == "warm":
+            raise ValueError(detail)
+
+    async def stream(messages, *, max_tokens):
+        calls.append("stream")
+        if messages:
+            raise ProviderError("HTTP 400 from example.invalid: " + detail)
+        yield "unexpected"
+
+    def make_provider(spec, cfg):
+        if stage == "factory":
+            raise ValueError(detail)
+        if stage == "stream":
+            return SimpleNamespace(stream=stream)
+        return SimpleNamespace(stream=stream, warm=warm)
+
+    monkeypatch.setattr(providers, "get_provider", make_provider)
+    ok, message = asyncio.run(cli._ping("fake:fixture", Config()))
+    assert not ok
+    assert "project-legend" not in message and "demo-id" not in message
+    assert "example.invalid" in message and "Please retry" in message
+    assert len(message.splitlines()) == (2 if stage == "after-warm" else 1)
+    if "stream" in calls:
+        assert "HTTP 400" in message
+    assert calls == {"factory": [], "warm": ["warm"], "stream": ["stream"], "after-warm": ["warm", "stream"]}[stage]
+    cleanup.assert_awaited_once_with()

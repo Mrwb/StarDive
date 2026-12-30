@@ -435,9 +435,7 @@ async def _ping(spec: str, cfg: Config) -> tuple[bool, str]:
                 return False, note + "FAIL no text returned within the 20-token ping limit"
             return True, f"{note}ok  first token {first or 0:.0f} ms, total {total:.0f} ms, reply {text.strip()[:20]!r}"
     except Exception as exc:
-        if note:
-            return False, f"{note}FAIL {error_text(exc, limit=160)}"
-        return False, f"FAIL {type(exc).__name__}: {str(exc)[:160]}"
+        return False, f"{note}FAIL {error_text(exc, limit=160)}"
     finally:
         # Doctor and bench give each ping its own asyncio.run(). Close the
         # pool before that loop ends, without masking the result on disconnect.
