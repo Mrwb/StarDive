@@ -75,10 +75,17 @@ public enum Disclosure {
         return host == standard ? nil : host
     }
 
+    private static func vendor(for provider: String) -> String {
+        if provider.lowercased() == RaixisAccount.providerName.lowercased() {
+            return "raixis"
+        }
+        return BrainLaunch.provider(named: provider).vendor
+    }
+
     /// The planner's recipient as people read it: "OpenAI", "OpenRouter (Google model)",
     /// or with a custom cloud gateway, "OpenAI (gateway.example.com)".
     public static func plannerName(provider: String, model: String?, baseURL: String? = nil) -> String? {
-        let vendor = BrainLaunch.provider(named: provider).vendor
+        let vendor = vendor(for: provider)
         guard let company = company(vendor: vendor) else { return nil }
         let base: String
         if let model, let routed = modelCompany(model), routed != company {
@@ -157,10 +164,11 @@ public enum Disclosure {
     public static func recipients(provider: String, model: String? = nil, liveProvider: String?, openAIKey: Bool,
                                   localBaseURL: String? = nil, voiceLocal: Bool = false,
                                   decider: String? = nil,
-                                  brainSpecs: [String] = [], baseURL: (String) -> String? = { _ in nil }) -> [String] {
+                                  brainSpecs: [String] = [], baseURL: (String) -> String? = { _ in nil },
+                                  brainURL: String? = nil) -> [String] {
         var out: [String] = []
         func add(_ name: String?) { if let name, !out.contains(name) { out.append(name) } }
-        let vendor = BrainLaunch.provider(named: provider).vendor
+        let vendor = vendor(for: provider)
         let plannerBaseURL = defaultHost(vendor: vendor) != nil ? baseURL(vendor) : nil
         add(plannerName(provider: provider, model: model, baseURL: plannerBaseURL))
         if vendor == "ollama" { add(localServer(baseURL: localBaseURL)) }
@@ -169,6 +177,15 @@ public enum Disclosure {
         add(deciderCompany(decider))
         if openAIKey { add("OpenAI") }
         brainSpecs.forEach { add(recipient(spec: $0, baseURL: baseURL)) }
+        if let rawBrain = brainURL?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawBrain.isEmpty,
+           let parsed = URL(string: rawBrain),
+           let scheme = parsed.scheme?.lowercased(),
+           scheme == "ws" || scheme == "wss",
+           let host = parsed.host, !host.isEmpty,
+           !isLoopback(host: host) {
+            add("the StarDive server at \(host)")
+        }
         return out
     }
 
@@ -296,7 +313,7 @@ public enum Disclosure {
     /// not on this Mac. nil: they stay on this Mac.
     public static func notesRecipient(provider: String, model: String?, localBaseURL: String?,
                                       baseURL: (String) -> String? = { _ in nil }) -> String? {
-        let vendor = BrainLaunch.provider(named: provider).vendor
+        let vendor = vendor(for: provider)
         if vendor == "ollama" { return localServer(baseURL: localBaseURL) }
         if vendor == OpenAICompatible.vendor { return remoteServer(baseURL: baseURL(OpenAICompatible.vendor), label: "OpenAI-compatible") }
         let plannerBaseURL = defaultHost(vendor: vendor) != nil ? baseURL(vendor) : nil
@@ -322,10 +339,11 @@ public enum Disclosure {
     /// Turning Live on later asks again with it named (`Consent`).
     public static func firstRun(provider: String, model: String?, liveProvider: String, liveOn: Bool,
                                 openAIKey: Bool, localBaseURL: String? = nil, voiceLocal: Bool = false,
-                                memoryOn: Bool = false, decider: String? = nil) -> String {
+                                memoryOn: Bool = false, decider: String? = nil,
+                                brainURL: String? = nil) -> String {
         firstRun(recipients: recipients(provider: provider, model: model, liveProvider: liveOn ? liveProvider : nil,
                                         openAIKey: openAIKey, localBaseURL: localBaseURL, voiceLocal: voiceLocal,
-                                        decider: decider),
+                                        decider: decider, brainURL: brainURL),
                  voiceLocal: voiceLocal, memoryOn: memoryOn)
     }
 

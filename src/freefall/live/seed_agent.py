@@ -42,7 +42,6 @@ from .hosted_tasks import HostedTasks, interaction
 from .local_wake import IDLE_SECONDS, PACKET, VoiceContextChanged, WakeBuffer
 from .cua import RUN, SPEC, compile_calls, tool_description
 from .seed_context import INSPECT, inspect_view, session_context, shared_cursor
-from ..windows_timing import mark as timeline_mark
 from .seed_metrics import SeedMetrics
 from .seed_trace import CHANNELS, TOOLS as TRACE_TOOLS, VERBS as _TRACE_VERBS, SeedTrace, error_code, reply_hint
 from .seed_view import SeedView, ViewEncoder, same_scene, source_line, visible_change
@@ -208,6 +207,9 @@ class _ActionFeedback:
         return _UNCONFIRMED
 
 
+_UNSET = object()
+
+
 @dataclass
 class SeedAction:
     agent: SeedRealtimeAgent
@@ -291,19 +293,39 @@ class SeedAction:
         *,
         opened_app: str | None = None,
         opened_bundle: str | None = None,
+        open_cmd_id: str | None = None,
+        pre_state_t: float | None = None,
+        pre_state_seq: int | None = None,
+        pre_bundle: Any = _UNSET,
         text_target: str | None = None,
         posted_client_t: float | None = None,
     ) -> None:
         self.agent._last_posted_client_t = posted_client_t
         if cmd.verb == "open":
             # No input from the previous app, including calls already in the queue.
+            s = self.agent.s
+            resolved_t = float(getattr(s, "state_t", 0.0) or 0.0) if pre_state_t is None else pre_state_t
+            resolved_seq = int(getattr(s, "state_seq", 0) or 0) if pre_state_seq is None else pre_state_seq
+            if pre_bundle is _UNSET:
+                st_pre = getattr(s, "state", None)
+                raw_pre = st_pre.get("frontmost_bundle") if isinstance(st_pre, dict) else None
+                resolved_pre_bundle = raw_pre if isinstance(raw_pre, str) and raw_pre else None
+            else:
+                resolved_pre_bundle = pre_bundle if isinstance(pre_bundle, str) and pre_bundle else None
+            resolved_cmd_id = open_cmd_id or getattr(s, "sent_cmd_id", None) or getattr(s, "cmd_id", None)
             self.agent._forget()
             if self.agent._mode == "drive":
                 self.agent._opening = (opened_app or cmd.args["text"], opened_bundle)
-                if windows_desktop_open(self.agent.s):
-                    from ..server import windows_click
-
-                    self.agent._opening_windows_fg = windows_click.foreground_key(windows_click.foreground())
+                if windows_desktop_open(s):
+                    self.agent._opening_windows_wire = {
+                        "open_cmd_id": resolved_cmd_id
+                        if isinstance(resolved_cmd_id, str) and resolved_cmd_id
+                        else None,
+                        "pre_state_t": resolved_t,
+                        "pre_state_seq": resolved_seq,
+                        "pre_bundle": resolved_pre_bundle,
+                        "bundle": opened_bundle,
+                    }
             return
         if cmd.verb in {"click", "double"}:
             # An ACK says the click was dispatched, not where the caret landed.
@@ -452,7 +474,7 @@ class SeedRealtimeAgent(LiveAgent):
         self._history: deque[Frame] = deque(maxlen=24)
         self._duplicate_frames = 0
         self._opening: tuple[str, str | None] | None = None
-        self._opening_windows_fg: Any = None
+        self._opening_windows_wire: dict[str, Any] | None = None
         self._recent_tools: deque[dict] = deque(maxlen=24)
         self._click: Click | None = None
         self._last_posted_client_t: float | None = None
@@ -611,11 +633,9 @@ class SeedRealtimeAgent(LiveAgent):
             if self.confirmation:
                 self._approval_start = (self.backend.asr_item, self._approval_mic)
                 self._approval_mic = None
-            timeline_mark("seed_speech_start")
             self._record("speech_started")
         elif kind == "conversation.item.input_audio_transcription.failed":
             self._approval_start = self._approval_mic = None
-            timeline_mark("seed_asr_failed")
             self._record("speech_failed")
 
     def is_running_task(self) -> bool:
@@ -665,7 +685,6 @@ class SeedRealtimeAgent(LiveAgent):
             await pump()
         except Exception as exc:
             stage = pump.__name__.removeprefix("_")
-            timeline_mark("seed_stream_" + stage, reason="timeout" if isinstance(exc, TimeoutError) else "error")
             self._record("stream_error", stage=stage)
             self.metrics.errors.append(f"{pump.__name__}: {type(exc).__name__}")
         if not self.closed and self.s.live is self:
@@ -681,7 +700,6 @@ class SeedRealtimeAgent(LiveAgent):
         # Swift discards pre-ack PCM. Even digital silence is a valid packet.
         self._pending_bytes += len(pcm)
         if self._pending_bytes > self._pending_limit or self.audio_q.full():
-            timeline_mark("seed_audio_overflow")
             self._pending_bytes = self._pending_limit + 1
             if self.audio_q.empty():
                 self.audio_q.put_nowait(None)
@@ -705,13 +723,6 @@ class SeedRealtimeAgent(LiveAgent):
         if self._opening_sid != self.s.voice_session_id:
             raise VoiceContextChanged
         base = HOSTED_INSTRUCTIONS + "\n" + session_context(self.s)
-        if self.s.platform == "windows" and self.s.desktop:
-            base += (
-                "\n用户在本句给出完整操作和目标时，即使先说明位置或工具，也应提交完整任务。"
-                "上次提交回执只说明任务已交给规划器，不能据此判断仍在执行或已经成功。"
-                "独立请求用 start。只有明确修订进行中的任务才用 supplement 或 replace。"
-                "不要把环境对话、残句、疑问或否定指令当成新任务。"
-            )
         extra = self.s.live_context()
         return base + ("\n\n" + extra if extra else "")
 
@@ -731,17 +742,11 @@ class SeedRealtimeAgent(LiveAgent):
                 self.backend.classify_interruption = self._classify_interruption
             self.backend.bind_voice_session(self._opening_sid)
             try:
-                timeline_mark("seed_connect")
                 await self.backend.connect(self._voice_instructions, self._tools)
             except VoiceContextChanged:
-                timeline_mark("seed_connect_failed", reason="interrupted")
                 if attempt:
                     raise
                 continue
-            except Exception as exc:
-                timeline_mark("seed_connect_failed", reason="timeout" if isinstance(exc, TimeoutError) else "error")
-                raise
-            timeline_mark("seed_connected")
             if self._opening_sid == self.s.voice_session_id:
                 break
             await self.backend.close()
@@ -830,7 +835,6 @@ class SeedRealtimeAgent(LiveAgent):
                     prefix = self._wake.feed(packet)
                     if prefix is None:
                         continue
-                    timeline_mark("seed_wake")
                     self._wake_at = time.monotonic()
                     self._asr_at = None
                     self._record("voice_wake")
@@ -1026,9 +1030,9 @@ class SeedRealtimeAgent(LiveAgent):
                 continue
             if self.s.displays and not frame.meta.get("meta_received"):
                 ready = await ring.wait_for(
-                    lambda f, n=frame.seq: f.seq >= n
-                    and bool(f.meta.get("meta_received"))
-                    and not f.meta.get("discarded"),
+                    lambda f, n=frame.seq: (
+                        f.seq >= n and bool(f.meta.get("meta_received")) and not f.meta.get("discarded")
+                    ),
                     timeout=0.1,
                 )
                 newest = ring.newest()
@@ -1084,7 +1088,6 @@ class SeedRealtimeAgent(LiveAgent):
             started = time.monotonic()
             async with asyncio.timeout(3):
                 await self.backend.send_image(view.image, view.frame_id)
-                timeline_mark("seed_view_sent")
             next_send = started + 1 / self.backend.max_fps
             self.timing.sample("capture_to_send", self._age(frame))
             self.metrics.frames_sent += 1
@@ -1136,7 +1139,7 @@ class SeedRealtimeAgent(LiveAgent):
         self._record("views_reset", count=len(self._views), had_click=self._click is not None)
         self._encoder = ViewEncoder()
         self._opening = None
-        self._opening_windows_fg = None
+        self._opening_windows_wire = None
         self._click = None
         self.refs.clear()
         self._views.clear()
@@ -1176,7 +1179,6 @@ class SeedRealtimeAgent(LiveAgent):
         if self.closed or self.s.live is not self:
             return
         if ev.kind == "transcript_in" and ev.final:
-            timeline_mark("seed_speech_end")
             self._answered_control = False
             if getattr(self, "confirmation", None) and not is_stop(ev.text):
                 await self._spoken_reply(ev.text)
@@ -1208,17 +1210,7 @@ class SeedRealtimeAgent(LiveAgent):
             self.hosted.begin(False)
             self.hosted.responding = True
             return
-        elif ev.kind in ("response_started", "error", "interrupted", "turn_complete"):
-            timeline_mark("seed_response_done" if ev.kind == "turn_complete" else "seed_" + ev.kind)
         if ev.kind == "tool_call":
-            timeline_mark(
-                "seed_tool_"
-                + (
-                    ev.name
-                    if ev.name in ("act", "run_code", "inspect", "draw", "say", "ui", "submit_task")
-                    else "other"
-                )
-            )
             with self.probe.tool(ev.call_id, ev.name):
                 await self._handle_event(ev)
         else:
@@ -1300,10 +1292,6 @@ class SeedRealtimeAgent(LiveAgent):
                     self.hosted.ready = None
                     self.hosted.resume.set()
                 if not self.hosted.responding:
-                    if self.hosted.ready is not None:
-                        timeline_mark("seed_reply_only")
-                        if self.s.platform == "windows" and self.s.desktop:
-                            self.s.desktop.send("live", kind="reply_only")
                     self.hosted.ready = None
                     self.hosted.resume.set()
                     # Detach rather than copy up to 90 seconds of provisional PCM.
@@ -1494,7 +1482,6 @@ class SeedRealtimeAgent(LiveAgent):
         self.probe.record(kind, **fields)
 
     async def _reply(self, ev: LiveEvent, result: dict) -> None:
-        timeline_mark("seed_tool_result")
         tool = ev.name if ev.name in TRACE_TOOLS else "other"
         event: dict[str, object] = {"tool": tool, "outcome": _tool_outcome(result)}
         if tool == "act":
@@ -1503,12 +1490,6 @@ class SeedRealtimeAgent(LiveAgent):
             verbs = [line.split(maxsplit=1)[0] for line in lines]
             event["requested"] = [v if v in _TRACE_VERBS else "other" for v in verbs]
         self._recent_tools.append(event)
-        # Forward the upstream outcome to the island. Never decide freshness here.
-        if getattr(self.s, "platform", "") == "windows" and getattr(self.s, "desktop", None):
-            if result.get("error") == "stale_view":
-                self.s.desktop.send("live", kind="view", status="stale")
-            elif ev.name == "inspect" and result.get("ok"):
-                self.s.desktop.send("live", kind="view", status="ready")
         effect = result.get("effect")
         effect_label = effect if effect in ("observed", "unknown") else "not_checked"
         done_steps = len(result.get("done") or []) if isinstance(result.get("done"), list) else 0
@@ -1556,8 +1537,6 @@ class SeedRealtimeAgent(LiveAgent):
             ):
                 outcome = "submitted" if result.get("ok") else "rejected"
             operation = op if op in ("start", "supplement", "replace") else "invalid"
-            timeline_mark("voice_submit_" + operation)
-            timeline_mark("voice_submit_" + outcome)
             log(f"voice_submit op={operation} result={outcome} active={int(self.s.current is not None)}")
         if self.hosted and ev.name == SUBMIT.name and not result.get("ok"):
             if not self.hosted.pending and not self.hosted.ready:
@@ -1622,12 +1601,7 @@ class SeedRealtimeAgent(LiveAgent):
         frame = await ring.wait_for(
             lambda f: f.t > after + 0.1 and self._ready(f) and shows_after(f, after, client_t), timeout=1.2
         )
-        if (
-            not frame
-            or frame is not ring.newest()
-            or self.backend.response_id != reply
-            or self._superseded
-        ):
+        if not frame or frame is not ring.newest() or self.backend.response_id != reply or self._superseded:
             self._record("jev_effect", decision="no_frame")
             return unknown
         scope = self._scope()
@@ -1737,7 +1711,8 @@ class SeedRealtimeAgent(LiveAgent):
                     result.get("ok")
                     and self._mode == "drive"
                     and getattr(self.s, "platform", "") == "windows"
-                    and getattr(self.s, "desktop", None)
+                    and getattr(self.s, "owner", False)
+                    and (bool(getattr(self.s, "owner_proof", None)) or getattr(self.s, "desktop", None) is not None)
                     and self._click is not None
                     and self._click.batch is action.batch
                     and len(batch) == 1
@@ -1745,7 +1720,6 @@ class SeedRealtimeAgent(LiveAgent):
                     # Do not let the model answer a click from the pre-click image.
                     # Reuse the normal VIEW/clock/ownership check, without retrying.
                     latest = await self._post_click_view(action, self._click)
-                    self.s.desktop.send("post_frame", fresh=latest is not None)
                     if latest is None:
                         self._feedback.wait_for_user = True
                         result.update(effect="unknown", hint=_WAIT_FOR_USER)
@@ -1788,6 +1762,80 @@ class SeedRealtimeAgent(LiveAgent):
             pass
         return None
 
+    async def _verify_windows_opening(self, app: str, w: dict[str, Any]) -> bool:
+        if getattr(self.s, "frames_held", None) is not None:
+            return False
+        pre_t = float(w.get("pre_state_t", 0.0))
+        pre_seq = int(w.get("pre_state_seq", 0))
+        pre_bundle = w.get("pre_bundle")
+        latched_bundle = w.get("bundle")
+        open_cmd_id = w.get("open_cmd_id")
+        expected_app = app.casefold().removesuffix(".app")
+
+        def _post_state_arrived() -> bool:
+            cur_t = float(getattr(self.s, "state_t", 0.0) or 0.0)
+            cur_seq = int(getattr(self.s, "state_seq", 0) or 0)
+            return cur_seq > pre_seq or cur_t > pre_t
+
+        if open_cmd_id and "ax.query" in getattr(self.s, "capabilities", ()):
+            confirmed = False
+            for attempt in range(2):
+                qid = "ax_" + uuid.uuid4().hex
+                try:
+                    reply = await self.s.request(qid, "ax.query", 0.8, query_id=qid, open_cmd_id=open_cmd_id)
+                except Exception:
+                    return False
+                state = (reply or {}).get("open_state")
+                if state == "foreground":
+                    confirmed = True
+                    break
+                if state in ("hidden", "minimized", "background", "unknown") and attempt == 0:
+                    await asyncio.sleep(0.05)
+                    continue
+                return False
+            if not confirmed:
+                return False
+            if not _post_state_arrived():
+                await asyncio.sleep(0)
+            if getattr(self.s, "frames_held", None) is not None:
+                return False
+            if _post_state_arrived():
+                st_cur = getattr(self.s, "state", None)
+                st_map = st_cur if isinstance(st_cur, dict) else {}
+                cb_raw = st_map.get("frontmost_bundle")
+                ca_raw = st_map.get("frontmost_app")
+                cb = cb_raw if isinstance(cb_raw, str) and cb_raw else None
+                ca = ca_raw if isinstance(ca_raw, str) and ca_raw else None
+                if cb is None and ca is None:
+                    return False
+                if ca is not None and ca.casefold() != expected_app:
+                    return False
+                if isinstance(latched_bundle, str) and latched_bundle:
+                    if not cb or cb.casefold() != latched_bundle.casefold():
+                        return False
+                elif cb is not None:
+                    w["bundle"] = cb
+            return True
+
+        if not _post_state_arrived():
+            return False
+        st_cur = getattr(self.s, "state", None)
+        st_map = st_cur if isinstance(st_cur, dict) else {}
+        cb_raw = st_map.get("frontmost_bundle")
+        ca_raw = st_map.get("frontmost_app")
+        cb = cb_raw if isinstance(cb_raw, str) and cb_raw else None
+        ca = ca_raw if isinstance(ca_raw, str) and ca_raw else None
+        if ca is not None:
+            return ca.casefold() == expected_app
+        if not cb:
+            return False
+        if isinstance(latched_bundle, str) and latched_bundle:
+            return cb.casefold() == latched_bundle.casefold()
+        if isinstance(pre_bundle, str) and pre_bundle and cb.casefold() == pre_bundle.casefold():
+            return False
+        w["bundle"] = cb
+        return True
+
     async def _resolve_line(self, line):
         # Checked under act_lock, including calls already queued at failure.
         if self._feedback.wait_for_user:
@@ -1809,19 +1857,21 @@ class SeedRealtimeAgent(LiveAgent):
             return "open " + quote(name), None
         if self._opening is not None:
             app, bundle = self._opening
-            front = self.s.state.get("frontmost_app")
-            if self._opening_windows_fg is not None:
-                from ..server import windows_click
-
-                matched = windows_click.foreground_key(windows_click.foreground()) == self._opening_windows_fg
+            st_open = getattr(self.s, "state", None)
+            st_open_map = st_open if isinstance(st_open, dict) else {}
+            front = st_open_map.get("frontmost_app")
+            if self._opening_windows_wire is not None and windows_desktop_open(self.s):
+                matched = await self._verify_windows_opening(app, self._opening_windows_wire)
+                if not action.valid():
+                    return None, "stale_view"
             elif bundle:
-                matched = self.s.state.get("frontmost_bundle") == bundle
+                matched = st_open_map.get("frontmost_bundle") == bundle
             else:
                 matched = isinstance(front, str) and front.casefold() == app.casefold().removesuffix(".app")
             if not matched:
                 return None, "app_not_in_front"
             self._opening = None
-            self._opening_windows_fg = None
+            self._opening_windows_wire = None
         if isinstance(cmd, Command):
             if cmd.verb in _POINTER:
                 if action.pixel_target:

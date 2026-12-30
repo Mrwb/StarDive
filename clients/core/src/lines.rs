@@ -1,3 +1,4 @@
+//! @contract: docs/design/client-contract.md (§3.1-§3.2 R-CMD) & protocol/client-contract/keys_cases.json — keep Windows/macOS symmetric
 //! The command lines the brain sends in `computer.commands`, the same grammar
 //! as the Python and Swift parsers:
 //!
@@ -46,6 +47,7 @@ pub enum Line {
         y1: i64,
         x2: i64,
         y2: i64,
+        waypoints: Vec<(i64, i64)>,
     },
     Scroll {
         x: i64,
@@ -92,6 +94,73 @@ pub enum Line {
 pub const MAX_TYPE_CHARS: usize = 2_000;
 pub const MAX_WAIT_MS: u64 = 10_000;
 pub const MAX_OPEN_CHARS: usize = 200;
+
+/// Platform-aware classification of foreground close/quit shortcuts (`#632`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseChord {
+    /// Closes the active window or tab (`Ctrl+W` / `Ctrl+F4` on Windows, `Cmd+W` on macOS).
+    Window,
+    /// Closes/quits the foreground window or application (`Alt+F4` on Windows, `Cmd+Q` on macOS).
+    Quit,
+}
+
+fn normalize_chord_key(raw: &str) -> Option<String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return None;
+    }
+    let stripped = if lower != "right" && lower.starts_with("right") {
+        lower.trim_start_matches("right").trim_start_matches(['_', '-'])
+    } else if lower != "left" && lower.starts_with("left") {
+        lower.trim_start_matches("left").trim_start_matches(['_', '-'])
+    } else {
+        lower.as_str()
+    };
+    let canonical = match stripped {
+        "ctrl" | "control" | "lctrl" | "rctrl" | "lcontrol" | "rcontrol" => "ctrl",
+        "alt" | "option" | "opt" | "menu" | "lalt" | "ralt" | "lmenu" | "rmenu" => "alt",
+        "cmd" | "command" | "meta" | "super" | "win" | "lwin" | "rwin" => "cmd",
+        "shift" | "lshift" | "rshift" => "shift",
+        "fn" | "globe" => return None,
+        other => other,
+    };
+    Some(canonical.to_string())
+}
+
+/// Classify whether `line` (combined with currently `held` keys) triggers a
+/// close-window or quit shortcut on `platform` (`#632`, 1:1 with macOS `Executor.closeChord`).
+pub fn close_chord(line: &Line, held: &[String], platform: Option<&str>) -> Option<CloseChord> {
+    let mut keys: Vec<String> = held.iter().filter_map(|k| normalize_chord_key(k)).collect();
+    match line {
+        Line::Press { keys: stroke } => {
+            keys.extend(stroke.iter().filter_map(|k| normalize_chord_key(k)));
+        }
+        Line::Hold { key } => {
+            if let Some(k) = normalize_chord_key(key) {
+                keys.push(k);
+            }
+        }
+        _ => return None,
+    }
+    let has = |target: &str| keys.iter().any(|k| k == target);
+    if platform == Some("windows") {
+        if has("alt") && has("f4") {
+            return Some(CloseChord::Quit);
+        }
+        if has("ctrl") && (has("w") || has("f4")) {
+            return Some(CloseChord::Window);
+        }
+        None
+    } else {
+        if has("cmd") && has("q") {
+            return Some(CloseChord::Quit);
+        }
+        if has("cmd") && has("w") {
+            return Some(CloseChord::Window);
+        }
+        None
+    }
+}
 
 impl Line {
     pub fn is_element(&self) -> bool {
@@ -291,12 +360,31 @@ pub fn parse(line: &str) -> Result<Line, String> {
             x: int(toks.next())?,
             y: int(toks.next())?,
         },
-        "drag" => Line::Drag {
-            x1: int(toks.next())?,
-            y1: int(toks.next())?,
-            x2: int(toks.next())?,
-            y2: int(toks.next())?,
-        },
+        "drag" => {
+            let mut vals = Vec::new();
+            for t in toks.by_ref() {
+                vals.push(int(Some(t))?);
+            }
+            if vals.len() < 4 || vals.len() % 2 != 0 || vals.len() > 80 {
+                return Err("drag needs X1 Y1 X2 Y2".into());
+            }
+            let x1 = vals[0];
+            let y1 = vals[1];
+            let x2 = vals[vals.len() - 2];
+            let y2 = vals[vals.len() - 1];
+            let waypoints = if vals.len() > 4 {
+                vals[2..vals.len() - 2].chunks_exact(2).map(|c| (c[0], c[1])).collect()
+            } else {
+                Vec::new()
+            };
+            Line::Drag {
+                x1,
+                y1,
+                x2,
+                y2,
+                waypoints,
+            }
+        }
         "scroll" => Line::Scroll {
             x: int(toks.next())?,
             y: int(toks.next())?,
