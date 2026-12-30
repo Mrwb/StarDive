@@ -1300,6 +1300,9 @@ final class AppState: ObservableObject {
     @Published var settingsPane: SettingsView.Pane? = .general
     var showSettings: (SettingsView.Pane) -> Void = { _ in }
     var showHistory: () -> Void = {}
+    var openHistoryDraft: (() -> Void)?
+    // History on disk has no origin. Never infer authorship from a saved title.
+    private var draftableHistoryIDs = Set<String>()
     var showGuide: () -> Void = {}
     var showFeedback: (UserFeedback.Context) -> Void = { _ in }
     @Published var feedbackContext = UserFeedback.Context(source: .menuBar)
@@ -1352,6 +1355,54 @@ final class AppState: ObservableObject {
     // A task label alone never authorizes an action.
     var decisionHint: String {
         tr("等你回答", "Waiting for your answer")
+    }
+
+    private func updateHistoryRecord(_ t: TaskUpdated) {
+        var history = t
+        history.title = HistoryText.clean(t.title)
+        history.notes = t.notes?.map(HistoryText.clean)
+        TaskBook.update(history, session: brainSession, mode: mode.rawValue, in: &tasks)
+
+        let run = TaskBook.run(session: brainSession, task: t.task_id)
+        guard let row = tasks.first(where: { $0.run == run }) else { return }
+        draftableHistoryIDs.remove(row.id)
+        guard brainSession != nil, t.startedByUser, t.routine == nil, !firstLook, demo != .running,
+              t.state == "done" || t.state == "stopped", t.needs_input != true,
+              history.title == t.title, HistoryText.draftTitle(t.title) != nil else { return }
+        draftableHistoryIDs.insert(row.id)
+        if draftableHistoryIDs.count > tasks.count { draftableHistoryIDs.formIntersection(tasks.map(\.id)) }
+    }
+
+    func offersHistoryDraft(_ task: TaskRecord) -> Bool {
+        guard let session = brainSession, !session.isEmpty else { return false }
+        return task.run?.hasPrefix(session + "/") == true && draftableHistoryIDs.contains(task.id)
+            && (task.state == "done" || task.state == "stopped") && task.needsInput != true
+    }
+
+    var canOpenHistoryDraft: Bool {
+        onboarded && !firstLook && demo != .running && !needsDisclosure
+            && (!usesRaixis || (raixisStatus.isSignedIn && !raixisSigningOut))
+            && status == .connected && !canStop && !hasActiveTask && questionOptions.isEmpty
+            && turnProgress != .question && !reviewingReplay && !recordingOrSaving
+            && draft.isEmpty && !isIslandTyping && openHistoryDraft != nil
+    }
+
+    var historyDraftHelp: String {
+        if !draft.isEmpty || isIslandTyping {
+            return tr("请先处理正在编辑的草稿。", "Finish editing the current draft first.")
+        }
+        if !canOpenHistoryDraft { return tr("请在任务结束、输入框空闲后再试。", "Wait for the task to end and the editor to be available.") }
+        return tr("仅填入空白指令框，检查后再发送。", "Fills an empty command box. Review before sending.")
+    }
+
+    @discardableResult
+    func editHistoryDraft(_ displayed: TaskRecord) -> Bool {
+        guard canOpenHistoryDraft, canRestoreDraft, offersHistoryDraft(displayed),
+              tasks.first(where: { $0.id == displayed.id }) == displayed,
+              let text = HistoryText.draftTitle(displayed.title), let openHistoryDraft else { return false }
+        draft = text
+        openHistoryDraft()
+        return true
     }
 
     func useReplyAsDraft() {
@@ -1667,7 +1718,10 @@ final class AppState: ObservableObject {
     var confirmStarted: [String: Date] = [:]
     /// The brain session task and command ids belong to (set on connect).
     var brainSession: String? {
-        didSet { flushPendingTaskTokenLimitApply() }
+        didSet {
+            if oldValue != brainSession { draftableHistoryIDs.removeAll() }
+            flushPendingTaskTokenLimitApply()
+        }
     }
 
     private static var isRunningUnderTests: Bool {
@@ -4351,10 +4405,7 @@ final class AppState: ObservableObject {
         } else if t.state == "queued" && current == nil {
             progress(.waiting)
         }
-        var history = t
-        history.title = HistoryText.clean(t.title)
-        history.notes = t.notes?.map(HistoryText.clean)
-        TaskBook.update(history, session: brainSession, mode: mode.rawValue, in: &tasks)
+        updateHistoryRecord(t)
         // Task ids restart with each brain session; this set is cleared on connect.
         if MemoryPolicy.remembers(t, memoryOn: companion.memoryEnabled, firstRun: firstLook || demo == .running),
            rememberedTaskIDs.insert(t.task_id).inserted {
