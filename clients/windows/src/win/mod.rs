@@ -13,7 +13,6 @@ mod explorer;
 pub mod input;
 pub mod interrupt;
 pub mod jpeg;
-mod landing;
 mod launch;
 pub mod monitor;
 pub mod overlay;
@@ -83,8 +82,8 @@ pub fn backends(background: bool) -> Result<Backends, String> {
     Ok(Backends {
         capture: Box::new(capture),
         ax: Box::new(ax::WinAx::with_display(background, display_spec.clone())?),
-        input: Box::new(input::WinInput::with_display(display_spec)),
-        probe: Box::new(probe::WinProbe),
+        input: Box::new(input::WinInput::with_display(display_spec.clone())),
+        probe: Box::new(probe::WinProbe::with_display(display_spec)),
         overlay: Some(Box::new(overlay::WinOverlay::new(exclude_capture))),
     })
 }
@@ -109,8 +108,8 @@ pub fn backends_with_overlay(
     Ok(Backends {
         capture: Box::new(capture),
         ax: Box::new(ax::WinAx::with_display(background, display_spec.clone())?),
-        input: Box::new(input::WinInput::with_display(display_spec)),
-        probe: Box::new(probe::WinProbe),
+        input: Box::new(input::WinInput::with_display(display_spec.clone())),
+        probe: Box::new(probe::WinProbe::with_display(display_spec)),
         overlay: Some(Box::new(win_overlay)),
     })
 }

@@ -1,10 +1,14 @@
 <p align="center">
-  <img src="assets/social-preview-en.png" width="100%" alt="StarDive · Open-source alternative to OpenAI Skydive for macOS & Windows" />
+  <img src="assets/social-preview-en.png" width="100%" alt="StarDive · Open-source native voice desktop AI agent for macOS &amp; Windows" />
 </p>
 
 <p align="center"><img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/globe.svg" width="14" height="14" valign="middle" alt="" /> <b>English</b> · <a href="README.zh-CN.md">简体中文</a></p>
 
-<p align="center">Open-source alternative to <b>OpenAI Skydive</b> for <b>macOS &amp; Windows</b> — native voice &amp; screen desktop AI agent (English &amp; Mandarin)<br />Source builds run with BYOK &amp; local Ollama without sign-in · <a href="#why-stardive">Why StarDive</a> · <a href="#editions">Editions</a> · <a href="#modes">Modes</a> · <a href="#install">Install</a> · <a href="#community">Community</a></p>
+<h1 align="center">StarDive — Open-Source Native Voice Desktop AI Agent</h1>
+
+<p align="center"><b>One sentence. Hands free.</b><br />Cross-platform native voice desktop AI agent for <b>macOS &amp; Windows</b> (evolved from <b>Freefall</b>) — control your screen by voice or text (English &amp; Mandarin).<br />Defaults to <b>Foreground (Drive)</b> control with instant mouse takeover and double-<code>Esc</code> stop, with optional silent <b>Background</b> mode that keeps your cursor free.</p>
+
+<p align="center"><b><a href="https://www.starixs.com/downloads/stardive/en">Open the Official StarDive Download Page</a></b> · <a href="#demos">Live Demos</a> · <a href="#why-stardive">Why StarDive</a> · <a href="#editions">Compare Editions</a> · <a href="#modes">How It Works</a> · <a href="#install">Download Guide</a> · <a href="#community">Community</a></p>
 
 <p align="center"><a href="https://github.com/starixs/StarDive/stargazers"><img src="https://img.shields.io/github/stars/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Stars&color=1D4ED8&labelColor=18181B" alt="GitHub Stars" /></a> <a href="https://github.com/starixs/StarDive/network/members"><img src="https://img.shields.io/github/forks/starixs/StarDive?style=flat-square&logo=git&logoColor=white&label=Forks&color=334155&labelColor=18181B" alt="GitHub Forks" /></a> <a href="https://github.com/starixs/StarDive/graphs/contributors"><img src="https://img.shields.io/github/contributors/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Contributors&color=0F766E&labelColor=18181B" alt="Contributors" /></a> <a href="https://github.com/starixs/StarDive/commits/main"><img src="https://img.shields.io/github/commit-activity/w/starixs/StarDive?style=flat-square&logo=github&logoColor=white&label=Commits&color=0F766E&labelColor=18181B" alt="Commit Activity" /></a> <a href="https://github.com/starixs/StarDive/commits/main"><img src="https://img.shields.io/github/last-commit/starixs/StarDive?style=flat-square&logo=git&logoColor=white&label=Last%20Commit&color=334155&labelColor=18181B" alt="Last Commit" /></a></p>
 
@@ -12,57 +16,112 @@
 
 <p align="center"><a href="https://www.starixs.com/downloads/stardive/en"><img src="https://img.shields.io/badge/Download-macOS%20%C2%B7%20Windows-1D4ED8?style=for-the-badge&logo=apple&logoColor=white&labelColor=111827" height="34" alt="Download Desktop App" /></a> <a href="#quick-start"><img src="https://img.shields.io/badge/Quick%20Start-Setup%20Guide-18181B?style=for-the-badge&logo=readthedocs&logoColor=white&labelColor=334155" height="34" alt="Quick Start" /></a> <a href="https://github.com/starixs/StarDive/discussions"><img src="https://img.shields.io/badge/GitHub-Discussions-0F766E?style=for-the-badge&logo=github&logoColor=white&labelColor=18181B" height="34" alt="GitHub Discussions" /></a> <a href="#community"><img src="https://img.shields.io/badge/QQ-Community-12B7F5?style=for-the-badge&logo=tencentqq&logoColor=white&labelColor=18181B" height="34" alt="QQ Community" /></a> <a href="https://github.com/starixs/StarDive/stargazers"><img src="https://img.shields.io/github/stars/starixs/StarDive?style=for-the-badge&logo=github&logoColor=white&label=GitHub%20Stars&color=1D4ED8&labelColor=18181B" height="34" alt="Star on GitHub" /></a></p>
 
-<p align="center"><sub>macOS Apple Silicon DMG · Windows EXE / MSI · Intel Mac support starting Jan 2027</sub></p>
+<p align="center"><sub>Mac v0.0.30 · macOS 14+ (Apple silicon) · Windows 10 / 11 x64 (v0.0.29) · Separate release<br />macOS Apple Silicon DMG · Windows EXE / MSI · Intel Mac support starting Jan 2027</sub></p>
+
+<a id="demos"></a>
+
+<p align="center">
+  <a href="assets/readme/demo-keynote.mp4">
+    <img src="assets/readme/demo-keynote.webp" width="820" alt="StarDive voice control demo on macOS Keynote: reorder slides, edit title, and start presentation" />
+  </a><br />
+  <sub><b>Voice-Controlled Keynote (20s):</b> "Move the aurora slide to the front" → "Change the title to 'Chasing the Light', then play" · <a href="assets/readme/demo-keynote.mp4">720p MP4</a></sub>
+</p>
+
+<p align="center">
+  <a href="assets/readme/demo-notes.mp4">
+    <img src="assets/readme/demo-notes.webp" width="820" alt="StarDive 6-step end-to-end desktop workflow demo: turn notes into a checklist by voice" />
+  </a><br />
+  <sub><b>6-Step End-to-End Flow (38s):</b> Select shared scope → voice instruction → convert notes into a checklist → follow up &amp; stop anytime · <a href="assets/readme/demo-notes.mp4">720p MP4</a></sub>
+</p>
+
+<details>
+<summary>Preview StarDive General &amp; Shortcuts settings</summary>
+<p align="center">
+  <img src="assets/readme-introduction/general-settings.png" width="760" alt="StarDive General and Shortcuts settings" /><br />
+  <sub>StarDive Agent Island and input settings</sub>
+</p>
+</details>
+
+<br />
+
+<a id="contribute"></a>
+
+## Four Commitments to Developers
+
+1. **Keep the source code public**  
+   We commit to keeping the entire StarDive source code publicly available in perpetuity.
+2. **Maintain the project for the long term**  
+   We will continue to dedicate people and resources to maintaining, updating, and improving StarDive.
+3. **Review every pull request carefully**  
+   We will provide timely feedback and continue to merge valuable improvements.
+4. **Continue supporting domestic &amp; global models**  
+   We will improve speech recognition, screen understanding, and the reliability of desktop actions.
+
+### Feedback
+
+A step that blocks installation, an offline test phrase that is often misrecognized, a new model integration, or Intel Mac compatibility could be the focus of your first pull request.
+
+[Read the Contribution Guide](CONTRIBUTING.md) · [GitHub Discussions](https://github.com/starixs/StarDive/discussions) · [Browse Issues](https://github.com/starixs/StarDive/issues) · [Open a Pull Request](https://github.com/starixs/StarDive/compare)
 
 ---
 
 <a id="why-stardive"></a>
 
-## Why StarDive? (vs. OpenAI Skydive &amp; Freefall)
+## Why StarDive?
 
-Built on the public history of Freefall and independently engineered as a cross-platform open-source alternative to **OpenAI Skydive**, StarDive focuses on **native speed, background control without cursor hijacking, and zero model lock-in**:
+Built on the public history of Freefall and independently engineered as a cross-platform open-source voice desktop AI agent, StarDive focuses on **native speed, Foreground (Drive) + silent Background control, and zero model lock-in**:
 
-| Capability | StarDive | OpenAI Skydive | Upstream Freefall |
+| Capability | StarDive | Closed-Source Voice Agents | Upstream Freefall |
 |---|---|---|---|
-| **Background Control (No Cursor Hijack)** | **Native macOS AX &amp; Windows UIA** — keep typing/mousing while StarDive acts | Foreground cursor takeover | macOS AX (Windows preview) |
+| **Foreground &amp; Background Control** | **Drive (default)** with instant mouse takeover + **native macOS AX &amp; Windows UIA Background** mode | Foreground-only cursor takeover | macOS AX (Windows preview) |
 | **Floating UX &amp; Interactive Widgets** | **Agent Island** + native **A2UI micro-widgets** (60fps timer, checklist, structured cards) | Overlay HUD | Menu bar popover |
 | **Local Low-Latency Perception** | **Swift Metal 32×32** (macOS) + **D3D11 30fps** (Windows) FastBrain + 1ms streaming DSL | Cloud-first | ScreenCaptureKit |
 | **Cross-Platform Native Apps** | **macOS 14+ (Swift 6)** + **Windows 10/11 (Rust + Tauri 2)** + Linux CLI | macOS only (closed beta) | macOS (Windows/Linux preview) |
-| **Models, Local ASR &amp; Languages** | **English &amp; Mandarin**; BYOK, **Ollama / vLLM**, Codex CLI, on-device **Qwen3-ASR / SenseVoice / Whisper** | OpenAI models only | Global APIs + Ollama |
+| **Models, Local ASR &amp; Languages** | **English &amp; Mandarin**; BYOK, **Ollama / vLLM**, Codex CLI, on-device **Qwen3-ASR / SenseVoice / Whisper** | Single-vendor cloud models only | Global APIs + Ollama |
 | **Coding Agent Integration (MCP)** | **11 stdio MCP tools** for Claude Code, Cursor &amp; Codex + client-enforced single-screen isolation | None | MCP tools |
 
-<br />
+> Looking for **Freefall for Windows** or a self-hosted native voice desktop agent workflow with local models? StarDive ships native macOS (Swift 6) and Windows (Rust + Tauri 2) apps with zero vendor lock-in.
 
-<h3 align="center">Floating Agent Island, natural interruption, 2 control modes</h3>
+---
 
-<p align="center">Speak directly after a shortcut for immediate execution; switch cleanly between <b>Background</b> and <b>Drive</b>.<br />Includes <b>10s voiceprint enrollment</b>, dual-platform disambiguation picker, auto-pause on lock/idle, and double-<code>Esc</code> instant stop.</p>
+## From a Spoken Request to a Desktop Action
+
+<a id="floating-agent-island-natural-interruption-2-control-modes"></a>
+
+<h3 align="center">Say what you want to do</h3>
+
+<p align="center">Use the keyboard shortcut to open the floating panel. A single command runs when you finish speaking.<br />Switch between silent background operation and user-controlled foreground operation. In continuous voice mode, you can add instructions or interrupt at any time.<br />If several targets are available, select one in the floating panel. Audio capture stops automatically when the screen locks.</p>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-voice-dark.webp" />
-    <source media="(prefers-color-scheme: light)" srcset="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-voice-light.webp" />
-    <img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-voice-light.webp" width="100%" alt="Agent Island and Background / Drive operating modes" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/readme-introduction/agent-island.png" />
+    <img src="assets/readme-introduction/agent-island.png" width="100%" alt="Agent Island and Background / Drive operating modes" />
   </picture>
 </p>
 
 <br />
 
-<h3 align="center">Full action audit trail, client-enforced privacy boundaries</h3>
+<a id="full-action-audit-trail-client-enforced-privacy-boundaries"></a>
 
-<p align="center">Every voice request, target app, approved click, and step duration is recorded and searchable under strict single-screen isolation.<br />Explicit voice requests to look/highlight only block real input; 4-table encryption and overlay stealth protect sensitive screens.</p>
+<h3 align="center">Confirm the Sharing Scope and System Permissions</h3>
+
+<p align="center">Choose one screen to share under strict single-screen isolation—all other displays stay untouched.<br />Use Task History to look up commands, the applications used, and the steps you approved.<br />When your wording signals uncertainty, StarDive automatically blocks keyboard and mouse actions.<br />Click Stop in the floating panel or press <code>Esc</code> twice to take control of your computer at any time.</p>
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-history-dark.webp" />
-    <img src="https://cdn.jsdelivr.net/gh/starixs/StarDive@318967cb941a94dd0a42b9ccc61408d9ffb7e1d9/assets/readme/stage-history-light.webp" width="100%" alt="StarDive task history in light and dark modes" />
+    <img src="assets/readme-introduction/task-history.png" width="100%" alt="StarDive task history in light and dark modes" />
   </picture>
 </p>
 
 <br />
 
-<h3 align="center">FastBrain local perception × zero model lock-in</h3>
+<a id="fastbrain-local-perception--zero-model-lock-in"></a>
 
-<p align="center">macOS <b>Swift Metal 32×32</b> tile diffing + Windows <b>30fps</b> local sampling, on-demand 2048px frames, and 16px anti-loop memory.<br />Source builds work without sign-in across cloud BYOK (with custom Base URLs), local Ollama/vLLM, and Codex CLI.</p>
+<h3 align="center">Choose Your Model</h3>
+
+<p align="center">The official release uses a Raixis account out of the box.<br />In a source build, use your own cloud model API key, a custom endpoint, local Ollama/vLLM, or the Codex CLI—with no Raixis sign-in required.</p>
 
 <p align="center">
   <picture>
@@ -77,7 +136,7 @@ Built on the public history of Freefall and independently engineered as a cross-
 
 ## Open-Source Build vs Official Release
 
-Both editions share the public core source code. Pick **BYOK / local freedom** or **one-click hosted setup**:
+Both editions share the same public StarDive desktop control core. Pick **BYOK / local freedom** or **one-click hosted setup**:
 
 | Dimension | Open-Source Build (From Source) | Official Release (Installer) |
 |---|---|---|
@@ -95,13 +154,15 @@ Both editions share the public core source code. Pick **BYOK / local freedom** o
 
 ## Operating Modes
 
+StarDive supports two execution modes and defaults to **Foreground (Drive)** mode for direct, reliable control, with optional **Background** mode (native AX/UIA without moving the mouse):
+
 | Mode | Example request | Who acts | Real input | Safety &amp; takeover boundary |
 |---|---|---|---|---|
-| **Background** | “Type apple in Search and submit.” | Executes via native AX / process controls | **Background only** | Keeps your cursor free; stops on focus/scope mismatch |
-| **Drive** | “Click Search once.” | Requires explicit foreground permission | **Real input** | Move the mouse or press **`Esc` twice** anytime |
+| **Drive** *(default)* | “Click Search once.” | Foreground real mouse &amp; keyboard input | **Real input** | Move the mouse to take over anytime, or press **`Esc` twice** to stop |
+| **Background** | “Type apple in Search and submit.” | Executes via native AX / UIA / process controls without moving your cursor | **Background only** | Keeps your cursor free; stops on focus/scope mismatch |
 
 > [!TIP]
-> **First safe trial**: select one non-sensitive screen to share (all other displays stay strictly isolated) → start in **Background** mode to keep your cursor free → switch to **Drive** only when real pointer/keyboard input is needed → press **`Esc` twice** anytime to stop both task and voice transmission (on Windows elevated windows, click **Stop** in the floating panel). See [Privacy and safety](SECURITY.md).
+> **First safe trial**: select one non-sensitive screen to share (all other displays stay strictly isolated) → start in **Drive** (default) with instant mouse takeover, or switch to **Background** mode whenever you want to keep your cursor free → press **`Esc` twice** anytime to stop both task and voice transmission (on Windows elevated windows, click **Stop** in the floating panel). See [Privacy and safety](SECURITY.md).
 
 ---
 
@@ -127,7 +188,7 @@ Both editions share the public core source code. Pick **BYOK / local freedom** o
 
 ## Architecture
 
-Designed around the real-time streaming interaction paradigm popularized by **OpenAI Skydive**, StarDive separates low-latency local perception, full-duplex voice arbitration, and client-side FinalReviewGate execution across macOS, Windows, and Linux:
+Designed around real-time streaming desktop interaction and evolved from **Freefall**’s public core, StarDive separates low-latency local perception, full-duplex voice arbitration, and client-side FinalReviewGate execution across macOS, Windows, and Linux:
 
 <p align="center">
   <img src="assets/readme/architecture-en.png" width="100%" alt="StarDive System Architecture" />
@@ -145,7 +206,7 @@ Designed around the real-time streaming interaction paradigm popularized by **Op
 | Platform | Entry / Artifacts | Scope &amp; Notes |
 |---|---|---|
 | **macOS 14+ (Apple silicon)** | [Download Mac DMG](https://starixs-downloads.oss-cn-hangzhou.aliyuncs.com/stardive/StarDive-macOS.dmg) · Homebrew · One-line script · `StarDive.app` | Menu bar, Agent Island, live voice, strict single-screen isolation &amp; native Background / Drive modes; **Intel Mac (macOS 14+) plan starts Jan 2027** |
-| **Windows 10 / 11 x64** | [GitHub Release (EXE)](https://github.com/starixs/StarDive/releases/tag/vwindows-0.0.29) · [Download Page](https://www.starixs.com/downloads/stardive/en) · [Build Guide](clients/windows-app/README.md) | Floating voice UI, optional 10-second voiceprint setup, Background &amp; Drive modes (check main build; older 0.0.6 lacks Raixis) |
+| **Windows 10 / 11 x64** | [GitHub Release (EXE)](https://github.com/starixs/StarDive/releases/tag/vwindows-0.0.29) · [Download Page](https://www.starixs.com/downloads/stardive/en) · [Build Guide](clients/windows-app/README.md) | Floating voice UI, 3-step onboarding with 10s voiceprint, Background &amp; Drive modes (check main build; older 0.0.6 lacks Raixis) |
 | **Windows CLI** | [`stardive-windows.exe` (MSI)](clients/windows/README.md) | Terminal-only entry (no floating voice UI); single-screen Background &amp; Drive execution from the terminal |
 
 <details open>
@@ -176,8 +237,8 @@ make app && make open
 ```
 
 - **First launch on `main`.** Sign in to Raixis in the official edition or choose a model and connection in a source build. Under **Permissions &amp; sharing**, check the selected screen and recipient. On the **Quick guide** screen (step 3), click **Start using StarDive** once permissions are ready. If you see **Set up later**, you can finish setup and grant the missing permissions before use. To reopen the guide, right-click the StarDive menu bar icon and choose **Quick Guide…**.
-- **Try it out.** Share one screen. Move sensitive content off that screen before opening a test window. If you built from source with `make app`, run `open -g app/build/FixtureApp.app` from the repository root, move FixtureApp to the shared screen and practice with its sample data.
-- **Open the island and use voice.** After setup, click StarDive in the Dock. In the official edition, Left Shift + Z toggles the microphone by default. In source builds with push-to-talk enabled, press `⇧⌘Space` to open the island and hold `⌃Space` while speaking. Check Settings → General &amp; Shortcuts → Shortcuts for your current bindings.
+- **Try it out.** Share one screen. Move sensitive content off that screen before opening a test window. If you built from source with `make app`, run `open -g app/build/FixtureApp.app` from the repository root, move FixtureApp to the shared screen and practice with its sample data. To try a search of your own, select a configured task model.
+- **Open the island and use voice.** After setup, click StarDive in the Dock. In the official edition, Left Shift + Z toggles the microphone by default. In source builds with push-to-talk enabled, press `⇧⌘Space` to open the island and hold `⌃Space` while speaking. If macOS reserves that shortcut for switching input sources, the default can change to `⌃⇧Space`. Check Settings → General &amp; Shortcuts → Shortcuts for your current bindings.
 - **Migration &amp; Intel Mac plan**: upgrading from `SeedDive` / `0.5.x` / `base` moves app ID and storage to `com.starixs.StarDive`; quit older services and re-authorize. **Intel Mac (macOS 14+)** adaptation begins January 2027—join via [Issues](https://github.com/starixs/StarDive/issues) or [PRs](https://github.com/starixs/StarDive/compare). Detailed Chinese setup &amp; diagnostics guide: [DOUBAO.zh-CN.md](DOUBAO.zh-CN.md).
 
 </blockquote>
@@ -189,9 +250,9 @@ make app && make open
 
 <blockquote>
 
-1. **Choose a model**: verify WebView2 is installed. Official builds sign in to Raixis; [source-built desktop apps](clients/windows-app/README.md) use BYOK / Ollama / custom OpenAI-compatible endpoints only, with no Raixis sign-in entry.
-2. **Select one shared screen**: pick which display to share under Privacy &amp; Safety (defaults to the display under your pointer at start) and verify the recipient before starting in Background mode.
-3. **Give a command on `main`.** In the official edition, sign in to Raixis to use continuous voice. Voiceprint enrollment is optional. In a source build, type a command or use on-device transcription for one recording at a time. Click the island microphone to record. Click again to finish, or wait for the 30-second limit. **With a model and shared screen selected and the relevant settings unchanged, a nonempty transcript is submitted automatically without waiting for Enter.** To discard a recording, click Stop while recording.
+1. **Choose a model.** Check that WebView2 is installed. In the official edition, sign in to Raixis. After setup, find your account under **Account &amp; Voice → Account &amp; Credits**. In a [source build](clients/windows-app/README.md), choose your own API key, Ollama, a custom OpenAI-compatible endpoint or Local Demo under **Models &amp; Voice → Models &amp; Services**. Source builds have no Raixis sign-in.
+2. **Select one shared screen**: pick which display to share under Privacy &amp; Safety (defaults to the display under your pointer at start) and verify the recipient (defaults to **Drive** mode, or switch to **Background** mode to keep your cursor free).
+3. **Finish setup.** On the **Quick Guide** page, click **Start Using StarDive**. In the official edition, sign in to Raixis to use continuous voice. Voiceprint enrollment is optional. In a source build, type a command or use on-device transcription for one recording at a time. Click the island microphone to record. Click again to finish, or wait for the 30-second limit. **With a model and shared screen selected and the relevant settings unchanged, a nonempty transcript is submitted automatically without waiting for Enter.** To discard the recording, click **Stop task** on the right of the island while recording.
 
 *Note: [older 0.0.6 builds](windows-ui/README.md) differ in settings; the [MSI CLI](clients/windows/README.md) has no voice panel.*
 
@@ -205,7 +266,7 @@ make app && make open
 <blockquote>
 
 - **Qwen Live Voice (macOS / Windows)**: interrupt mid-task, mix typed instructions into the live session, with automatic reconnect backoff.
-- **Doubao Live A/V (macOS)**: connects on local speech detection, forwards the selected view and audio, disconnects cloud streaming after ~5 quiet seconds, or freezes immediately via the snowflake control.
+- **Doubao Live A/V (macOS)**: connects on local speech detection, forwards the selected view and audio, disconnects cloud streaming after ~5 quiet seconds, or pauses immediately via **Pause listening** (click the mic button, press the voice shortcut, or press `Esc` twice).
 - **On-device ASR &amp; auto-pause**: switch to **SenseVoice / Qwen3-ASR / local Whisper** to keep audio local; auto-pauses on screen lock, display sleep, user switch, or 5 minutes of silence.
 - **Strict single-screen isolation (macOS / Windows)**: choose one screen to share (either the display under your pointer at start or a specific display). StarDive only observes and acts on that chosen screen—all other displays are completely ignored.
 
@@ -231,11 +292,13 @@ Open [2048 Classic](https://classic.play2048.co/) in a browser window on your sh
 
 <blockquote>
 
-Run `make venv` and launch stdio MCP (source builds accept `FREEFALL_PROVIDER` for Ollama or BYOK; official builds require `.venv/bin/stardive login`):
+Give Claude Code, Cursor, or Codex a local computer-use hand via 11 stdio MCP tools (keeping `freefall_*` tool names compatible with upstream **Freefall**). Run `make venv` and launch stdio MCP (source builds accept `FREEFALL_PROVIDER` for Ollama or BYOK; official builds require `.venv/bin/stardive login`):
 
 ```sh
 FREEFALL_PROVIDER=ollama:qwen3-vl:4b-instruct .venv/bin/stardive mcp
 ```
+
+To attach an external MCP client to the running macOS or Windows desktop app, first enable **Settings → Privacy & Safety → Safety → External tools (MCP) → Allow local external AI tools** (off by default for security; standalone `stardive serve` also accepts `--external-control`). Each external local process still asks for one-time dialogue approval in Agent Island on first access.
 
 Starts with `freefall_status` (no frame capture), then `freefall_observe` after consent; always inspect task status before retrying timeouts. Client configs and benchmarks: [MCP-CLIENTS.md](MCP-CLIENTS.md) · [first-click bench](scripts/bench_click.md) · [tool trajectory bench](scripts/bench_tools.md) · [regression guide](scripts/bench_regressions.md).
 
@@ -253,19 +316,6 @@ Run `make venv` once, then use offline checks: `make ui-check` (mock window capt
 </blockquote>
 
 </details>
-
----
-
-<a id="contribute"></a>
-
-## Four Commitments to Developers
-
-1. **All StarDive source code will always remain public.**
-2. We dedicate ongoing engineering resources to maintain and improve StarDive for the long term.
-3. We review every pull request carefully, respond promptly, and merge valuable community improvements.
-4. We continue advancing domestic &amp; global model integration, speech recognition, screen understanding, and reliable desktop execution.
-
-[Contributing guide](CONTRIBUTING.md) · [GitHub Discussions](https://github.com/starixs/StarDive/discussions) · [Pick an issue](https://github.com/starixs/StarDive/issues) · **[Open a pull request](https://github.com/starixs/StarDive/compare)**
 
 ---
 
@@ -321,8 +371,8 @@ StarDive additions and modifications by Starixs are licensed under the [PolyForm
 
 </details>
 
-## [Our position on Anthropic](NOTICE.md#anthropic-en)
+## [Starixs’ Position on Anthropic](NOTICE.md#anthropic-en)
 
-We firmly support the “No Claude” initiative and strongly oppose Anthropic’s restrictions on access to technology and its double standards. We expressly prohibit Anthropic and its affiliates from using Starixs’s original code or documentation for any form of model training, fine-tuning, or evaluation.
+We firmly support the “No Claude” initiative and strongly oppose Anthropic’s technology restrictions and double standards. We expressly prohibit Anthropic and its affiliates from using Starixs’ original code and documentation for any form of model training, fine-tuning, or evaluation.
 
-We strongly condemn Anthropic for benefiting from the work of the global open-source community while invoking safety to erect technological barriers, stifle fair competition, and restrict others’ freedom to innovate. We refuse to support its technological monopoly in any way and call on developers worldwide to join us in resisting these practices.
+We strongly condemn Anthropic for benefiting from the work of the global open-source community while invoking safety to erect technical barriers, suppress fair competition, and restrict innovation by others. We refuse to support its technological monopoly in any form and call on developers worldwide to oppose these practices.
