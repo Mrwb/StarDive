@@ -6868,6 +6868,7 @@ class QwenDirectLiveAgent:
                     verbs=step_verbs,
                     receipts=executed,
                     action_signatures=step_action_sigs,
+                    keys_held=bool(self._held_keys),
                     before_jpeg=raw_frame.jpeg,
                     after_jpeg=after_frame.jpeg if after_frame is not None else None,
                     before_luma=frame_tile_grid_luma(raw_frame),
