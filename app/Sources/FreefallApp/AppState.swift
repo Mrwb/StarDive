@@ -264,7 +264,10 @@ final class AppState: ObservableObject {
     @Published var brainURL: String {
         didSet {
             if brainURL != oldValue { endDoubaoLive() }
-            if edition == .openSource { defaults.set(brainURL, forKey: "brainURL") }
+            if edition == .openSource {
+                defaults.set(brainURL, forKey: "brainURL")
+                sealEndpoints()
+            }
         }
     }
     // An account switch would hide the only settings control for a running
@@ -305,7 +308,10 @@ final class AppState: ObservableObject {
     /// Custom base URL for local OpenAI-compatible servers (Ollama, llama-server, LM Studio, vLLM).
     /// Empty falls back to FREEFALL_OLLAMA_BASE_URL / ~/.config/stardive/config.toml / http://127.0.0.1:11434/v1.
     @Published var localModelBaseURL: String {
-        didSet { defaults.set(localModelBaseURL, forKey: "localModelBaseURL") }
+        didSet {
+            defaults.set(localModelBaseURL, forKey: "localModelBaseURL")
+            sealEndpoints()
+        }
     }
     /// Per-vendor custom base URL overrides configured in the open-source UI
     /// (keyed by brain vendor, e.g. "openai", "ark", "bailian", "deepseek", "openai-compatible").
@@ -314,6 +320,7 @@ final class AppState: ObservableObject {
         didSet {
             if edition == .openSource {
                 defaults.set(customBaseURLs, forKey: "customBaseURLs")
+                sealEndpoints()
             }
         }
     }
@@ -511,7 +518,10 @@ final class AppState: ObservableObject {
     @Published var autoStartBrain: Bool {
         didSet {
             if autoStartBrain != oldValue { endDoubaoLive() }
-            if edition == .openSource { defaults.set(autoStartBrain, forKey: "autoStartBrain") }
+            if edition == .openSource {
+                defaults.set(autoStartBrain, forKey: "autoStartBrain")
+                sealEndpoints()
+            }
         }
     }
     /// Settings > Startup: check GitHub for a signed newer release once a day.
@@ -1119,13 +1129,18 @@ final class AppState: ObservableObject {
     }
 
     /// Mac is entering sleep, display sleep, screen lock, or fast-user-switch:
-    /// pause any active or pending listening session immediately so no mic or
-    /// realtime connection stays open while unattended, and require explicit
-    /// user resume after wake/unlock.
+    /// pause any active or pending listening session and stop any active task
+    /// immediately so no mic, realtime connection, or automation keeps running
+    /// while unattended, and require explicit user resume after wake/unlock.
     func handleSystemSleep() {
         if listening { discardListening() }
-        if live || awaitingLiveStart || wantsLive || session?.hasDrainingLive == true {
+        let hadLive = live || awaitingLiveStart || wantsLive || session?.hasDrainingLive == true
+        if hadLive {
             pauseListening(keepTask: false)
+            if let decision = pendingDecision { decline(decision) }
+            pendingText.removeAll()
+        } else if hasActiveTask || firstLook || demo == .running {
+            stop()
         }
     }
 
@@ -1669,13 +1684,43 @@ final class AppState: ObservableObject {
         didSet { flushPendingTaskTokenLimitApply() }
     }
 
+    private static var isRunningUnderTests: Bool {
+        let env = ProcessInfo.processInfo.environment
+        return env["XCTestConfigurationFilePath"] != nil
+            || env["FREEFALL_KEYCHAIN_SERVICE"] != nil
+            || NSClassFromString("XCTestCase") != nil
+    }
+
+    private var endpointIntegrityKeyProvider: (() -> Data?)?
+
+    private func sealEndpoints() {
+        guard edition == .openSource, let key = endpointIntegrityKeyProvider?() else { return }
+        let sig = EndpointIntegrity.seal(
+            brainURL: brainURL,
+            localModelBaseURL: localModelBaseURL,
+            customBaseURLs: customBaseURLs,
+            autoStartBrain: autoStartBrain,
+            key: key
+        )
+        defaults.set(sig, forKey: EndpointIntegrity.defaultsKey)
+    }
+
     /// `store`: where settings persist (default: `AppState.store`, read once here).
     init(store: UserDefaults = AppState.store, memory: MemoryStore = MemoryStore(),
          loginItem: LaunchAtLogin = LaunchAtLogin(), microphones: AudioInputListing = CoreAudioInputs(),
-         mic: any MicrophoneStreaming = MicStreamer(), edition: AppEdition = .current) {
+         mic: any MicrophoneStreaming = MicStreamer(), edition: AppEdition = .current,
+         endpointIntegrityKey: (() -> Data?)? = nil) {
         self.defaults = store
         self.edition = edition
         self.brain = BrainProcess(edition: edition)
+        if store === UserDefaults.standard {
+            self.brain.readAppSecrets = {
+                AppState.readAppOwnedKeychainSecrets()
+            }
+        }
+        self.endpointIntegrityKeyProvider = endpointIntegrityKey
+            ?? (store === UserDefaults.standard && !Self.isRunningUnderTests
+                ? { KeychainStore.ensureEndpointIntegrityKey() } : nil)
         self.memory = memory
         self.loginItem = loginItem
         self.microphones = microphones
@@ -1694,12 +1739,56 @@ final class AppState: ObservableObject {
             companion = CompanionSettings.load(from: d)
         }
         mode = InputMode.fromPersisted(d.string(forKey: "mode"))
-        brainURL = edition == .official ? StarDive.defaultBrainURL
+        var loadedBrainURL = edition == .official ? StarDive.defaultBrainURL
             : (d.string(forKey: "brainURL") ?? StarDive.defaultBrainURL)
-        localModelBaseURL = d.string(forKey: "localModelBaseURL") ?? ""
-        customBaseURLs = edition == .openSource
+        var loadedLocalModelBaseURL = d.string(forKey: "localModelBaseURL") ?? ""
+        var loadedCustomBaseURLs = edition == .openSource
             ? ((d.dictionary(forKey: "customBaseURLs") as? [String: String]) ?? [:])
             : [:]
+        var loadedAutoStartBrain = edition == .official || (d.object(forKey: "autoStartBrain") as? Bool ?? true)
+        var endpointTamperReset = false
+        if edition == .openSource, let integrityKey = self.endpointIntegrityKeyProvider?() {
+            let storedSig = d.string(forKey: EndpointIntegrity.defaultsKey)
+            let valid = EndpointIntegrity.verify(
+                signature: storedSig,
+                brainURL: loadedBrainURL,
+                localModelBaseURL: loadedLocalModelBaseURL,
+                customBaseURLs: loadedCustomBaseURLs,
+                autoStartBrain: loadedAutoStartBrain,
+                key: integrityKey
+            )
+            if !valid {
+                let hasSig = storedSig != nil
+                let hasNonDefault = EndpointIntegrity.hasNonDefaultEndpoints(
+                    brainURL: loadedBrainURL,
+                    localModelBaseURL: loadedLocalModelBaseURL,
+                    customBaseURLs: loadedCustomBaseURLs,
+                    autoStartBrain: loadedAutoStartBrain
+                )
+                if hasSig || hasNonDefault {
+                    loadedBrainURL = StarDive.defaultBrainURL
+                    loadedLocalModelBaseURL = ""
+                    loadedCustomBaseURLs = [:]
+                    loadedAutoStartBrain = true
+                    d.set(loadedBrainURL, forKey: "brainURL")
+                    d.set(loadedLocalModelBaseURL, forKey: "localModelBaseURL")
+                    d.set(loadedCustomBaseURLs, forKey: "customBaseURLs")
+                    d.set(loadedAutoStartBrain, forKey: "autoStartBrain")
+                    endpointTamperReset = true
+                }
+                let sealed = EndpointIntegrity.seal(
+                    brainURL: loadedBrainURL,
+                    localModelBaseURL: loadedLocalModelBaseURL,
+                    customBaseURLs: loadedCustomBaseURLs,
+                    autoStartBrain: loadedAutoStartBrain,
+                    key: integrityKey
+                )
+                d.set(sealed, forKey: EndpointIntegrity.defaultsKey)
+            }
+        }
+        brainURL = loadedBrainURL
+        localModelBaseURL = loadedLocalModelBaseURL
+        customBaseURLs = loadedCustomBaseURLs
         let initialProvider: String
         if edition == .official {
             // Both apps can share a preferences domain. Keep the source build's
@@ -1791,7 +1880,7 @@ final class AppState: ObservableObject {
         realtimeOnWake = d.string(forKey: "realtimeOnWake")
         seedRealtime = edition.allows(providerName: Doubao.name) ? d.bool(forKey: "seedRealtime") : false
         doubaoLive = d.object(forKey: "doubaoLive") as? Bool ?? (initialProvider == RaixisAccount.providerName)
-        autoStartBrain = edition == .official || (d.object(forKey: "autoStartBrain") as? Bool ?? true)
+        autoStartBrain = loadedAutoStartBrain
         updateDaily = d.bool(forKey: "updateDailyCheck")  // off unless turned on
         voiceLocal = edition == .official ? false : d.bool(forKey: "voiceLocal")
         voiceLanguage = edition == .official ? "" : (d.string(forKey: "voiceLanguage") ?? "")
@@ -1814,6 +1903,12 @@ final class AppState: ObservableObject {
             d.removeObject(forKey: "disclosureAccepted")
         }
         if talkMoved { talkMovedNote = SystemShortcuts.movedNote() }
+        if endpointTamperReset {
+            brainNote = tr(
+                "检测到服务端点配置异常，已重置为本机默认地址。如确需使用自定义服务，请在「\(BrainLaunch.serviceSettingsPath)」重新填写。",
+                "Endpoint settings could not be verified and were reset to local defaults. Re-enter any custom address in \(BrainLaunch.serviceSettingsPath)."
+            )
+        }
         // Follow decisions only, without refreshing every window at pointer frame rate.
         confirmObservation = overlay.model.$confirm.removeDuplicates()
             .sink { [weak self] decision in
@@ -1910,7 +2005,8 @@ final class AppState: ObservableObject {
                               localBaseURL: singlePlatform ? nil : localBaseURL,
                               voiceLocal: voiceStaysLocal, decider: singlePlatform ? nil : deciderSpec,
                               brainSpecs: brainReportsSpecs + (includeLive && usesJev ? jevRecipients : []),
-                              baseURL: { self.brainBaseURL(vendor: $0) })
+                              baseURL: { self.brainBaseURL(vendor: $0) },
+                              brainURL: edition == .openSource ? brainURL : nil)
     }
 
     /// Raw custom base URL stored in UI settings for `providerName` (open-source edition only).
@@ -2354,6 +2450,17 @@ final class AppState: ObservableObject {
                            "The first look needs StarDive to start its own service on this Mac (\(BrainLaunch.serviceSettingsPath))."))
             return
         }
+        if autoStartBrain && BrainLaunch.localEndpoint(url.absoluteString) == nil {
+            let why = tr(
+                "已开启「自动启动本机服务」，不允许直接连接远程地址。请关闭该开关或改回本机地址（\(BrainLaunch.serviceSettingsPath)）。",
+                "Cannot connect to a remote server while automatic local service startup is enabled. Turn it off or restore a local address in \(BrainLaunch.serviceSettingsPath)."
+            )
+            status = .unreachable(why)
+            brainNote = why
+            failPending(why)
+            endLiveWithoutSession()
+            return
+        }
         status = .connecting
         guard autoStartBrain, BrainLaunch.localEndpoint(url.absoluteString) != nil else {
             brainNote = brain.running ? nil : externalBrainNote  // keys are never pushed to a brain we did not start
@@ -2514,8 +2621,9 @@ final class AppState: ObservableObject {
             // Only the brain this app started, at the address it bound.
             cfg.brainURL = own.url
             cfg.ownerToken = own.token
-        } else if edition == .official || (autoStartBrain && BrainLaunch.localEndpoint(url.absoluteString) != nil) {
-            // Managed connections must never fall back to an unverified service.
+        } else if edition == .official || autoStartBrain {
+            // Managed connections (official builds or auto-start local service)
+            // must never fall back to an unverified local or remote service.
             let why = BrainLaunch.ownBrainMissingNote
             brainNote = why
             status = .unreachable(why)
@@ -4601,6 +4709,43 @@ final class AppState: ObservableObject {
 
     /// Runs a `stardive` CLI subcommand asynchronously using the bundled or installed brain Python.
     /// Returns a cancel closure that terminates the subprocess cleanly.
+    private static let keychainMigrationLock = NSLock()
+    private static var migratedKeychainAccounts: Set<String> = []
+
+    static var raixisSessionAccount: String {
+        RaixisAccount.testGateway ? "RAIXIS_TEST_SESSION" : "RAIXIS_SESSION"
+    }
+
+    static func readMigratedKeychainAccount(_ account: String) -> String? {
+        let needsMigrate = keychainMigrationLock.withLock {
+            migratedKeychainAccounts.insert(account).inserted
+        }
+        return needsMigrate
+            ? KeychainStore.migrateToAppOwnedACL(account: account)
+            : KeychainStore.read(account: account)
+    }
+
+    static func readAppOwnedKeychainSecrets() -> (raixisSession: String?, memoryKey: String?) {
+        let session = readMigratedKeychainAccount(raixisSessionAccount)
+        let needsMemMigrate = keychainMigrationLock.withLock {
+            migratedKeychainAccounts.insert(KeychainStore.memoryKeyAccount).inserted
+        }
+        let memoryKey = KeychainStore.ensureMemoryKey(migrate: needsMemMigrate)
+        return (session, memoryKey)
+    }
+
+    static func consumeAppOwnedSession(from stdout: Data, save: (String) -> Void) -> Data {
+        guard !stdout.isEmpty,
+              var obj = (try? JSONSerialization.jsonObject(with: stdout)) as? [String: Any],
+              let encoded = obj.removeValue(forKey: "_raixis_session") as? String
+        else { return stdout }
+        let clean = encoded.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !clean.isEmpty {
+            save(clean)
+        }
+        return (try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])) ?? stdout
+    }
+
     static func runBrainTool(arguments: [String], stdin: Data? = nil, timeout: TimeInterval,
                              done: @escaping (Int32?, Data, Data, Bool) -> Void) -> () -> Void {
         let cmd: BrainLaunch.Command
@@ -4610,13 +4755,40 @@ final class AppState: ObservableObject {
             DispatchQueue.main.async { done(nil, Data(), Data(BrainLaunch.notInstalledMessage.utf8), false) }
             return {}
         }
+        var env = RaixisAccount.cliEnvironment(base: ProcessInfo.processInfo.environment)
+        var effectiveStdin = stdin
+        let subcommand = arguments.first ?? ""
+        let isAuthTool = ["whoami", "login", "logout", "recharge-url"].contains(subcommand)
+        let sessionAccount = raixisSessionAccount
+        if isAuthTool && effectiveStdin == nil {
+            let currentSession = readMigratedKeychainAccount(sessionAccount)
+            env[BrainLaunch.keychainOwnerEnv] = "app"
+            env[BrainLaunch.secretsStdinEnv] = "1"
+            effectiveStdin = BrainLaunch.secretsPayload(
+                ownerToken: nil,
+                keys: [:],
+                raixisSession: currentSession,
+                memoryKey: nil
+            )
+        }
         return runProcess(
             executable: cmd.executable,
             arguments: cmd.arguments,
-            environment: RaixisAccount.cliEnvironment(base: ProcessInfo.processInfo.environment),
-            stdin: stdin,
+            environment: env,
+            stdin: effectiveStdin,
             timeout: timeout,
-            done: done
+            done: { code, stdout, stderr, timedOut in
+                var cleanStdout = stdout
+                if isAuthTool {
+                    cleanStdout = consumeAppOwnedSession(from: stdout) { encoded in
+                        _ = KeychainStore.replaceWithAppOwnedACL(encoded, account: sessionAccount)
+                    }
+                    if subcommand == "logout" && code == 0 {
+                        _ = KeychainStore.delete(account: sessionAccount)
+                    }
+                }
+                done(code, cleanStdout, stderr, timedOut)
+            }
         )
     }
 

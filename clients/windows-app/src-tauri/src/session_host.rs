@@ -1,3 +1,4 @@
+//! @contract: docs/design/client-contract.md (§1.2,§5-§6) & protocol/client-contract/budget_params.json,parity_matrix.json — keep Windows/macOS symmetric
 //! Embedded Rust Core session host for Windows Tauri (`StarDiveDesktop.exe`).
 //!
 //! Runs `Client<PrioritizedWsTransport>` on a dedicated worker thread connected
@@ -5220,18 +5221,7 @@ fn resolve_oss_service(provider: &str, req: &Value, service_home: &Path) -> Resu
     }
 
     if provider == "chatgpt" {
-        let raw_model = req["model"].as_str().unwrap_or("").trim();
-        let spec = if raw_model.is_empty() {
-            "chatgpt:".to_string()
-        } else {
-            format!("chatgpt:{}", validate_model_id("chatgpt", raw_model)?)
-        };
-        return Ok(ResolvedService {
-            provider: "chatgpt".into(),
-            spec,
-            base_url: None,
-            keys: BTreeMap::new(),
-        });
+        return Err("Windows 版本暂不支持 ChatGPT 订阅（Codex CLI），请改选其他模型服务。".into());
     }
 
     if provider == "fake" {
@@ -6977,11 +6967,17 @@ mod tests {
         .unwrap();
         assert_eq!(ollama.spec, "ollama:qwen3-vl:4b-instruct");
         assert_eq!(ollama.base_url.as_deref(), Some("http://127.0.0.1:11434/v1"));
-        let chatgpt = resolve_oss_service("chatgpt", &json!({}), &temp).unwrap();
-        assert_eq!(chatgpt.spec, "chatgpt:");
-        assert!(chatgpt.keys.is_empty());
-        let chatgpt_custom = resolve_oss_service("chatgpt", &json!({"model": "gpt-5.4"}), &temp).unwrap();
-        assert_eq!(chatgpt_custom.spec, "chatgpt:gpt-5.4");
+        let Err(chatgpt_err) = resolve_oss_service("chatgpt", &json!({}), &temp) else {
+            panic!("Windows unexpectedly accepted ChatGPT");
+        };
+        assert!(
+            chatgpt_err.contains("Windows") && chatgpt_err.contains("ChatGPT"),
+            "{chatgpt_err}"
+        );
+        let Err(chatgpt_custom_err) = resolve_oss_service("chatgpt", &json!({"model": "gpt-5.4"}), &temp) else {
+            panic!("Windows unexpectedly accepted ChatGPT with a custom model");
+        };
+        assert!(chatgpt_custom_err.contains("ChatGPT"), "{chatgpt_custom_err}");
         let fake = resolve_oss_service("fake", &json!({}), &temp).unwrap();
         assert_eq!(fake.spec, "fake");
         assert!(fake.keys.is_empty());
