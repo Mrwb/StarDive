@@ -11,6 +11,7 @@ from ..config import _is_loopback
 from ..redact import redact_provider_text
 from ._http import closing_sse, sse_json
 from .base import Frame, Message, ProviderError, StreamTiming, ToolSpec, label_views
+from .replay import current_replay
 
 OLLAMA_PORT = 11434
 # Thinking off on Ollama. /v1/chat/completions reads `reasoning_effort`
@@ -160,6 +161,10 @@ class OpenAICompatibleProvider:
                         code = err.get("code") if isinstance(err, dict) else None
                     else:
                         msg, code = self._stream_error_parts(err)
+                        if not received and type(code) is int and code in (503, 529):
+                            replay = current_replay.get()
+                            if replay is not None and not isinstance(err.get("message", ""), str):
+                                replay.nontext_overload = True
                         message = f"{self.vendor} error: {redact_provider_text(msg)[:200]}"
                     raise ProviderError.from_stream(message, code, received=received)
                 for choice in ev.get("choices") or []:

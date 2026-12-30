@@ -701,3 +701,75 @@ def test_ark_detached_voice_job_emits_explicit_states_and_cancels_on_hard_live_s
             await s2.close()
 
     asyncio.run(run())
+
+
+def test_active_turn_scans_its_full_prompt_once_on_enqueue(monkeypatch):
+    from freefall.live.qwen_direct import _LiveContext
+    from freefall.stardive import context as memory
+
+    store = ColdMemoryStore()
+    ctx = _LiveContext(store=store)
+    try:
+        turn = ctx.start_turn(user_text="步骤 27", frame=None, cursor_norm=(500, 500))
+        searches = []
+        pattern = memory._SENSITIVE_INTENT_RE
+
+        class Capture:
+            def search(self, text):
+                searches.append(text)
+                return pattern.search(text)
+
+        with monkeypatch.context() as m:
+            m.setattr(memory, "_SENSITIVE_INTENT_RE", Capture())
+            ctx.queue_turn(turn, "click 11 12", "ok")
+        assert searches.count(turn.user_text) == 1
+        assert "步骤 27" in searches
+    finally:
+        store.close()
+
+
+def test_updated_transcript_on_same_turn_is_rechecked(monkeypatch):
+    from freefall.live.qwen_direct import _LiveContext
+    from freefall.stardive import context as memory
+
+    store = ColdMemoryStore()
+    ctx = _LiveContext(store=store)
+    try:
+        turn = ctx.start_turn(user_text="继续", frame=None)
+        original = turn.user_text
+        pattern = memory._SENSITIVE_INTENT_RE
+
+        class LateTranscript:
+            def search(self, text):
+                if text is original:
+                    turn.user_text = original + "\n输入密码"
+                return pattern.search(text)
+
+        monkeypatch.setattr(memory, "_SENSITIVE_INTENT_RE", LateTranscript())
+        ctx.queue_turn(turn, "type fixture-input", "ok")
+        assert turn.user_text != original
+        assert "fixture-input" not in turn.assistant_text
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("sensitive", ["queued", "latest", "goal", "none"])
+@pytest.mark.parametrize("live", [True, False])
+def test_delayed_turn_still_checks_queued_prompt_latest_prompt_and_goal(sensitive, live):
+    from freefall.live.qwen_direct import _LiveContext
+    from freefall.stardive.context import ContextManager
+
+    store = ColdMemoryStore()
+    ctx = _LiveContext(store=store) if live else ContextManager(store=store)
+    try:
+        first = ctx.start_turn(user_text="输入密码" if sensitive == "queued" else "先打开", frame=None)
+        ctx.start_turn(user_text="确认 PIN" if sensitive == "latest" else "稍后", frame=None)
+        # Vary the goal independently from the visible latest prompt.
+        ctx._record_goal(3, user_text="verification code" if sensitive == "goal" else "继续")
+        if live:
+            ctx.queue_turn(first, "type fixture-input", "ok")
+        else:
+            ctx.finish_turn(first, "type fixture-input", "ok")
+        assert ("fixture-input" in first.assistant_text) == (sensitive == "none")
+    finally:
+        store.close()
