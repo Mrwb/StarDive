@@ -793,17 +793,21 @@ fn evaluate_plan_case(c: &PlanCase, map: &Mapping) -> Option<String> {
         return Some("missing lines".into());
     };
     let mut events = Vec::new();
+    let mut held = plan::Held::default();
+    let opts = plan::PlanOptions {
+        background: c.mode == "background",
+        scale: 1.0,
+    };
     for raw in raw_lines {
         let parsed = match lines::parse(raw) {
             Ok(line) => line,
             Err(err) => return Some(format!("lines::parse({raw:?}) failed: {err}")),
         };
-        match plan::plan(&parsed, map) {
+        match plan::plan_with(&parsed, map, Some(&mut held), opts) {
             Ok(evs) => events.extend(evs),
-            Err(e) => return Some(format!("plan::plan({raw:?}) failed: {e}")),
+            Err(e) => return Some(format!("plan::plan_with({raw:?}) failed: {e}")),
         }
     }
-    let _ = &c.mode;
 
     if let Some(exp) = &c.expect_drag {
         if events.len() < 4 {
@@ -972,22 +976,14 @@ fn evaluate_ax_guard_case(c: &AxGuardCase) -> Option<String> {
             None
         }
         "chord" => {
-            let Some(keys) = c.keys.clone() else {
+            let Some(keys) = c.keys.as_deref() else {
                 return Some("missing keys".into());
             };
             let Some(expected) = c.expect_risk else {
                 return Some("missing expect_risk".into());
             };
-            let held = c.held.clone().unwrap_or_default();
-            let sensitive = c.sensitive_intent.unwrap_or(false);
-            let line = Line::Press { keys: keys.clone() };
-            let matched = ax_guard::match_risk_key_chord(&keys, &held).or_else(|| {
-                if sensitive {
-                    ax_guard::match_sensitive_delete_key(&line, &held)
-                } else {
-                    None
-                }
-            });
+            let held = c.held.as_deref().unwrap_or(&[]);
+            let matched = ax_guard::match_risk_key_chord(keys, held);
             let actual = matched.is_some();
             if actual != expected {
                 return Some(format!(

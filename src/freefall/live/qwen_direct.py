@@ -118,7 +118,7 @@ from ..stardive.memory_policy import (
 )
 from ..stardive.pointer_trail import HumanPointerTrail
 from ..stardive.private_replay import PrivateReplay
-from ..stardive.progress import TaskProgress
+from freefall.stardive.progress import TaskProgress, action_command_signature
 from freefall.ui_surface import (
     CAP_UI_SURFACE,
     SurfaceValidationError,
@@ -1890,6 +1890,17 @@ class QwenDirectLiveAgent:
         if frame is None:
             return
         from ..server.dispatch import LiveStep
+
+        if self._pending_confirm is not None:
+            # Release stuck modifiers via `release all` while a Gate 4 confirm_token is
+            # awaiting user verbal approval so client confirmation state is never wiped.
+            parsed = parse_line("release all", width=frame.width, height=frame.height)
+            if isinstance(parsed, Command):
+                with suppress(Exception):
+                    step = LiveStep(frame, self.s.mode, epoch=self._interrupt_seq)
+                    async with asyncio.timeout(1.5):
+                        await self.s.dispatch(parsed, step)
+            return
 
         for k in keys:
             parsed = parse_line(f"release {k}", width=frame.width, height=frame.height)
@@ -4895,6 +4906,7 @@ class QwenDirectLiveAgent:
                 frame_ts = step_t0
                 step_remapped_lines: list[str] = []
                 step_verbs: list[str] = []
+                step_action_sigs: list[str] = []
                 turn_steps += 1
                 scaled: ScaledFrame | None = None
                 step_focus_hint: tuple[int, int] | None = None
@@ -5500,6 +5512,7 @@ class QwenDirectLiveAgent:
                     turn_rec=turn_rec,
                     executed=executed,
                     step_verbs=step_verbs,
+                    step_action_sigs=step_action_sigs,
                     step_click_points=step_click_points,
                     step_crop_box=step_crop_box,
                     step_crop_region=step_crop_region,
@@ -5729,6 +5742,8 @@ class QwenDirectLiveAgent:
                             **({"action_id": ev.action_id} if self.replay else {}),
                         )
                         step_verbs.append(cmd.verb)
+                        if sig := action_command_signature(cmd):
+                            step_action_sigs.append(sig)
                         turn_verbs.append(cmd.verb)
                         if cmd.verb == "inspect":
                             turn_model_inspect += 1
@@ -6904,6 +6919,7 @@ class QwenDirectLiveAgent:
                 verdict = progress.evaluate_step(
                     verbs=step_verbs,
                     receipts=executed,
+                    action_signatures=step_action_sigs,
                     before_jpeg=raw_frame.jpeg,
                     after_jpeg=after_frame.jpeg if after_frame is not None else None,
                     before_luma=frame_tile_grid_luma(raw_frame),
