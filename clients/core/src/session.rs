@@ -10,7 +10,12 @@ mod annotations;
 mod feature_tests;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+/// High-risk dialog hint lifetime used to fail closed on Gate 4 AX timeouts
+/// (aligned 1:1 with macOS `ClientSession.focusHintLifetime = 0.75`).
+pub const DIALOG_HINT_TTL: Duration = Duration::from_millis(750);
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -398,9 +403,16 @@ pub struct Client<T: Transport> {
     /// Most recent non-password keyboard focus metadata, the probe frontmost state
     /// observed when it was read, and its timestamp (5 s TTL, never password).
     last_ax_focus: Option<(crate::protocol::AxFocus, Option<Option<TargetBinding>>, Instant)>,
-    /// Most recent `(owner, timestamp)` a high-risk dialog was observed (5 s TTL)
+    /// Most recent `(owner, timestamp)` a high-risk dialog was observed (`DIALOG_HINT_TTL` = 750 ms)
     /// so Gate 4 AX timeouts fail closed on that process even on non-sensitive turns.
     last_high_risk_dialog: Option<(Option<TargetBinding>, Instant)>,
+    /// Displays asleep, screen locked, or user session inactive (`CAP-LIFE-01`, symmetric
+    /// with macOS `ClientSession.displayAsleep`/`screenLocked`/`sessionInactive`).
+    display_asleep: bool,
+    screen_locked: bool,
+    session_inactive: bool,
+    /// Optional cross-thread host signal (e.g. Windows `session_lock.rs`) OR'd into `screens_asleep()`.
+    external_screen_unavailable: Option<Arc<AtomicBool>>,
 }
 
 impl<T: Transport> Client<T> {
@@ -463,6 +475,10 @@ impl<T: Transport> Client<T> {
             last_ax_focus_cmd_id: None,
             last_ax_focus: None,
             last_high_risk_dialog: None,
+            display_asleep: false,
+            screen_locked: false,
+            session_inactive: false,
+            external_screen_unavailable: None,
         }
     }
 
@@ -512,6 +528,116 @@ impl<T: Transport> Client<T> {
         self.interrupted
     }
 
+    /// Attach a shared cross-thread flag driven by OS power/lock listeners so late
+    /// commands are rejected immediately with canonical zero-delivery `screen_unavailable`.
+    pub fn bind_screen_unavailable(&mut self, flag: Arc<AtomicBool>) {
+        self.external_screen_unavailable = Some(flag);
+    }
+
+    /// True when the display is asleep, the screen is locked, or the OS user session is inactive
+    /// (symmetric with macOS `ClientSession.screensAsleep`).
+    pub fn screens_asleep(&self) -> bool {
+        self.display_asleep
+            || self.screen_locked
+            || self.session_inactive
+            || self
+                .external_screen_unavailable
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+    }
+
+    fn on_screen_unavailable_transition(&mut self) {
+        self.wake = None;
+        self.clear_pending_inspect();
+        self.dialogue_confirm = None;
+        self.review = None;
+        self.last_ax_focus = None;
+        self.last_high_risk_dialog = None;
+        if !self.queue.is_empty() {
+            let at = self.now();
+            while let Some(skipped) = self.queue.pop_front() {
+                self.finished.push(CommandResult {
+                    cmd_id: skipped.cmd_id,
+                    ok: false,
+                    at,
+                    error: Some("screen_unavailable".into()),
+                    observed: Some(json!({ "via": "none", "posted": "0" })),
+                });
+            }
+        }
+        if !self.b.input.held().is_empty() || !self.unreported_buttons.is_empty() {
+            self.release_input();
+        }
+        self.sync_agent_busy(false);
+        if let Some(overlay) = self.b.overlay.as_mut() {
+            overlay.clear();
+        }
+    }
+
+    fn reject_commands_screen_unavailable(&mut self, cmds: &[WireCommand]) -> Result<(), String> {
+        self.on_screen_unavailable_transition();
+        let at = self.now();
+        for cmd in cmds {
+            if !cmd.cmd_id.is_empty() {
+                if self.seen_cmd_ids.iter().any(|id| id == &cmd.cmd_id) {
+                    continue;
+                }
+                if self.seen_cmd_ids.len() >= 512 {
+                    self.seen_cmd_ids.pop_front();
+                }
+                self.seen_cmd_ids.push_back(cmd.cmd_id.clone());
+            }
+            self.finished.push(CommandResult {
+                cmd_id: cmd.cmd_id.clone(),
+                ok: false,
+                at,
+                error: Some("screen_unavailable".into()),
+                observed: Some(json!({ "via": "none", "posted": "0" })),
+            });
+        }
+        self.send_results()
+    }
+
+    /// Convenience setter matching macOS `ClientSession.screensAsleep`: setting `true` marks
+    /// the display asleep; setting `false` clears all local screen-availability gates.
+    pub fn set_screens_asleep(&mut self, asleep: bool) {
+        let was_asleep = self.screens_asleep();
+        if asleep {
+            self.display_asleep = true;
+        } else {
+            self.display_asleep = false;
+            self.screen_locked = false;
+            self.session_inactive = false;
+        }
+        if !was_asleep && self.screens_asleep() {
+            self.on_screen_unavailable_transition();
+        }
+    }
+
+    pub fn set_display_asleep(&mut self, asleep: bool) {
+        let was_asleep = self.screens_asleep();
+        self.display_asleep = asleep;
+        if !was_asleep && self.screens_asleep() {
+            self.on_screen_unavailable_transition();
+        }
+    }
+
+    pub fn set_screen_locked(&mut self, locked: bool) {
+        let was_asleep = self.screens_asleep();
+        self.screen_locked = locked;
+        if !was_asleep && self.screens_asleep() {
+            self.on_screen_unavailable_transition();
+        }
+    }
+
+    pub fn set_session_inactive(&mut self, inactive: bool) {
+        let was_asleep = self.screens_asleep();
+        self.session_inactive = inactive;
+        if !was_asleep && self.screens_asleep() {
+            self.on_screen_unavailable_transition();
+        }
+    }
+
     pub fn brain_discard_audio(&self) -> bool {
         self.brain_discard_audio
     }
@@ -558,6 +684,10 @@ impl<T: Transport> Client<T> {
     /// Publish `client.state` with live cursor position, held keys, and scoped
     /// frontmost app on the single shared display (matching macOS `ClientSession.publishState`).
     pub fn sync_state(&mut self) -> Result<(), String> {
+        if self.screens_asleep() {
+            self.last_ax_focus = None;
+            return Ok(());
+        }
         let held = self.b.input.held();
         let held_reason = self.frames_held.as_ref().map(|(why, _)| why.clone());
         let prev_had_state = self
@@ -595,8 +725,10 @@ impl<T: Transport> Client<T> {
                 }
                 let focus_title = if !snap.title.is_empty() {
                     snap.title.clone()
-                } else {
+                } else if !snap.label.is_empty() {
                     snap.label.clone()
+                } else {
+                    snap.help.clone()
                 };
                 let role = normalize_focus_role(&snap.role);
                 if !role.is_empty() && (!focus_title.is_empty() || !snap.dialog.is_empty() || role != "control") {
@@ -1243,7 +1375,7 @@ impl<T: Transport> Client<T> {
         if !self.b.capture.supports_local_sampling() {
             return Ok(SampleResult::Unsupported);
         }
-        if self.sharing_stopped()? {
+        if self.screens_asleep() || self.sharing_stopped()? {
             return Ok(SampleResult::Idle { captured_at: None });
         }
         // Reuse the last validated plan so 30 FPS local sampling does not
@@ -1300,7 +1432,7 @@ impl<T: Transport> Client<T> {
         let inspect_max_edge = inspect.map(|req| req.max_edge.clamp(1280, 4096));
         let inspect_region = inspect.and_then(|req| req.region);
         self.last_inspect_was_roi = false;
-        if self.sharing_stopped()? {
+        if self.screens_asleep() || self.sharing_stopped()? {
             return Ok(false);
         }
         // Live layout first (#748): bounds and input must agree
@@ -1533,6 +1665,22 @@ impl<T: Transport> Client<T> {
             Some(text) => Some(Incoming::Text(text)),
             None => self.t.recv(timeout)?,
         };
+        if self.screens_asleep() {
+            self.on_screen_unavailable_transition();
+            if let Some(Incoming::Text(ref t)) = incoming
+                && let Ok(BrainEvent::Commands(ref c)) = BrainEvent::parse(t)
+            {
+                let event = BrainEvent::Commands(c.clone());
+                self.reject_commands_screen_unavailable(&c.cmds)?;
+                if self.final_gate.stopped() {
+                    self.send_user_stop()?;
+                }
+                return Ok(Some(event));
+            }
+        }
+        if !self.finished.is_empty() {
+            self.send_results()?;
+        }
         if self.final_gate.stopped() {
             self.send_user_stop()?;
             return Ok(None);
@@ -1544,6 +1692,7 @@ impl<T: Transport> Client<T> {
                 if let Ok((MediaKind::VoiceOut, ts, seq, payload)) = media::decode(&bytes)
                     && !payload.is_empty()
                     && !self.stopped()
+                    && !self.screens_asleep()
                 {
                     self.voice_frames_received = self.voice_frames_received.saturating_add(1);
                     if let Some(voice) = self.voice_output.as_mut() {
@@ -1590,7 +1739,7 @@ impl<T: Transport> Client<T> {
                 push_bounded(&mut self.labels, l.label.clone());
             }
             BrainEvent::InkDraw(ink) => {
-                if self.stopped() {
+                if self.stopped() || self.screens_asleep() {
                     return Ok(());
                 }
                 if ink.shape == "clear" {
@@ -1636,6 +1785,9 @@ impl<T: Transport> Client<T> {
             BrainEvent::Say(s) => push_bounded(&mut self.said, s.text.clone()),
             BrainEvent::Error(e) => push_bounded(&mut self.log, format!("brain error {}: {}", e.code, e.message)),
             BrainEvent::Commands(c) => {
+                if self.screens_asleep() {
+                    return self.reject_commands_screen_unavailable(&c.cmds);
+                }
                 let mut fresh: Vec<WireCommand> = Vec::with_capacity(c.cmds.len());
                 for cmd in &c.cmds {
                     if !cmd.cmd_id.is_empty() {
@@ -1689,7 +1841,7 @@ impl<T: Transport> Client<T> {
                     )?;
                 }
             }
-            BrainEvent::AxQuery(_) if self.sharing_stopped()? => return Ok(()),
+            BrainEvent::AxQuery(_) if self.screens_asleep() || self.sharing_stopped()? => return Ok(()),
             BrainEvent::AxQuery(q) => {
                 // A directory query cannot be satisfied by a general AX tree.
                 let directory = q.directory_frame.is_some()
@@ -1774,6 +1926,7 @@ impl<T: Transport> Client<T> {
             }
             BrainEvent::FrameRequest(req) => {
                 if !self.stopped
+                    && !self.screens_asleep()
                     && self.frames_held.is_none()
                     && self.b.capture.supports_frame_inspect()
                     && (1280..=4096).contains(&req.max_edge)
@@ -1861,8 +2014,13 @@ impl<T: Transport> Client<T> {
     /// Run queued commands up to a `wait` that is not over, and send their
     /// results. It never sleeps: frames, queries and stop go on meanwhile.
     fn run_queue(&mut self) -> Result<(), String> {
-        let mut had_finished = false;
+        let mut had_finished = !self.finished.is_empty();
         while let Some(c) = self.queue.front().cloned() {
+            if self.screens_asleep() {
+                self.on_screen_unavailable_transition();
+                had_finished = !self.finished.is_empty();
+                break;
+            }
             // The user moves first: a takeover or Esc twice since the last
             // command NACKs the rest, which then never run.
             if self.poll_user()? != Decision::Ignore {
@@ -2018,7 +2176,10 @@ impl<T: Transport> Client<T> {
         };
         // Take both challenges before validation so failed, mismatched, and tokenless retries
         // cannot reuse an earlier single-use token.
-        let outcome = if let Some(incoming_token) = c.confirm_token.as_ref() {
+        let outcome = if self.screens_asleep() {
+            self.on_screen_unavailable_transition();
+            Err("screen_unavailable".into())
+        } else if let Some(incoming_token) = c.confirm_token.as_ref() {
             if let Some(d) = dialogue_pending {
                 if d.token != *incoming_token {
                     self.push_dialogue_diag("dialogue_retry_reject", Some("token_mismatch"), None);
@@ -2697,7 +2858,7 @@ impl<T: Transport> Client<T> {
                     }
                 }
                 let has_high_risk_dialog = self.last_high_risk_dialog.as_ref().is_some_and(|(owner, t)| {
-                    t.elapsed() < Duration::from_secs(5) && (*owner == current_recipient || owner.is_none())
+                    t.elapsed() < DIALOG_HINT_TTL && (*owner == current_recipient || owner.is_none())
                 });
                 let veto: Option<(&'static str, String)> = if let Some(label) = chord {
                     Some((

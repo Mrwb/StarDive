@@ -569,3 +569,49 @@ def test_a_held_modifier_keeps_paging_under_the_original_cycle_limit():
         )
         assert pause.should_halt == (i == 3)
     assert pause.halt_reason == "action_cycle_loop"
+
+
+@pytest.mark.parametrize("source", ["none", "session", "client", "both", "at_dispatch"])
+def test_new_turn_pages_respect_existing_shift(source):
+    from freefall.server.session import HEADER
+    from test_qwen_direct_session import _StubAdapter
+
+    class Pages(Client):
+        def frame(self, seq):
+            self.session.media(HEADER.pack(1, float(seq), seq) + _jpeg(320, 200, (seq * 10,) * 3))
+
+        async def send(self, raw):
+            if source == "at_dispatch" and json.loads(raw)["type"] == "computer.commands":
+                assert self.session.state["held"] == ["shift"]
+                await self.session.receive(json.dumps({"type": "client.state", "data": {"held": []}}))
+            await super().send(raw)
+
+    async def run():
+        peer = Pages("success")
+        s = peer.session
+        adapter = _StubAdapter(["key pagedown\n", "wait 0\n"] * 20 + ["done finished\n"])
+        s._qwen_text_agent = QwenDirectLiveAgent(s, adapter=adapter, db_path=":memory:", max_steps=48, heartbeat_s=0.1)
+        s._qwen_text_scope = ("fixture", s.mode, s.voice_session_id, s.memory)
+        try:
+            peer.frame(1)
+            held = ["shift"] if source in ("client", "both") else []
+            await s.receive(json.dumps({"type": "client.state", "data": {"held": held}}))
+            if source in ("session", "both"):
+                s.held.add("shift")
+            if source == "at_dispatch":
+                fresh = s.fresh
+
+                async def report_shift():
+                    await fresh()
+                    await s.receive(json.dumps({"type": "client.state", "data": {"held": ["shift"]}}))
+
+                s.fresh = report_shift
+            job = await s.start_qwen_text("Review the next twenty pages", "fixture")
+            await job
+            assert peer.commands == ["press pagedown"] * (20 if source == "none" else 3)
+            assert len(adapter.turn_texts) == (41 if source == "none" else 6)
+            assert s._qwen_text_agent.stats["stall_halts"] == (0 if source == "none" else 1)
+        finally:
+            await s.close()
+
+    asyncio.run(run())
